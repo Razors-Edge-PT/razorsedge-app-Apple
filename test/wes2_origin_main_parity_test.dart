@@ -35,6 +35,70 @@ String _field(Wes2FieldState<Object> f) => <String>[
 String _encode(Wes2ExerciseRow r) =>
     '${r.setCount}#${r.sets.map((s) => '${_field(s.weight)};${_field(s.reps)};${_field(s.rir)}').join('|')}';
 
+/// The ONLY golden cases the 1.2 kg E1RM tolerance changes (DECISIONS.md
+/// S-19). The generated golden itself is left exactly as captured.
+///
+/// All five are the same Set 2. Chin-Up Set 1 is +96.25 typed × 1 @ 2.5 at the
+/// default 80 kg bodyweight. A previous RIR above 2.0 means no drop-off, so the
+/// target is 176.25 × 36 / 33.5 = 189.4030. Set 2 is planned at RIR 3:
+///   • before: +92.5 × 1 = 188.1818, a miss of 1.2212 (over 1.2);
+///   • now: +87.5 × 2 = 188.4375, a miss of 0.9655. It is the first weight
+///     below the old +90 limit, and the first within tolerance.
+/// Sets 3 to 5 differ only because each follows from the set before it.
+const Map<String, List<(String, String)>> _toleranceChanges =
+    <String, List<(String, String)>>{
+  'DUP, By Exposure': _steppedRir,
+  'DUP, Signature': <(String, String)>[
+    ('92.5x1@3', '87.5x2@3'),
+    ('90x1@3.5', '85x2@3.5'),
+    ('90x1@3.5', '85x2@3.5'),
+    ('90x1@3.5', '85x2@3.5'),
+  ],
+  'DUP, By Week': _steppedRir,
+  'Linear, Classic': _constantRir,
+  'Linear, by Exposure': _constantRir,
+};
+
+const List<(String, String)> _steppedRir = <(String, String)>[
+  ('92.5x1@3', '87.5x2@3'),
+  ('90x1@3.5', '85x2@3.5'),
+  ('87.5x1@4', '82.5x2@4'),
+  ('85x1@4.5', '80x2@4.5'),
+];
+
+const List<(String, String)> _constantRir = <(String, String)>[
+  ('92.5x1@3', '87.5x2@3'),
+  ('92.5x1@3', '87.5x2@3'),
+  ('92.5x1@3', '87.5x2@3'),
+  ('92.5x1@3', '87.5x2@3'),
+];
+
+String _toleranceKey(String repModel) =>
+    'A|Chin-Up|$repModel|Smart Progression|2026-01-25|s1:w';
+
+/// A set of generated hints such as `87.5x2@3`, in the golden's encoding.
+String _hints(String set) {
+  final List<String> p = set.split(RegExp('[x@]'));
+  return p.map((String v) => '-,$v,modelHint,modelHint').join(';');
+}
+
+/// The golden with the changed sets swapped in. Fails if the golden does not
+/// hold the documented old values, so this list cannot hide anything else.
+String _expected(String key, String golden) {
+  for (final MapEntry<String, List<(String, String)>> e
+      in _toleranceChanges.entries) {
+    if (key != _toleranceKey(e.key)) continue;
+    final List<String> sets = golden.split('|');
+    expect(sets.length, e.value.length + 1);
+    for (int i = 0; i < e.value.length; i++) {
+      expect(sets[i + 1], _hints(e.value[i].$1), reason: '$key set ${i + 2}');
+      sets[i + 1] = _hints(e.value[i].$2);
+    }
+    return sets.join('|');
+  }
+  return golden;
+}
+
 const Map<String, Ex> _exercises = <String, Ex>{
   'Parity Cable Pull': kPlain,
   'Chin-Up': kChin,
@@ -45,6 +109,13 @@ void main() {
   tearDown(() {
     PeriodizationModelUtils.savedWorkoutsList = <Map<String, dynamic>>[];
     PeriodizationModelUtils.topSetsByExercise.clear();
+  });
+
+  test('every documented tolerance change is a golden case', () {
+    expect(_toleranceChanges, hasLength(5));
+    for (final String repModel in _toleranceChanges.keys) {
+      expect(kOriginMainGolden, contains(_toleranceKey(repModel)));
+    }
   });
 
   for (final MapEntry<String, String> g in kOriginMainGolden.entries) {
@@ -66,7 +137,7 @@ void main() {
         uid: kUid,
         date: DateTime(ymd[0], ymd[1], ymd[2]),
       );
-      expect(_encode(out), g.value);
+      expect(_encode(out), _expected(g.key, g.value));
     });
   }
 }

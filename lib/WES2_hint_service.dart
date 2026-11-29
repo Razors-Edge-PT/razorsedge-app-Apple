@@ -927,6 +927,8 @@ class Wes2HintServiceImpl implements Wes2HintService {
     // E1RM, and neither is preferred a priori. Build a small legal candidate
     // space for each free field and pick the pairing with the smallest absolute
     // E1RM error. See Wes2SetNSolver for the candidate bounds and tie ladder.
+    // When that still misses by more than Wes2SetNSolver.e1rmToleranceKg, a
+    // GENERATED weight may go lower; an entered or BB3-locked one never moves.
     //
     // Display-added vs absolute: candidates, bounds and tie-breakers all live in
     // display units; only E1RM scoring converts, through toAbs below.
@@ -970,13 +972,15 @@ class Wes2HintServiceImpl implements Wes2HintService {
         grid: _sNGrid,
         keepCandidate: (w) => toAbs(w) > 0,
       );
-      final choice = Wes2SetNSolver.choose(
+      final choice = Wes2SetNSolver.chooseExpandingDown(
         targetE1rm: targetE1rm,
         weightCandidates: weights,
         repCandidates: <int>[creps],
         thisRir: thisRir,
         preferredRep: creps,
         previousResolvedDisplayWeight: prevWeight,
+        grid: _sNGrid,
+        keepCandidate: (w) => toAbs(w) > 0,
         toAbsolute: toAbs,
       );
       if (choice != null) weightHint = choice.weight;
@@ -1007,13 +1011,15 @@ class Wes2HintServiceImpl implements Wes2HintService {
         grid: _sNGrid,
         keepCandidate: (w) => toAbs(w) > 0,
       );
-      final choice = Wes2SetNSolver.choose(
+      final choice = Wes2SetNSolver.chooseExpandingDown(
         targetE1rm: targetE1rm,
         weightCandidates: weights,
         repCandidates: Wes2SetNSolver.repCandidates(preferredRep: preferredRep),
         thisRir: thisRir,
         preferredRep: preferredRep,
         previousResolvedDisplayWeight: prevWeight,
+        grid: _sNGrid,
+        keepCandidate: (w) => toAbs(w) > 0,
         toAbsolute: toAbs,
       );
       if (choice != null) {

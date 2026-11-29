@@ -3,6 +3,8 @@ import 'package:localtest222/wes2_setn_solver.dart';
 import 'package:localtest222/increment_grid.dart';
 import 'package:localtest222/periodization_model_utils.dart';
 
+import 'support/wes2_tolerance_reference.dart';
+
 /// Unit cover for the WES2 Set 2+ bounded weight × reps candidate solver.
 ///
 /// These tests are pure: no Firestore, no controller, no progression model.
@@ -621,6 +623,501 @@ void main() {
       );
       // Bodyweight-only (+0 kg) is a legitimate load here.
       expect(weights, <double>[0.0, 2.5, 5.0]);
+    });
+  });
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // E1RM tolerance: lighter weights when the bounded search misses by > 1.2 kg
+  // ───────────────────────────────────────────────────────────────────────────
+  group('E1RM tolerance', () {
+    /// Every weight the search scored, through the toAbsolute hook.
+    late List<double> scored;
+    setUp(() => scored = <double>[]);
+
+    Wes2SetNChoice? expand({
+      required double target,
+      required double prevWeight,
+      required List<int> reps,
+      double rir = 0,
+      int? preferredRep,
+      double? prevActualRir,
+      IncrementGrid? grid,
+      List<double>? weights,
+      bool Function(double)? keep,
+      double Function(double)? toAbsolute,
+    }) =>
+        Wes2SetNSolver.chooseExpandingDown(
+          targetE1rm: target,
+          weightCandidates: weights ??
+              Wes2SetNSolver.weightCandidates(
+                previousResolvedDisplayWeight: prevWeight,
+                previousActualRir: prevActualRir,
+                grid: grid ?? grid25,
+                keepCandidate: keep,
+              ),
+          repCandidates: reps,
+          thisRir: rir,
+          preferredRep: preferredRep ?? reps.first,
+          previousResolvedDisplayWeight: prevWeight,
+          grid: grid ?? grid25,
+          keepCandidate: keep,
+          toAbsolute: (w) {
+            scored.add(w);
+            return toAbsolute == null ? w : toAbsolute(w);
+          },
+        );
+
+    test('one rep at RIR 0 makes E1RM equal the weight (fixture check)', () {
+      expect(_e1rm(95, 1, 0), closeTo(95, 1e-9));
+    });
+
+    test('the tolerance is one central 1.2 kg constant', () {
+      expect(Wes2SetNSolver.e1rmToleranceKg, 1.2);
+      expect(Wes2SetNSolver.weightStepsDown, 2, reason: 'bounded search as is');
+      expect(Wes2SetNSolver.weightStepsUp, 2, reason: 'bounded search as is');
+    });
+
+    test('bench press: 170 x 1 @ 0.5, then 2 reps @ 3.0 → 147.5, not 165', () {
+      // Group A drop 5.5 from Set 3's 172.394.
+      final double target = _e1rm(170, 1, 0.5) - 5.5;
+      expect(target, closeTo(166.8944, 0.0001));
+
+      final Wes2SetNChoice before = choose(
+        target: target,
+        weights: weightsFor(170, 0.5),
+        reps: const <int>[2],
+        rir: 3.0,
+        preferredRep: 2,
+        prevWeight: 170,
+      )!;
+      expect(before.weight, 165.0);
+      expect(before.e1rm, closeTo(185.625, 1e-9));
+      expect(before.error, closeTo(18.7306, 0.0001));
+
+      final Wes2SetNChoice after = expand(
+        target: target,
+        prevWeight: 170,
+        prevActualRir: 0.5,
+        reps: const <int>[2],
+        rir: 3.0,
+      )!;
+      expect(after.weight, 147.5);
+      expect(after.reps, 2);
+      expect(after.e1rm, closeTo(165.9375, 1e-9));
+      expect(after.error, closeTo(0.9569, 0.0001));
+
+      // 150 is one step heavier and still misses.
+      expect((_e1rm(150, 2, 3.0) - target).abs(), closeTo(1.8556, 0.0001));
+    });
+
+    test('an error of exactly 1.2 keeps the bounded result', () {
+      // 96 misses by 1.2. 94 would be closer (0.8) and must not be tried.
+      final IncrementGrid g = IncrementGrid(primary: 2);
+      final Wes2SetNChoice c = expand(
+          target: 94.8, prevWeight: 100, reps: const <int>[1], grid: g)!;
+      expect(c.weight, 96.0);
+      expect(c.error, closeTo(1.2, 1e-9));
+      expect(scored.every((w) => w >= 96.0), isTrue);
+    });
+
+    test('an error just above 1.2 tries the next weight down', () {
+      final IncrementGrid g = IncrementGrid(primary: 2);
+      final Wes2SetNChoice c = expand(
+          target: 94.8 - 1e-6, prevWeight: 100, reps: const <int>[1], grid: g)!;
+      expect(c.weight, 94.0);
+      expect(c.error, closeTo(0.8, 1e-5));
+    });
+
+    test('the first weight within tolerance wins, not the closest one', () {
+      // Going down from 98: 91 misses by 1.0 and is accepted. 90 is exact.
+      final Wes2SetNChoice c = expand(
+        target: 90,
+        prevWeight: 100,
+        reps: const <int>[1],
+        grid: IncrementGrid(primary: 1),
+      )!;
+      expect(c.weight, 91.0);
+      expect(c.error, closeTo(1.0, 1e-9));
+    });
+
+    test('at that weight, every rep competes and the best one wins', () {
+      // At 20 kg both reps are within tolerance: 1 → 20.0, 2 → 20.571.
+      final Wes2SetNChoice c = expand(
+        target: 20.4,
+        prevWeight: 30,
+        reps: const <int>[1, 2],
+        grid: IncrementGrid(primary: 2),
+      )!;
+      expect(c.weight, 20.0);
+      expect(c.reps, 2);
+      expect(c.error, closeTo(0.1714, 0.0001));
+    });
+
+    test('reps and weight both free: they still move together', () {
+      // Absolute loads from a chin-up (80 kg + 96.25). The bounded best,
+      // 172.5 x 1, misses by 1.2212; 167.5 x 2 is the first within tolerance.
+      final double target = _e1rm(176.25, 1, 2.5);
+      const List<double> bounded = <double>[170.0, 172.5, 175.0];
+      final List<int> reps = Wes2SetNSolver.repCandidates(preferredRep: 1);
+      final Wes2SetNChoice before = choose(
+        target: target,
+        weights: bounded,
+        reps: reps,
+        rir: 3.0,
+        preferredRep: 1,
+        prevWeight: 176.25,
+      )!;
+      expect((before.weight, before.reps), (172.5, 1));
+      expect(before.error, closeTo(1.2212, 0.0001));
+
+      final Wes2SetNChoice after = expand(
+        target: target,
+        prevWeight: 176.25,
+        weights: bounded,
+        reps: reps,
+        rir: 3.0,
+        preferredRep: 1,
+      )!;
+      expect((after.weight, after.reps), (167.5, 2));
+      expect(after.error, closeTo(0.9655, 0.0001));
+    });
+
+    test('out of reach: the closest weight wins, ties by the usual ladder', () {
+      final IncrementGrid g = IncrementGrid(primary: 5); // bounded 90/95/100
+      double at(double target) => expand(
+              target: target,
+              prevWeight: 100,
+              reps: const <int>[1],
+              grid: g)!
+          .weight;
+      expect(at(82.0), 80.0, reason: '80 misses by 2, 85 by 3');
+      expect(at(82.5), 85.0,
+          reason: 'both miss by 2.5; 85 is nearer the previous weight');
+      expect(at(88.0), 90.0, reason: 'the bounded 90 is still the closest');
+    });
+
+    test('out of reach can mean a much lighter weight for a small gain', () {
+      // Specified behaviour, pinned so its size is visible. See the review
+      // note in DECISIONS.md (R-1). Group A: 67.5 x 12 @ 1 → target 95.75.
+      final double target = _e1rm(67.5, 12, 1) - 5.5;
+      final List<int> reps = Wes2SetNSolver.repCandidates(preferredRep: 12);
+      final Wes2SetNChoice before = choose(
+        target: target,
+        weights: weightsFor(67.5, 1),
+        reps: reps,
+        rir: 0,
+        preferredRep: 12,
+        prevWeight: 67.5,
+      )!;
+      expect((before.weight, before.reps), (67.5, 12));
+      expect(before.error, closeTo(1.45, 1e-9));
+
+      final Wes2SetNChoice after = expand(
+        target: target,
+        prevWeight: 67.5,
+        prevActualRir: 1,
+        reps: reps,
+        preferredRep: 12,
+      )!;
+      expect((after.weight, after.reps), (52.5, 17));
+      expect(after.error, closeTo(1.25, 1e-9));
+    });
+
+    test('when lighter can only be further away, nothing lighter is tried', () {
+      for (final double? prevRir in const <double?>[null, 2.5, 3.0]) {
+        scored.clear();
+        final List<double> bounded = weightsFor(100, prevRir);
+        final Wes2SetNChoice c = expand(
+          target: 150,
+          prevWeight: 100,
+          prevActualRir: prevRir,
+          reps: const <int>[1],
+        )!;
+        expect(c.weight, bounded.last, reason: 'prev RIR $prevRir');
+        expect(scored.every((w) => w >= bounded.first), isTrue);
+      }
+    });
+
+    test('previous actual RIR: the upward limit and its 2.5 gate stay', () {
+      // Above reach: up to two members heavier, and only past 2.5.
+      double up(double? prevRir) => expand(
+              target: 150,
+              prevWeight: 100,
+              prevActualRir: prevRir,
+              reps: const <int>[1])!
+          .weight;
+      expect(up(2.4), 100.0);
+      expect(up(2.5), 100.0);
+      expect(up(2.6), 105.0);
+
+      // Below reach: the same expansion whatever the previous RIR.
+      for (final double prevRir in const <double>[2.4, 2.5, 2.6]) {
+        final Wes2SetNChoice c = expand(
+            target: 80,
+            prevWeight: 100,
+            prevActualRir: prevRir,
+            reps: const <int>[1])!;
+        expect(c.weight, 80.0, reason: 'prev RIR $prevRir');
+      }
+    });
+
+    test('non-uniform grid: only true members, never plain subtraction', () {
+      // Primary 2.5 + secondary 1.0 → … 92.5, 93.5, 95, 96, 97.5, 98.5, 100.
+      final IncrementGrid g = IncrementGrid(primary: 2.5, secondary: 1.0);
+      expect(weightsFor(100, null, grid: g), <double>[97.5, 98.5, 100.0]);
+      expect(g.contains(96.5), isFalse, reason: '97.5 - 1.0 is not a weight');
+
+      double at(double target) => expand(
+              target: target,
+              prevWeight: 100,
+              reps: const <int>[1],
+              grid: g)!
+          .weight;
+      expect(at(94.0), 95.0, reason: '96 misses by 2; 95 by 1, accepted');
+      expect(at(93.6), 93.5, reason: '95 misses by 1.4; 93.5 by 0.1');
+      for (double t = 60; t < 97; t += 0.37) {
+        expect(g.contains(at(t)), isTrue, reason: 'target $t');
+      }
+    });
+
+    test('a secondary increment can reach a weight the primary cannot', () {
+      // 93.75 exists only with the 1.25 secondary.
+      final Wes2SetNChoice c = expand(
+        target: 93.0,
+        prevWeight: 100,
+        reps: const <int>[1],
+        grid: IncrementGrid(primary: 2.5, secondary: 1.25),
+      )!;
+      expect(c.weight, 93.75);
+    });
+
+    test('it stops at the lowest legal weight', () {
+      // Zero is not a load, so 2.5 is the lightest, though it misses by 1.5.
+      final Wes2SetNChoice c = expand(
+        target: 1,
+        prevWeight: 10,
+        reps: const <int>[1],
+        keep: (w) => w > 0,
+      )!;
+      expect(c.weight, 2.5);
+      expect(c.error, closeTo(1.5, 1e-9));
+    });
+
+    test('bodyweight: steps in added load, scores the total, stops at +0', () {
+      double toAbs(double added) => 80.0 + added;
+      // 8 reps @ 2 scores total × 4/3. From +40 the target 119 needs 89.25.
+      final Wes2SetNChoice c = expand(
+        target: 119,
+        prevWeight: 40,
+        reps: const <int>[8],
+        rir: 2,
+        keep: (w) => toAbs(w) > 0,
+        toAbsolute: toAbs,
+      )!;
+      expect(c.weight, 10.0, reason: 'added load, not 90');
+      expect(c.e1rm, closeTo(120.0, 1e-9));
+
+      // Bodyweight alone is already too heavy: +0 is legal and the closest.
+      final Wes2SetNChoice bottom = expand(
+        target: 89,
+        prevWeight: 10,
+        reps: const <int>[8],
+        rir: 2,
+        keep: (w) => toAbs(w) > 0,
+        toAbsolute: toAbs,
+      )!;
+      expect(bottom.weight, 0.0);
+    });
+
+    test('the formula break at 25 total reps does not end the search early',
+        () {
+      // 25 reps scores 3.0 × load but 26 only 1.866 ×. At the bounded floor of
+      // 60 the LAST rep is already under the target, yet 40 x 25 is exact.
+      final Wes2SetNChoice c = expand(
+        target: 120,
+        prevWeight: 100,
+        reps: const <int>[24, 25, 26],
+        preferredRep: 25,
+        grid: IncrementGrid(primary: 20),
+      )!;
+      expect(_e1rm(60, 26, 0), lessThan(120));
+      expect((c.weight, c.reps), (40.0, 25));
+      expect(c.error, closeTo(0, 1e-9));
+    });
+
+    test('E1RM is proportional to load, which the shortcuts rely on', () {
+      for (final double rir in const <double>[-1, 0, 0.5, 3, 10]) {
+        for (int r = 1; r <= 45; r++) {
+          final double perKg = _e1rm(1, r, rir);
+          expect(perKg, greaterThan(0));
+          for (final double w in const <double>[2.5, 147.5, 9999]) {
+            expect(_e1rm(w, r, rir), closeTo(w * perKg, 1e-6 * w));
+          }
+        }
+      }
+    });
+
+    test('matches a literal weight-by-weight search on every swept case', () {
+      final Map<ToleranceOutcome, int> seen = <ToleranceOutcome, int>{};
+      int mostSteps = 0;
+      double bodyweight(double added) => 80.0 + added;
+      final List<IncrementGrid> grids = <IncrementGrid>[
+        IncrementGrid(primary: 0.5),
+        IncrementGrid(primary: 1),
+        IncrementGrid(primary: 2.5),
+        IncrementGrid(primary: 2.5, secondary: 1.25),
+        IncrementGrid(primary: 2.5, secondary: 1.0),
+        IncrementGrid(primary: 5),
+        IncrementGrid(primary: 20),
+      ];
+      final List<(List<int>, int)> repSets = <(List<int>, int)>[
+        for (final int r in const <int>[1, 2, 8, 20]) (<int>[r], r),
+        for (final int p in const <int>[1, 7, 22])
+          (Wes2SetNSolver.repCandidates(preferredRep: p), p),
+      ];
+
+      for (final IncrementGrid g in grids) {
+        for (final double prevW in const <double>[20, 38.2, 100, 280]) {
+          for (final double? prevRir in const <double?>[null, 3.0]) {
+            for (final bool isBw in const <bool>[false, true]) {
+              final double Function(double)? toAbs = isBw ? bodyweight : null;
+              bool keep(double w) => (isBw ? bodyweight(w) : w) > 0;
+              final List<double> bounded = Wes2SetNSolver.weightCandidates(
+                previousResolvedDisplayWeight: prevW,
+                previousActualRir: prevRir,
+                grid: g,
+                keepCandidate: keep,
+              );
+              // A 20 kg grid leaves nothing to search from some weights.
+              if (bounded.isEmpty) continue;
+              for (final (List<int> reps, int preferred) in repSets) {
+                for (final double rir in const <double>[0, 3]) {
+                  for (final double factor in const <double>[
+                    0.31, 0.77, 0.98, 1.09, 1.9 //
+                  ]) {
+                    final double target =
+                        (isBw ? bodyweight(prevW) : prevW) * factor;
+                    final ToleranceReference ref = toleranceReference(
+                      target: target,
+                      bounded: bounded,
+                      reps: reps,
+                      rir: rir,
+                      preferredRep: preferred,
+                      prevWeight: prevW,
+                      grid: g,
+                      keep: keep,
+                      toAbs: toAbs,
+                    );
+                    Wes2SetNChoice run(List<double> w, List<int> r) =>
+                        Wes2SetNSolver.chooseExpandingDown(
+                          targetE1rm: target,
+                          weightCandidates: w,
+                          repCandidates: r,
+                          thisRir: rir,
+                          preferredRep: preferred,
+                          previousResolvedDisplayWeight: prevW,
+                          grid: g,
+                          keepCandidate: keep,
+                          toAbsolute: toAbs,
+                        )!;
+                    final Wes2SetNChoice c = run(bounded, reps);
+                    final String why = '$g prev=$prevW@$prevRir bw=$isBw '
+                        'reps=$reps rir=$rir target=$target → $c vs $ref';
+                    expect(c.weight, closeTo(ref.weight, 1e-9), reason: why);
+                    expect(c.reps, ref.reps, reason: why);
+                    expect(c.weight, lessThanOrEqualTo(bounded.last),
+                        reason: why);
+
+                    // Candidate order never decides the result.
+                    final Wes2SetNChoice reversed = run(
+                        bounded.reversed.toList(), reps.reversed.toList());
+                    expect((reversed.weight, reversed.reps),
+                        (c.weight, c.reps),
+                        reason: why);
+
+                    if (ref.outcome == ToleranceOutcome.boundedKept) {
+                      // Not merely close: exactly what choose() returns.
+                      final Wes2SetNChoice plain = choose(
+                        target: target,
+                        weights: bounded,
+                        reps: reps,
+                        rir: rir,
+                        preferredRep: preferred,
+                        prevWeight: prevW,
+                        toAbsolute: toAbs,
+                      )!;
+                      expect((c.weight, c.reps, c.e1rm, c.error),
+                          (plain.weight, plain.reps, plain.e1rm, plain.error),
+                          reason: why);
+                    }
+                    seen[ref.outcome] = (seen[ref.outcome] ?? 0) + 1;
+                    if (ref.outcome == ToleranceOutcome.expanded &&
+                        ref.extraSteps > mostSteps) {
+                      mostSteps = ref.extraSteps;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // The sweep really exercised every part of the rule.
+      for (final ToleranceOutcome o in ToleranceOutcome.values) {
+        expect(seen[o] ?? 0, greaterThan(100), reason: '${o.name}: $seen');
+      }
+      expect(mostSteps, greaterThan(50), reason: 'long expansions covered');
+    });
+
+    test('a mistyped load stays cheap and still ends on a valid weight', () {
+      // Stepping 2.5 kg at a time from 1e9 would take hundreds of millions of
+      // steps. Beyond about 1e10 a single step is too small to register.
+      for (final double prev in const <double>[1e6, 1e9, 1e12, 1e15]) {
+        for (final List<int> reps in <List<int>>[
+          const <int>[2],
+          Wes2SetNSolver.repCandidates(preferredRep: 1),
+        ]) {
+          scored.clear();
+          final Wes2SetNChoice c = expand(
+            target: 9999, // the cascade's own upper limit
+            prevWeight: prev,
+            reps: reps,
+            rir: 3,
+            keep: (w) => w > 0,
+          )!;
+          expect(Wes2SetNSolver.isWithinTolerance(c.error), isTrue,
+              reason: '$prev $reps → $c');
+          expect(grid25.contains(c.weight), isTrue, reason: '$c');
+          expect(scored.length, lessThan(20000), reason: '$prev $reps');
+        }
+      }
+    });
+
+    test('invalid numbers and empty lists behave exactly as before', () {
+      for (final double bad in const <double>[
+        double.nan,
+        double.infinity,
+        double.negativeInfinity,
+      ]) {
+        scored.clear();
+        expand(target: bad, prevWeight: 100, reps: const <int>[1, 2]);
+        expect(scored.every((w) => w >= 95), isTrue, reason: 'target $bad');
+      }
+      expect(
+          expand(
+              target: 90,
+              prevWeight: 100,
+              weights: const <double>[],
+              reps: const <int>[1]),
+          isNull);
+      expect(
+          expand(
+              target: 90,
+              prevWeight: 100,
+              reps: const <int>[],
+              preferredRep: 1),
+          isNull);
     });
   });
 }

@@ -26,6 +26,8 @@
 /// [toAbsolute] hook. Absolute and display kilos are never compared.
 library;
 
+import 'dart:math' as math;
+
 import 'increment_grid.dart';
 import 'periodization_model_utils.dart';
 
@@ -142,8 +144,17 @@ class Wes2SetNSolver {
   /// Only an ACTUAL previous-set RIR strictly above this unlocks heavier loads.
   static const double highRirThreshold = 2.5;
 
+  /// The largest absolute E1RM error, in kg, the bounded search may leave
+  /// before lighter weights are tried. See [chooseExpandingDown].
+  static const double e1rmToleranceKg = 1.2;
+
   /// Errors within this of each other count as equal and go to the tie-breakers.
   static const double _errEps = 1e-9;
+
+  /// True when [error] needs no further search. Exactly [e1rmToleranceKg] is
+  /// still within tolerance.
+  static bool isWithinTolerance(double error) =>
+      error <= e1rmToleranceKg + _errEps;
 
   /// True when the previous set's ACTUAL RIR permits heavier generated loads.
   ///
@@ -313,5 +324,119 @@ class Wes2SetNSolver {
     }
 
     return best;
+  }
+
+  /// [choose], then lighter weights when its winner misses the target by more
+  /// than [e1rmToleranceKg].
+  ///
+  /// A bounded winner within tolerance is returned untouched. Otherwise the
+  /// members of [grid] below [weightCandidates] are tried one at a time, each
+  /// with every one of [repCandidates]:
+  ///
+  ///  * the first member with a pairing within tolerance ends the search, and
+  ///    the best pairing AT THAT MEMBER wins;
+  ///  * if no member has one, the closest pairing of the whole search wins, by
+  ///    the same scoring and tie ladder as [choose].
+  ///
+  /// This only ever adds lighter weights and never moves the rep window. It is
+  /// for GENERATED weights: a typed or BB3-locked weight must use [choose].
+  ///
+  /// ## Why it ends, and stays cheap
+  ///
+  /// E1RM is load × f(reps + RIR), so for any one rep count a lighter weight
+  /// always scores lower, and the same reps score highest and lowest at every
+  /// weight. Those two reps are found by scoring, not from the rep order: f
+  /// drops sharply where the formula changes at 25 total reps.
+  ///
+  ///  * Once the highest-scoring rep is at or below the target, every lighter
+  ///    weight is further from it, so the search stops.
+  ///  * While even the lowest-scoring rep is over the target by more than the
+  ///    tolerance, no weight can be accepted and each lighter one is closer
+  ///    than the last. A binary search skips that stretch, resuming on a grid
+  ///    member that is still inside it, so the result is the same as stepping
+  ///    through every member. Weight entries have no upper limit: without
+  ///    this, one mistyped load could mean millions of steps.
+  ///
+  /// [keepCandidate] must be monotonic: if it rejects a weight, it must reject
+  /// every lighter one. [toAbsolute] must never turn a lighter weight into a
+  /// heavier load.
+  static Wes2SetNChoice? chooseExpandingDown({
+    required double targetE1rm,
+    required List<double> weightCandidates,
+    required List<int> repCandidates,
+    required double thisRir,
+    required int preferredRep,
+    required double previousResolvedDisplayWeight,
+    required IncrementGrid grid,
+    bool Function(double displayWeight)? keepCandidate,
+    double Function(double displayWeight)? toAbsolute,
+  }) {
+    Wes2SetNChoice? search(List<double> weights) => choose(
+          targetE1rm: targetE1rm,
+          weightCandidates: weights,
+          repCandidates: repCandidates,
+          thisRir: thisRir,
+          preferredRep: preferredRep,
+          previousResolvedDisplayWeight: previousResolvedDisplayWeight,
+          toAbsolute: toAbsolute,
+        );
+
+    final Wes2SetNChoice? bounded = search(weightCandidates);
+    if (bounded == null ||
+        !bounded.error.isFinite ||
+        isWithinTolerance(bounded.error)) {
+      return bounded;
+    }
+
+    double score(double w, int r) => PeriodizationModelUtils.calculateE1RM(
+        toAbsolute == null ? w : toAbsolute(w), r.toDouble(), thisRir);
+    bool keep(double w) => keepCandidate == null || keepCandidate(w);
+
+    double cursor = weightCandidates.reduce(math.min);
+    int lowestRep = repCandidates.first;
+    int highestRep = repCandidates.first;
+    for (final r in repCandidates) {
+      if (score(cursor, r) < score(cursor, lowestRep)) lowestRep = r;
+      if (score(cursor, r) > score(cursor, highestRep)) highestRep = r;
+    }
+
+    final searched = <double>[...weightCandidates];
+
+    // Skip the stretch where every rep is too heavy to be accepted.
+    bool tooHeavy(double w) =>
+        keep(w) &&
+        score(w, lowestRep) - targetE1rm > e1rmToleranceKg + _errEps;
+    if (tooHeavy(cursor)) {
+      double lo = 0.0;
+      double hi = cursor; // always tooHeavy
+      while (hi - lo > grid.primary) {
+        final double mid = lo + (hi - lo) / 2;
+        if (mid <= lo || mid >= hi) break; // out of floating-point precision
+        if (tooHeavy(mid)) {
+          hi = mid;
+        } else {
+          lo = mid;
+        }
+      }
+      final double resume = grid.next(hi);
+      if (resume < cursor) {
+        cursor = resume;
+        searched.add(cursor);
+      }
+    }
+
+    while (score(cursor, highestRep) > targetE1rm) {
+      final double? next = grid.previous(cursor);
+      // Bottom of the lattice, or a load too large for one step to register.
+      if (next == null || next >= cursor) break;
+      if (!keep(next)) break;
+      cursor = next;
+
+      final Wes2SetNChoice? here = search(<double>[cursor]);
+      if (here != null && isWithinTolerance(here.error)) return here;
+      searched.add(cursor);
+    }
+
+    return search(searched);
   }
 }

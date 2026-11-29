@@ -6,6 +6,8 @@ import 'package:localtest222/wes2_setn_solver.dart';
 import 'package:localtest222/increment_grid.dart';
 import 'package:localtest222/periodization_model_utils.dart';
 
+import 'support/wes2_tolerance_reference.dart';
+
 /// End-to-end cover for the WES2 Set 2+ bounded candidate cascade.
 ///
 /// `wes2_setn_solver_test.dart` pins the pure solver. This file proves the
@@ -17,6 +19,8 @@ import 'package:localtest222/periodization_model_utils.dart';
 
 const String _exId = 'ex_press';
 const String _exName = 'Seated Shoulder Dumbbell Press';
+const String _benchId = 'ex_bench';
+const String _benchName = 'Bench press, Barbell'; // drop-off group A
 const String _bwId = 'ex_pullup';
 const String _bwName = 'Pull-Up';
 /// Real timed exercise id from PeriodizationModelUtils._timedById.
@@ -948,5 +952,308 @@ void main() {
       expect(out.sets[i].weight.hintValue, load,
           reason: 'set ${i + 1} load must propagate unchanged');
     }
+  });
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // E1RM tolerance (DECISIONS.md S-19) through the real cascade.
+  // ───────────────────────────────────────────────────────────────────────────
+  group('E1RM tolerance through controller + hint service', () {
+    late Wes2SessionController controller;
+
+    void open({double primary = 2.5, double? secondary}) {
+      final Map<String, dynamic> settings = _settings(
+        repTarget: '1 x 5',
+        primary: primary,
+        secondary: secondary,
+        exerciseId: _benchId,
+      );
+      controller = Wes2SessionController(_day)
+        ..initIdentity(
+          actorUid: _uid,
+          actingUid: _uid,
+          isCoach: false,
+          activeBlockId: _blockId,
+          blockStartDate: _blockStart,
+          blockEndDate: _blockEnd,
+        )
+        ..setExerciseSettings(settings);
+      controller.setRows(
+        [
+          _row(List.generate(5, (i) => Wes2SetState(setIndex: i)),
+              exerciseId: _benchId, name: _benchName),
+        ],
+        controller.beginLoad(),
+      );
+      controller.applyHintContext(_service(settings), _blockId);
+    }
+
+    void type(int i, Wes2FieldKey k, String v) => controller.updateSetField(
+        exerciseId: _benchId, setIndex: i, fieldKey: k, rawText: v);
+
+    void typeSet(int i, String w, String r, String rir) {
+      type(i, Wes2FieldKey.weight, w);
+      type(i, Wes2FieldKey.reps, r);
+      type(i, Wes2FieldKey.rir, rir);
+    }
+
+    Wes2SetState setAt(int i) => controller.rows.first.sets[i];
+
+    /// The reported session: three sets logged, then Set 4's reps and RIR.
+    void typeSession({bool rirFirst = false}) {
+      typeSet(0, '150', '1', '4');
+      typeSet(1, '160', '1', '2');
+      typeSet(2, '170', '1', '0.5');
+      if (rirFirst) {
+        type(3, Wes2FieldKey.rir, '3');
+        type(3, Wes2FieldKey.reps, '2');
+      } else {
+        type(3, Wes2FieldKey.reps, '2');
+        type(3, Wes2FieldKey.rir, '3');
+      }
+    }
+
+    String hints(Wes2SetState x) =>
+        '${x.weight.hintValue}x${x.reps.hintValue}@${x.rir.hintValue}';
+
+    /// Group A: 5.5 kg, reduced then removed as the previous RIR rises.
+    double targetAfter(Wes2SetState prev) {
+      final double rir = prev.rir.actualValue ?? prev.rir.hintValue ?? 0.0;
+      final double drop =
+          rir > 2.0 ? 0.0 : (rir >= 1.8 ? 5.5 * 0.8 : 5.5);
+      return _e1rm(_resolvedW(prev), _resolvedR(prev), rir) - drop;
+    }
+
+    test('29 Nov bench press: Set 4 suggests 147.5 x 2 @ 3.0, not 165', () {
+      open();
+      typeSession();
+      expect(_e1rm(150, 1, 4), closeTo(168.75, 0.01));
+      expect(_e1rm(160, 1, 2), closeTo(169.41, 0.01));
+      expect(_e1rm(170, 1, 0.5), closeTo(172.39, 0.01));
+      final double target = targetAfter(setAt(2));
+      expect(target, closeTo(166.894, 0.001));
+
+      final Wes2SetState s4 = setAt(3);
+      expect(s4.weight.actualValue, isNull, reason: 'still only a suggestion');
+      expect(s4.weight.hintOrigin, FieldOrigin.modelHint);
+      expect(s4.weight.hintValue, 147.5);
+      expect(s4.reps.actualValue, 2);
+      expect(s4.rir.actualValue, 3.0);
+      expect(_e1rm(147.5, 2, 3), closeTo(165.9375, 1e-9));
+
+      // What the bounded search alone still gives: the reported 165 kg.
+      expect(
+        _bestLegal(
+          target: target,
+          prevDisplayWeight: 170,
+          prevActualRir: 0.5,
+          preferredRep: 2,
+          thisRir: 3,
+          repsOverride: const <int>[2],
+        ).weight,
+        165.0,
+      );
+    });
+
+    test('the order of entry and existing history make no difference', () {
+      open();
+      typeSession(rirFirst: true);
+      final String s4 = hints(setAt(3));
+      final String s5 = hints(setAt(4));
+      expect(setAt(3).weight.hintValue, 147.5);
+
+      PeriodizationModelUtils.savedWorkoutsList = [
+        {
+          'date': DateTime(2026, 1, 5),
+          'exercises': [
+            {
+              'exerciseId': _benchId,
+              'name': _benchName,
+              'sets': [
+                {'weight': 120.0, 'reps': 5, 'rir': 2.0},
+              ],
+            }
+          ],
+        }
+      ];
+      PeriodizationModelUtils.topSetsByExercise.clear();
+      open();
+      typeSession();
+      expect(hints(setAt(3)), s4, reason: 'anchored on live Set 3');
+      expect(hints(setAt(4)), s5);
+    });
+
+    test('Set 5 follows from the suggested 147.5, not from Set 3', () {
+      open();
+      typeSession();
+      final Wes2SetState s4 = setAt(3);
+      final Wes2SetState s5 = setAt(4);
+      final double target = targetAfter(s4);
+      expect(target, closeTo(165.9375, 1e-9), reason: 'RIR 3 means no drop');
+
+      final IncrementGrid grid = IncrementGrid(primary: 2.5);
+      final double rir = s5.rir.hintValue ?? 0.0;
+      final int centre = Wes2SetNSolver.centre(
+        targetE1rm: target,
+        absoluteWeight: 147.5,
+        thisRir: rir,
+        fallbackReps: 2,
+      ).rep;
+      final ToleranceReference ref = toleranceReference(
+        target: target,
+        bounded: Wes2SetNSolver.weightCandidates(
+          previousResolvedDisplayWeight: 147.5,
+          previousActualRir: 3.0, // entered on Set 4
+          grid: grid,
+        ),
+        reps: Wes2SetNSolver.repCandidates(preferredRep: centre),
+        rir: rir,
+        preferredRep: centre,
+        prevWeight: 147.5,
+        grid: grid,
+      );
+      expect((s5.weight.hintValue, s5.reps.hintValue), (ref.weight, ref.reps));
+    });
+
+    test('accepting 147.5 changes nothing, however often it is recomputed',
+        () {
+      open();
+      typeSession();
+      final String s4 = hints(setAt(3));
+      final String s5 = hints(setAt(4));
+
+      type(3, Wes2FieldKey.weight, '147.5');
+      expect(setAt(3).weight.actualValue, 147.5, reason: 'a real entry');
+      expect(hints(setAt(3)), s4);
+      expect(hints(setAt(4)), s5);
+
+      for (int i = 0; i < 5; i++) {
+        type(3, Wes2FieldKey.weight, '147.5');
+        expect(hints(setAt(3)), s4, reason: 'pass $i');
+        expect(hints(setAt(4)), s5, reason: 'pass $i');
+      }
+
+      type(3, Wes2FieldKey.weight, '');
+      expect(setAt(3).weight.actualValue, isNull);
+      expect(hints(setAt(3)), s4);
+      expect(hints(setAt(4)), s5);
+    });
+
+    test('an entered 165 stays 165, with reps entered or still free', () {
+      open();
+      typeSession();
+      type(3, Wes2FieldKey.weight, '165');
+      expect(setAt(3).weight.actualValue, 165.0);
+      expect(_resolvedW(setAt(3)), 165.0);
+      expect(targetAfter(setAt(3)), closeTo(185.625, 1e-9),
+          reason: 'Set 5 follows the entered weight');
+
+      // Reps free: only reps move, though the best still misses by 13 kg.
+      type(3, Wes2FieldKey.reps, '');
+      expect(setAt(3).weight.actualValue, 165.0);
+      expect(setAt(3).reps.hintValue, 1);
+      expect((_e1rm(165, 1, 3) - targetAfter(setAt(2))).abs(),
+          greaterThan(Wes2SetNSolver.e1rmToleranceKg));
+    });
+
+    test('a secondary increment is used: 148.75 is the first in tolerance',
+        () {
+      open(secondary: 1.25);
+      typeSession();
+      expect(setAt(3).weight.hintValue, 148.75);
+    });
+
+    test('a mistyped weight cannot hang the screen', () {
+      open();
+      typeSet(0, '1000000000', '1', '0.5');
+      type(1, Wes2FieldKey.reps, '2');
+      type(1, Wes2FieldKey.rir, '3');
+      for (int i = 1; i < 5; i++) {
+        final double w = setAt(i).weight.hintValue!;
+        expect(w.isFinite && w > 0, isTrue, reason: 'set ${i + 1}: $w');
+      }
+      type(1, Wes2FieldKey.reps, ''); // and with reps free
+      expect(setAt(1).weight.hintValue!, lessThan(10000));
+    });
+  });
+
+  group('E1RM tolerance: locks, RIR gate and bodyweight', () {
+    Wes2ExerciseRow run(
+      List<Wes2SetState> sets, {
+      String id = _benchId,
+      String name = _benchName,
+    }) =>
+        _compute(
+          _settings(repTarget: '1 x 5', exerciseId: id),
+          _row(sets, exerciseId: id, name: name),
+        );
+
+    test('a BB3 weight lock never moves; BB3 reps still allow a lighter weight',
+        () {
+      final Wes2SetState prev = _set(0, w: 170, r: 1, rir: 0.5);
+      final Wes2SetState weightLocked = run([
+        prev,
+        _set(1, rir: 3, wHint: 165, wHintOrigin: FieldOrigin.bb3Hint),
+      ]).sets[1];
+      expect(weightLocked.weight.hintValue, 165.0);
+      expect(weightLocked.weight.hintOrigin, FieldOrigin.bb3Hint);
+
+      final Wes2SetState repsLocked = run([
+        prev,
+        _set(1, rir: 3, rHint: 2, rHintOrigin: FieldOrigin.bb3Hint),
+      ]).sets[1];
+      expect(repsLocked.reps.hintValue, 2);
+      expect(repsLocked.reps.hintOrigin, FieldOrigin.bb3Hint);
+      expect(repsLocked.weight.hintValue, 147.5);
+    });
+
+    test('previous actual RIR below, at and above 2.5', () {
+      // Five reps @ 3 needs far less than 170, whatever the previous RIR.
+      double down(double rir) => run([
+            _set(0, w: 170, r: 1, rir: rir),
+            _set(1, r: 5, rir: 3),
+          ]).sets[1].weight.hintValue!;
+      // Target 182.15: 147.5 scores 183.10, a miss of 0.96.
+      expect(down(2.4), 147.5);
+      // Target 182.69: 147.5 misses by 0.42.
+      expect(down(2.5), 147.5);
+      // Target 183.23: 147.5 misses by 0.13.
+      expect(down(2.6), 147.5);
+
+      // One rep @ 0 needs more than 170: the upward rule is unchanged.
+      double up(double rir) => run([
+            _set(0, w: 170, r: 1, rir: rir),
+            _set(1, r: 1, rir: 0),
+          ]).sets[1].weight.hintValue!;
+      expect(up(2.4), 170.0);
+      expect(up(2.5), 170.0);
+      expect(up(2.6), 175.0);
+    });
+
+    test('a hinted previous RIR above 2.5 still unlocks nothing heavier', () {
+      final Wes2SetState s3 = run([
+        _set(0, w: 170, r: 1, rir: 3),
+        _set(1, w: 170, r: 1, rirHint: 3), // RIR not entered
+        _set(2, r: 1, rir: 0),
+      ]).sets[2];
+      expect(s3.weight.hintValue, lessThanOrEqualTo(170.0));
+    });
+
+    test('bodyweight: steps in added load, scores total load, stops at +0', () {
+      expect(PeriodizationModelUtils.bodyweightKgForDate(uid: _uid, asOf: _day),
+          80.0);
+      double s2(double prevAdded) => run(
+            [
+              _set(0, w: prevAdded, r: 1, rir: 0),
+              _set(1, r: 8, rir: 2),
+            ],
+            id: _bwId,
+            name: _bwName,
+          ).sets[1].weight.hintValue!;
+      // Group C: (80 + 40) - 1 = 119. 8 reps @ 2 scores total × 4/3, and
+      // +10 gives 120.0. Bounded alone stopped at +35 (153.3).
+      expect(s2(40), 10.0);
+      // (80 + 10) - 1 = 89 needs less than bodyweight: +0 is the closest.
+      expect(s2(10), 0.0);
+    });
   });
 }

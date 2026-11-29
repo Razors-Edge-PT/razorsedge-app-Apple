@@ -47,6 +47,14 @@ this plan, open to review.
   runner and prove each set consumes the previous set's final displayed
   actual/hint combination; existing passing suites do not substitute.
   (PLAN §15, `wes2_screen_cascade_e2e_test.dart`)
+* S-19 (2026-11-29) Set 2+ has an absolute E1RM tolerance of **1.2 kg**. The
+  bounded search runs first, unchanged, and its result stands when its error
+  is 1.2 kg or less. Otherwise a GENERATED weight may go lower, one valid
+  increment at a time, with the same rep window. The first increment with a
+  pairing within tolerance ends the search, and the best pairing at that
+  increment wins. If none has one, the closest pairing searched wins. Formulas,
+  drop-offs, RIR gating, the upward limits and their actual-RIR > 2.5 gate,
+  entered weights, BB3 locks, accepted hints and timed sets are unchanged.
 
 ## Rejected designs (evidence only)
 
@@ -182,6 +190,58 @@ this plan, open to review.
   same-value suppression assertion encoded the defect, and two reference models
   hard-coded the old rep centre. No cap, lock, legality or isolation assertion
   was weakened.
+
+## E1RM tolerance (2026-11-29, as built)
+
+Why: bench press, Set 3 = 170 × 1 @ 0.5 (E1RM 172.394), then 2 reps @ 3.0 on
+Set 4. The group A drop of 5.5 gives a target of 166.894. The bounded search
+could go no lower than 165, so it suggested 165 × 2 @ 3.0 = 185.625, a miss of
+18.731. It now suggests **147.5 × 2 @ 3.0 = 165.9375, a miss of 0.957**. 150
+still misses, by 1.856.
+
+* D-201 `Wes2SetNSolver.chooseExpandingDown` wraps `choose`, which is not
+  modified. The constant is `Wes2SetNSolver.e1rmToleranceKg`. Exactly 1.2 is
+  within tolerance, using the existing 1e-9 comparison margin.
+* D-202 Only the two branches that generate a weight call it: reps fixed, and
+  both free. The fixed-weight branch (entered or BB3) still calls `choose`, and
+  timed sets return before the solver.
+* D-203 The search steps with `IncrementGrid.previous`, so secondary and
+  non-uniform grids give only real members. It ends at the first of: a pairing
+  within tolerance; the highest-scoring rep at or below the target; the
+  lightest legal weight; or a load so large that one step no longer registers.
+* D-204 E1RM is load × f(reps + RIR), so for any rep count a lighter weight
+  scores lower. Once the highest-scoring rep is at or below the target, no
+  lighter weight can be closer. That rep is found by scoring and not assumed
+  to be the last, because f falls from 3.0 to about 1.87 past 25 total reps.
+* D-205 Weight entries have no upper limit and the target is capped at 9999,
+  so one step at a time from a mistyped 1,000,000,000 would take hundreds of
+  millions of steps. While even the lowest-scoring rep is over the target by
+  more than 1.2, no weight can be accepted and each lighter one is closer, so
+  a binary search skips to a grid member still inside that stretch. The
+  result is the same as trying every member;
+  `test/support/wes2_tolerance_reference.dart` does exactly that, and the
+  solver test compares the two across a sweep.
+* D-206 Five `origin/main` parity cases change, all one Set 2 (Chin-Up, Smart
+  Progression, +96.25 typed): +92.5 × 1 @ 3 misses by 1.2212, so +87.5 × 2 @ 3
+  (0.9655) replaces it. Sets 3 to 5 follow. The generated golden is untouched.
+  `wes2_origin_main_parity_test` lists the five with their old and new values,
+  and fails if an old value is not what the golden holds. Every other case
+  must still match exactly. No other existing expectation changed.
+
+For independent review (specified behaviour, not defects):
+
+* R-1 When the tolerance is out of reach, the closest pairing can be much
+  lighter for a small gain. 67.5 × 12 @ 1 with Set 2 planned at RIR 0: was
+  67.5 × 12 (miss 1.45), now 52.5 × 17 (miss 1.25, still out of tolerance).
+  Options: keep the bounded result when nothing is within tolerance, or
+  require a minimum gain.
+* R-2 A lighter generated weight becomes the next set's anchor, and only an
+  entered RIR above 2.5 lets a later generated weight rise. The rule is
+  unchanged, but the anchor can now fall further.
+* R-3 The tolerance is absolute, so it triggers more on heavy lifts. A
+  synthetic sweep with reps free (a script modelling the solver, not weighted
+  by real use) changed about 7% of group A cases at 40–100 kg and 20% at
+  102.5–250 kg on a 2.5 kg grid, and 28% at 40–250 kg on a 1.25 kg grid.
 
 ## Open
 
