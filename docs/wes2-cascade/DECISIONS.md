@@ -233,8 +233,10 @@ For independent review (specified behaviour, not defects):
 * R-1 When the tolerance is out of reach, the closest pairing can be much
   lighter for a small gain. 67.5 × 12 @ 1 with Set 2 planned at RIR 0: was
   67.5 × 12 (miss 1.45), now 52.5 × 17 (miss 1.25, still out of tolerance).
-  Options: keep the bounded result when nothing is within tolerance, or
-  require a minimum gain.
+  **Decided by Richard, 2026-11-29: keep this.** The tolerance is a target,
+  not a condition for showing a hint. When nothing is within it, the hint is
+  the closest valid result, within every existing constraint and without
+  changing entered or locked values. The code already did this.
 * R-2 A lighter generated weight becomes the next set's anchor, and only an
   entered RIR above 2.5 lets a later generated weight rise. The rule is
   unchanged, but the anchor can now fall further.
