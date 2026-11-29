@@ -46,11 +46,15 @@ class BigFiveShowcase extends StatelessWidget {
     required this.onAddProof,
     required this.onOpenProof,
     required this.onRemoveProof,
+    this.showTitle = true,
   });
 
   final ShowcaseView view;
   final WeightUnits units;
   final bool isOwner;
+
+  /// False where the LIFETIME BESTS tab above already is the title.
+  final bool showTitle;
 
   /// Owner taps "Add proof" for a specific record.
   final void Function(ShowcaseRecord record) onAddProof;
@@ -67,18 +71,19 @@ class BigFiveShowcase extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            ProfileSpacing.lg,
-            ProfileSpacing.sm,
-            ProfileSpacing.lg,
-            ProfileSpacing.sm,
+        if (showTitle)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              ProfileSpacing.lg,
+              ProfileSpacing.sm,
+              ProfileSpacing.lg,
+              ProfileSpacing.sm,
+            ),
+            child: Text(
+              'LIFETIME BESTS',
+              style: ProfileText.sectionTitle(context),
+            ),
           ),
-          child: Text(
-            'LIFETIME BESTS',
-            style: ProfileText.sectionTitle(context),
-          ),
-        ),
         ...showcase.categories.map(
           (ShowcaseCategorySnapshot c) => CategoryCard(
             key: ValueKey<String>('showcase-category-${c.category.key}'),

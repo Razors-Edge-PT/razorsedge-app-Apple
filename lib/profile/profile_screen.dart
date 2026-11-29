@@ -19,6 +19,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
@@ -41,6 +42,9 @@ import 'profile_services.dart';
 import 'ui/big_five_showcase.dart';
 import 'ui/media_detail_page.dart';
 import 'ui/media_grid.dart';
+import 'ui/monthly_showcase.dart';
+import 'ui/nz_month_builder.dart';
+import 'ui/performance_section.dart';
 import 'ui/profile_header.dart';
 import 'ui/profile_theme.dart';
 import 'ui/story_launch.dart';
@@ -125,6 +129,8 @@ class _ProfileScreenState extends State<ProfileScreen>
       viewerFriends: BuddyRepository().watchFriends,
       viewerOverride: () =>
           AccessGrantsRepository().watchHolds(ctx.actorUid),
+      signedInUid: () =>
+          FirebaseAuth.instance.authStateChanges().map((User? u) => u?.uid),
     )..start();
 
     setState(() => _controller = controller);
@@ -222,14 +228,26 @@ class _ProfileScreenState extends State<ProfileScreen>
                   targetUid: c.targetUid),
             ),
             SliverToBoxAdapter(
-              child: BigFiveShowcase(
-                view: c.showcase,
-                units: _units,
-                isOwner: c.isOwner,
-                onAddProof: (ShowcaseRecord r) => _pickProof(c, r),
-                onOpenProof: (ProofRecord p) => _openProof(c, p),
-                onRemoveProof: (ShowcaseRecord r, ProofRecord p) =>
-                    _removeProof(c, r, p),
+              child: PerformanceSection(
+                // Another athlete's profile starts from scratch: the default
+                // tab, with no choice carried over.
+                key: ValueKey<String>('performance:${c.targetUid}'),
+                lifetime: BigFiveShowcase(
+                  view: c.showcase,
+                  units: _units,
+                  isOwner: c.isOwner,
+                  showTitle: false,
+                  onAddProof: (ShowcaseRecord r) => _pickProof(c, r),
+                  onOpenProof: (ProofRecord p) => _openProof(c, p),
+                  onRemoveProof: (ShowcaseRecord r, ProofRecord p) =>
+                      _removeProof(c, r, p),
+                ),
+                monthly: NzMonthBuilder(
+                  builder: (_) => MonthlyShowcase(
+                    view: c.monthly,
+                    unitsFor: c.showcase.unitsFor,
+                  ),
+                ),
               ),
             ),
             SliverToBoxAdapter(

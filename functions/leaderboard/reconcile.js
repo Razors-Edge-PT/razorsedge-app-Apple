@@ -15,7 +15,10 @@
 //      increments its attempt count and leaves it for the next run. Items that
 //      exhausted maxAttempts are skipped (and counted) so they cannot starve
 //      the rest.
-//   5. refreshes the category medals (medals_firestore.js) of every board left
+//   5. moves the monthly profile snapshots still on an earlier month on to the
+//      current one — up to maxMonthlyRolls, and none on an ordinary day. A
+//      failure is reported and left for the next run.
+//   6. refreshes the category medals (medals_firestore.js) of every board left
 //      dirty by a failed refresh — bounded by maxMedalBoards — and, as a
 //      safety net, of the current month and all time. Each refresh is one
 //      idempotent transaction; a dirty marker is cleared only if nothing
@@ -32,6 +35,7 @@ const DEFAULT_LIMITS = {
   maxAttempts: 5,
   staleScanLimit: 100,
   maxMedalBoards: 50,
+  maxMonthlyRolls: 500,
 };
 
 /**
@@ -107,6 +111,18 @@ async function runReconciliation(deps, limits) {
       }
     }
     if (page.length < L.pageSize) break;
+  }
+
+  if (typeof deps.rollMonthlySnapshots === 'function') {
+    let roll;
+    try {
+      roll = await deps.rollMonthlySnapshots(L.maxMonthlyRolls);
+    } catch (err) {
+      roll = { rolled: 0, failures: [{ step: 'monthly-roll', error: String(err && err.message) }] };
+    }
+    counts.monthlyRolled = roll.rolled;
+    counts.monthlyRollFailed = roll.failures.length;
+    failures.push(...roll.failures.slice(0, Math.max(0, 20 - failures.length)));
   }
 
   // Medals last, so they see the entries the queue just recomputed.

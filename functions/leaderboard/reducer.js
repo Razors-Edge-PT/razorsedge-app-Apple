@@ -38,6 +38,8 @@ const {
 } = require('../showcase/reducer_v2');
 const { SHOWCASE_FORMULA_VERSION } = require('../showcase/e1rm_spec');
 const { RE_POINTS_FORMULA_VERSION } = require('../showcase/re_points');
+const { recordedBodyweight } = require('../showcase/bodyweight');
+const { winnerPerformance } = require('./monthly_performance');
 const { medalRankKeysOf } = require('./medals');
 const { isLeaderboardEligibleUid } = require('./eligibility');
 
@@ -153,6 +155,9 @@ function scoreDay(dateKey, v2Days, bodyweight, sex) {
       weight: record.weight,
       reps: record.reps,
       fingerprint: record.fingerprint,
+      // The rest of that set's performance, as scored (monthly_performance.js).
+      // Private here; shown only on the friend-gated profile.
+      ...winnerPerformance(def, record, recordedBodyweight(scoredDay.bodyweight)),
     };
     if (betterWinner(cand, winners[def.category])) winners[def.category] = cand;
   }

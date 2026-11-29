@@ -879,6 +879,7 @@ function rebuildIo(uid) {
       recomputeMonth: L.recomputeMonth,
       recomputeDates: L.recomputeDates,
       refreshAllTime: L.refreshAllTime,
+      refreshMonthly: L.refreshMonthly,
       LEADERBOARD_FORMULA_VERSION: R.LEADERBOARD_FORMULA_VERSION,
     },
     async unit(expect, fn) {

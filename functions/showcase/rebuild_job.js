@@ -40,6 +40,7 @@
 //   lbDays    page through the V2 day contributions: write rePointDays and
 //             delete stale ones; collect the months they belong to
 //   lbMonths  one month per step: re-sum its entry; then the all-time entry,
+//             the monthly profile snapshot (also when the month is empty),
 //             the leaderboard state, and — if anything was touched after the
 //             publish — another fold/publish cycle replaying only those dates
 //
@@ -172,6 +173,7 @@ function maxKey(a, b) {
 //   v2 / lb                        plain stores for reads outside the unit
 //   leaderboard                    { scoreDay, periodKeyOf, recomputeMonth,
 //                                    recomputeDates, refreshAllTime,
+//                                    refreshMonthly,
 //                                    LEADERBOARD_FORMULA_VERSION }
 
 async function stepDays(io, job) {
@@ -328,6 +330,7 @@ async function stepLbMonths(io, job) {
   }
   return io.unit(job, async ({ lb, job: fresh }) => {
     await L.refreshAllTime(lb);
+    await L.refreshMonthly(lb);
     if ((fresh.touches || 0) !== (fresh.lbTouches || 0)) {
       const cycles = (fresh.cycles || 0) + 1;
       if (cycles > MAX_CYCLES) {
@@ -436,6 +439,7 @@ function memoryIo(v2, lb, options) {
       recomputeMonth: L.recomputeMonth,
       recomputeDates: L.recomputeDates,
       refreshAllTime: L.refreshAllTime,
+      refreshMonthly: L.refreshMonthly,
       LEADERBOARD_FORMULA_VERSION: R.LEADERBOARD_FORMULA_VERSION,
     },
     async unit(expect, fn) {

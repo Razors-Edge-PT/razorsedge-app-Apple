@@ -7,6 +7,8 @@
 //   users/{uid}/showcase/leaderboardState      { formulaVersion, builtAtMs }
 //   leaderboards/{periodKey}                   period doc (YYYY-MM | all_time)
 //   leaderboards/{periodKey}/entries/{uid}     public ranked entry
+//   users_showcase_monthly/{uid}               friend-gated monthly profile
+//                                              snapshot (monthly_performance.js)
 //
 // Every one of them is derived — from the V2 day contributions, the weigh-ins,
 // the athlete's sex, profileShowcaseV2 and the public identity — and can be
@@ -17,6 +19,9 @@
 // recomputed from its surviving sources, and each affected month's entry is
 // RE-SUMMED from all of that month's day documents (at most 31). Duplicate,
 // retried or out-of-order deliveries therefore converge on the same values.
+// The monthly profile snapshot is rebuilt from those same reads, in the same
+// transaction, so its totals always equal the leaderboard's — and, unlike an
+// entry, it does not depend on leaderboard visibility.
 //
 // ── Cost ────────────────────────────────────────────────────────────────────
 // A workout write touches one date: its V2 contributions, one bounded weigh-in
@@ -35,6 +40,7 @@ const {
   monthEntryFromDays,
   allTimeEntryFromSnapshot,
 } = require('./reducer');
+const { liveWindow, nextPeriodKey, needsPerformance, monthlySnapshot } = require('./monthly_performance');
 const { scoringSexOf } = require('../showcase/re_points');
 const { resolveBodyweights, canonicalJson } = require('../showcase/store');
 
@@ -100,28 +106,99 @@ function isBuilt(state) {
 }
 
 /**
+ * The months the monthly profile snapshot covers, or [] for a store that does
+ * not publish one.
+ */
+function liveMonthsOf(store) {
+  return typeof store.liveMonths === 'function' ? store.liveMonths() : [];
+}
+
+/** Lists the day documents of every month in [periods] not yet in [monthDays]. */
+async function loadMonths(store, periods, monthDays) {
+  for (const p of periods) {
+    if (!monthDays.has(p)) monthDays.set(p, await store.listRePointDaysForPeriod(p));
+  }
+}
+
+/** The dates of [live] whose day documents predate winner performance. */
+function legacyDates(live, monthDays) {
+  return live.flatMap((p) => monthDays.get(p).filter(needsPerformance).map((d) => d.dateKey));
+}
+
+/**
+ * Publishes the monthly profile snapshot from [monthDays], which must hold
+ * every live month. Returns 'set', or 'unchanged' (nothing is written).
+ */
+async function publishMonthly(store, live, monthDays) {
+  const next = monthlySnapshot(live, monthDays, LEADERBOARD_FORMULA_VERSION);
+  if (sameDoc(next, await store.getMonthlySnapshot())) return 'unchanged';
+  await store.setMonthlySnapshot(next);
+  return 'set';
+}
+
+/**
+ * Rebuilds the monthly profile snapshot without a training change: the final
+ * step of a rebuild job, the daily month roll-forward and the backfill. Days
+ * written before winners kept their performance are re-scored first.
+ *
+ * Returns publishMonthly's result, or 'unsupported'.
+ */
+async function refreshMonthly(store) {
+  const live = liveMonthsOf(store);
+  if (live.length === 0) return 'unsupported';
+  const monthDays = new Map();
+  await loadMonths(store, live, monthDays);
+  const legacy = legacyDates(live, monthDays);
+  if (legacy.length) return (await recomputeDates(store, legacy)).monthly;
+  return publishMonthly(store, live, monthDays);
+}
+
+/**
  * Recomputes the day documents of [dateKeys] and re-sums every month they
  * belong to. `v2ByDate` optionally supplies the dates' V2 contributions (a
  * range read already made them available).
  *
- * Returns { days: [changed dateKeys], periods: [re-summed periodKeys] }.
+ * When a live month is touched, the monthly profile snapshot is republished
+ * too, and any of its days written before winners kept their performance are
+ * recomputed with the rest — the same deterministic recomputation, from the
+ * same V2 contributions, read as one range bounded by the live months.
+ *
+ * Returns { days: [changed dateKeys], periods: [re-summed periodKeys],
+ * monthly: publishMonthly's result, or null when no live month is touched }.
  */
 async function recomputeDates(store, dateKeys, v2ByDate) {
-  const keys = [...new Set(dateKeys.filter((d) => periodKeyOf(d)))].sort();
-  if (keys.length === 0) return { days: [], periods: [] };
-  const periods = [...new Set(keys.map(periodKeyOf))].sort();
+  let keys = [...new Set(dateKeys.filter((d) => periodKeyOf(d)))].sort();
+  if (keys.length === 0) return { days: [], periods: [], monthly: null };
+  let periods = [...new Set(keys.map(periodKeyOf))].sort();
 
-  // Reads first (transaction contract): sources, then the months' days.
-  const byDate = v2ByDate || (await store.getV2DaysForDates(keys));
+  // Reads first (transaction contract): sources, then the months' days. The
+  // month queries come last, and the touched months last of all: they are what
+  // two changes by one athlete conflict on, so nothing that can be read
+  // earlier is read while they are held.
+  let byDate = v2ByDate || (await store.getV2DaysForDates(keys));
+  const sex = scoringSexOf(await store.getScoringSex());
+  const identity = await store.getPublicProfile();
+  const visible = await visibleOf(store);
+  const liveMonths = liveMonthsOf(store);
+  const live = periods.some((p) => liveMonths.includes(p)) ? liveMonths : [];
+  const monthDays = new Map();
+  await loadMonths(store, live.filter((p) => !periods.includes(p)), monthDays);
+  await loadMonths(store, periods, monthDays);
+
+  const requested = new Set(keys);
+  const legacy = legacyDates(live, monthDays).filter((d) => !requested.has(d)).sort();
+  if (legacy.length) {
+    const last = periodKeyOf(legacy[legacy.length - 1]);
+    const stored = groupByDate(await store.listV2DaysInRange(legacy[0], `${nextPeriodKey(last)}-01`));
+    byDate = new Map(byDate);
+    for (const d of legacy) byDate.set(d, stored.get(d) || []);
+    keys = [...keys, ...legacy].sort();
+    periods = [...new Set(keys.map(periodKeyOf))].sort();
+  }
   // V2 day contributions carry the bodyweight recorded for their date; only a
   // contribution stored without one needs a lookup.
   const needBw = keys.filter((d) => (byDate.get(d) || []).some((x) => !('bodyweight' in x)));
   const bwByDate = await bodyweightsFor(store, needBw);
-  const sex = scoringSexOf(await store.getScoringSex());
-  const identity = await store.getPublicProfile();
-  const visible = await visibleOf(store);
-  const monthDays = new Map();
-  for (const p of periods) monthDays.set(p, await store.listRePointDaysForPeriod(p));
 
   const changedDays = [];
   for (const d of keys) {
@@ -147,11 +224,15 @@ async function recomputeDates(store, dateKeys, v2ByDate) {
     if (entry) await store.setEntry(p, entry);
     else await store.deleteEntry(p);
   }
+  const monthly = live.length ? await publishMonthly(store, live, monthDays) : null;
   if (typeof store.notePeriods === 'function') store.notePeriods(periods);
-  return { days: changedDays, periods };
+  return { days: changedDays, periods, monthly };
 }
 
-/** Re-sums ONE month's entry from all of that month's day documents. */
+/**
+ * Re-sums ONE month's entry from all of that month's day documents and, for a
+ * live month, republishes the monthly profile snapshot with it.
+ */
 async function recomputeMonth(store, periodKey) {
   const days = await store.listRePointDaysForPeriod(periodKey);
   const identity = await store.getPublicProfile();
@@ -159,6 +240,12 @@ async function recomputeMonth(store, periodKey) {
   const entry = visible ? monthEntryFromDays(store.uid, periodKey, days, identity) : null;
   if (entry) await store.setEntry(periodKey, entry);
   else await store.deleteEntry(periodKey);
+  const live = liveMonthsOf(store);
+  if (live.includes(periodKey)) {
+    const monthDays = new Map([[periodKey, days]]);
+    await loadMonths(store, live, monthDays);
+    await publishMonthly(store, live, monthDays);
+  }
   if (typeof store.notePeriods === 'function') store.notePeriods([periodKey]);
   return entry;
 }
@@ -224,6 +311,10 @@ async function rebuildUser(store) {
     else await store.deleteEntry(p);
   }
   if (typeof store.notePeriods === 'function') store.notePeriods([...periods]);
+  const live = liveMonthsOf(store);
+  if (live.length) {
+    await publishMonthly(store, live, new Map(live.map((p) => [p, all.filter((x) => x.periodKey === p)])));
+  }
   const allTime = await refreshAllTime(store);
   // Only mark the athlete built once their profile V2 exists: a build from no
   // V2 at all must not stop the first real V2 build from being picked up.
@@ -237,9 +328,10 @@ async function rebuildUser(store) {
  * athlete when their leaderboard was never built or was built under another
  * formula; otherwise recomputes only the requested dates.
  *
- * request: { dateKeys?: string[], sinceDateKey?, untilDateKey?, full? }
+ * request: { dateKeys?: string[], sinceDateKey?, untilDateKey?, full?, monthly? }
  *   sinceDateKey/untilDateKey select every date with V2 contributions in
  *   [since, until) — until exclusive, absent = open-ended.
+ *   monthly refreshes only the monthly profile snapshot (the month rolled over).
  */
 async function applyRequest(store, request) {
   const req = request || {};
@@ -253,6 +345,7 @@ async function applyRequest(store, request) {
     }
     return Object.assign({ path: 'rebuild' }, await rebuildUser(store));
   }
+  if (req.monthly) return { path: 'monthly', days: [], periods: [], monthly: await refreshMonthly(store) };
   if (req.sinceDateKey !== undefined) {
     const v2 = await store.listV2DaysInRange(req.sinceDateKey || '', req.untilDateKey || null);
     const byDate = groupByDate(v2);
@@ -270,6 +363,8 @@ async function applyRequest(store, request) {
  * `v2Days()` returns the athlete's V2 day contributions (array); the other
  * options mirror memoryStoreV2 (bodyweightAsOf, sex) plus `publicProfile()` and
  * `leaderboardVisible` (value or function; absent = visible).
+ * `currentPeriodKey` (value or function) turns on the monthly profile
+ * snapshot, kept in `_monthly`.
  * `entries` may be shared between several athletes' stores to model the
  * leaderboard collections.
  */
@@ -280,8 +375,20 @@ function memoryLeaderboardStore(uid, options) {
   let state = null;
   const periods = o.periods || new Set();
   const v2 = () => (typeof o.v2Days === 'function' ? o.v2Days() : []);
+  const valueOf = (v) => (typeof v === 'function' ? v() : v);
+  const monthly = { snapshot: null, writes: 0 };
   return {
     uid,
+    ...(o.currentPeriodKey === undefined
+      ? {}
+      : { liveMonths: () => liveWindow(valueOf(o.currentPeriodKey)) }),
+    async getMonthlySnapshot() {
+      return monthly.snapshot;
+    },
+    async setMonthlySnapshot(next) {
+      monthly.snapshot = JSON.parse(JSON.stringify(next));
+      monthly.writes += 1;
+    },
     async getState() {
       return state;
     },
@@ -344,6 +451,7 @@ function memoryLeaderboardStore(uid, options) {
     _days: days,
     _entries: entries,
     _periods: periods,
+    _monthly: monthly,
   };
 }
 
@@ -352,6 +460,7 @@ module.exports = {
   sameDoc,
   recomputeMonth,
   recomputeDates,
+  refreshMonthly,
   refreshAllTime,
   rebuildUser,
   applyRequest,

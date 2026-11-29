@@ -395,6 +395,17 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // users_showcase_monthly/{userId}: the profile's THIS MONTH snapshot — the
+    // credited sets behind the monthly leaderboard total, with their dates,
+    // loads and historical bodyweight (functions/leaderboard/
+    // monthly_performance.js). EXACTLY the audience of users_showcase above;
+    // change the two together. Independent of leaderboard visibility. Written
+    // ONLY by the leaderboard functions (Admin SDK).
+    match /users_showcase_monthly/{userId} {
+      allow read: if canReadSocial(userId) || isCoachFor(userId);
+      allow write: if false;
+    }
+
 
     // ======================================================
     // RE POINTS LEADERBOARD (server-derived projections)

@@ -31,6 +31,13 @@
 /// closed. The one addition is the holder of the support profile + DM
 /// override ([viewerOverride]; social/access_grants.dart): the rules give it
 /// friend-equivalent READ access, so it is shown what a friend is shown.
+///
+/// ── Whose monthly scores a visitor sees ─────────────────────────────────────
+/// The rules decide, exactly as for the lifetime showcase. What this adds is about copies already on the device, because the Firestore cache
+/// outlives both a friendship and a sign-out: a saved copy is used only by the
+/// owner and by a visitor currently known to be a friend, everyone else needs
+/// the server's answer, and what was read is dropped the moment a friendship
+/// or the session ends ([monthly]).
 library;
 
 import '../units/exercise_unit_registry.dart';
@@ -42,6 +49,7 @@ import 'package:flutter/widgets.dart';
 import '../wes2_video/set_video_coordinator.dart';
 
 import 'core/media_models.dart';
+import 'core/monthly_performance.dart';
 import 'core/showcase_models.dart';
 import 'data/identity_repository.dart';
 import 'data/media_repository.dart';
@@ -65,6 +73,7 @@ class ProfileController extends ChangeNotifier {
     DateTime Function()? clock,
     Stream<List<String>> Function()? viewerFriends,
     Stream<bool> Function()? viewerOverride,
+    Stream<String?> Function()? signedInUid,
   })  : _now = clock ?? DateTime.now,
         _profiles = profiles,
         _identity = identity,
@@ -74,7 +83,8 @@ class ProfileController extends ChangeNotifier {
         _staging = staging,
         _uploader = uploader,
         _viewerFriends = viewerFriends,
-        _viewerOverride = viewerOverride;
+        _viewerOverride = viewerOverride,
+        _signedInUid = signedInUid;
 
   /// Whose profile is on screen.
   final String targetUid;
@@ -98,6 +108,12 @@ class ProfileController extends ChangeNotifier {
   /// Whether the SIGNED-IN account holds the support profile + DM override.
   /// Null means none is known: the visitor is an ordinary one.
   final Stream<bool> Function()? _viewerOverride;
+
+  /// The account signed in now, live. [actorUid] is only who it was when this
+  /// page opened, and a page can outlive its session.
+  final Stream<String?> Function()? _signedInUid;
+
+  bool _sessionEnded = false;
 
   /// True only when the signed-in user owns this profile.
   bool get isOwner => actorUid == targetUid;
@@ -127,6 +143,33 @@ class ProfileController extends ChangeNotifier {
 
   ShowcaseView _showcaseView = ShowcaseView.empty;
   ShowcaseView get showcase => _showcaseView;
+
+  MonthlySource _monthly = const MonthlySource.pending();
+
+  /// The THIS MONTH section, for the New Zealand month it is right now
+  /// (NzMonthBuilder rebuilds it when that changes).
+  MonthlyView get monthly {
+    if (_sessionEnded) return _resolveMonthly(const MonthlySource.denied());
+    if (isOwner && _monthly.isDenied) {
+      // Owners are always allowed, so a refusal is a fault, not privacy.
+      return _resolveMonthly(const MonthlySource.pending(), failed: true);
+    }
+    return _resolveMonthly(_monthly, failed: _failed.contains(_kMonthly));
+  }
+
+  MonthlyView _resolveMonthly(MonthlySource source, {bool failed = false}) =>
+      MonthlyView.resolve(
+        source,
+        now: _now(),
+        mayUseCache: isOwner || _viewerIsFriend,
+        listenerFailed: failed,
+      );
+
+  /// Forgets the monthly scores and asks the server for them again.
+  void _reloadMonthly() {
+    _monthly = const MonthlySource.pending();
+    _rebind(_kMonthly);
+  }
 
   List<ProfileMediaItem> _published = const <ProfileMediaItem>[];
   List<ProfileMediaItem> _pending = const <ProfileMediaItem>[];
@@ -241,6 +284,8 @@ class ProfileController extends ChangeNotifier {
   static const String _kPendingAvatar = 'pendingAvatar';
   static const String _kFriendship = 'friendship';
   static const String _kOverride = 'override';
+  static const String _kSession = 'session';
+  static const String _kMonthly = 'monthly';
 
   String? _gridError;
 
@@ -336,6 +381,7 @@ class ProfileController extends ChangeNotifier {
   void start() {
     ExerciseUnitRegistry.shared.addListener(_onUnitsChanged);
     _identityState = ProfileIdentity.empty(targetUid);
+    _watchSession();
 
     _bind(
       _kProfile,
@@ -348,6 +394,17 @@ class ProfileController extends ChangeNotifier {
               notifyListeners();
             },
             onError: (Object e) => _onStreamError(_kProfile, e),
+          ),
+    );
+
+    _bind(
+      _kMonthly,
+      () => _profiles.watchMonthly(targetUid).listen(
+            (MonthlySource next) {
+              _monthly = next;
+              notifyListeners();
+            },
+            onError: (Object e) => _onStreamError(_kMonthly, e),
           ),
     );
 
@@ -437,6 +494,27 @@ class ProfileController extends ChangeNotifier {
     );
   }
 
+  /// Hides the monthly scores while anyone but [actorUid] is signed in. Not
+  /// left to the rules alone: offline, no refusal would ever arrive.
+  void _watchSession() {
+    final Stream<String?> Function()? source = _signedInUid;
+    if (source == null) return;
+    _bind(
+      _kSession,
+      () => source().listen(
+            (String? uid) {
+              final bool ended = uid != actorUid;
+              if (ended == _sessionEnded) return;
+              _sessionEnded = ended;
+              // Nothing read in one session is kept for the next, and a
+              // listener refused while signed out does not come back.
+              _reloadMonthly();
+            },
+            onError: (Object e) => _onStreamError(_kSession, e),
+          ),
+    );
+  }
+
   /// A visitor's stories follow the friendship, live: listening starts when
   /// the signed-in account and this profile are confirmed friends and stops —
   /// ring and all — the moment they are not.
@@ -473,13 +551,18 @@ class ProfileController extends ChangeNotifier {
     _viewerIsFriend = friend;
     if (friend) {
       _bindStories();
+      // Refused before they were friends: ask again now.
+      if (_monthly.isDenied) _reloadMonthly();
       return;
     }
     _unbind(_kStories);
     _storyExpiryTimer?.cancel();
     _storyExpiryTimer = null;
     _liveStories = const <StoryItem>[];
-    notifyListeners();
+    // What was read as a friend goes too, and the server is asked again: an
+    // open listener is not told at once that access ended. Someone still
+    // allowed (an assigned coach) gets it back with that answer.
+    _reloadMonthly();
   }
 
   /// The OWNER's per-exercise units: what they published (on this very

@@ -8,6 +8,8 @@
 //   leaderboards/{periodKey}                   { periodKey, kind, status, ... }
 //   leaderboards/{periodKey}/entries/{uid}     public ranked entry
 //   leaderboardRecalcQueue/{uid}               private retry queue (server only)
+//   users_showcase_monthly/{uid}               friend-gated monthly profile
+//                                              (monthly_performance.js)
 //
 // ── Who calls what ──────────────────────────────────────────────────────────
 //   showcaseOnWorkoutWrite   → applyForWorkout      (after profile V2 changed)
@@ -18,6 +20,7 @@
 //   leaderboardOnVisibilityWrite (users)            → withdraw / rebuild on the
 //                                                     athlete's own choice
 //   leaderboardReconcileDaily (scheduled)           → queue, stale, month close,
+//                                                     monthly profile roll-forward,
 //                                                     then the age maintenance
 // A failed recomputation is queued, never lost; every path is idempotent.
 //
@@ -29,6 +32,10 @@
 // entry. No job, retry, backfill or out-of-order event can republish a hidden
 // athlete. Their private rePointDays keep being maintained, so opting back in
 // rebuilds every board from data that is still there.
+//
+// The monthly profile follows PROFILE visibility, not this choice: it is kept
+// up to date for a hidden or excluded athlete too. It is written only to its
+// own friend-gated document, never to users_public.
 
 'use strict';
 
@@ -53,6 +60,7 @@ const {
   identityOf,
   sameIdentity,
 } = require('./reducer');
+const { liveWindow } = require('./monthly_performance');
 const { isBuilt, applyRequest, refreshAllTime } = require('./store');
 const { runReconciliation, requestsOfItem, mergeQueueItem } = require('./reconcile');
 const medalsFs = require('./medals_firestore');
@@ -64,6 +72,13 @@ const {
 } = require('./eligibility');
 
 const QUEUE_COLLECTION = 'leaderboardRecalcQueue';
+
+/**
+ * The friend-gated monthly profile snapshots, one document per athlete. Like
+ * `users_showcase` (see showcase/firestore_store.js), the name sorts after
+ * `users/`, so it is locked after the day documents it is built from.
+ */
+const MONTHLY_COLLECTION = 'users_showcase_monthly';
 
 function db() {
   return admin.firestore();
@@ -86,6 +101,9 @@ function entryRef(periodKey, uid) {
 function queueRef(uid) {
   return db().collection(QUEUE_COLLECTION).doc(uid);
 }
+function monthlyRef(uid) {
+  return db().collection(MONTHLY_COLLECTION).doc(uid);
+}
 function publicRef(uid) {
   return db().collection('users_public').doc(uid);
 }
@@ -95,8 +113,9 @@ function serverTime() {
 
 /**
  * The period key of "now" on the calendar the athletes train on. Only used to
- * decide which months are over and which entry carries a live identity —
- * never to date a workout, which always uses its own dateKey.
+ * decide which months are over, which entry carries a live identity and which
+ * months the monthly profile covers — never to date a workout, which always
+ * uses its own dateKey.
  */
 function currentPeriodKey(nowMs) {
   return localDateKey(new Date(nowMs || Date.now()), BODYWEIGHT_TZ).slice(0, 7);
@@ -105,9 +124,10 @@ function currentPeriodKey(nowMs) {
 /**
  * Buffered leaderboard store for one athlete. V2 contributions, weigh-ins and
  * sex are read through the showcase V2 store (same queries, same rules as the
- * profile); writes are queued and handed over by flush().
+ * profile); writes are queued and handed over by flush(). [nowMs] (default:
+ * now) only decides the months the monthly profile snapshot covers.
  */
-function leaderboardStore(uid, reader) {
+function leaderboardStore(uid, reader, nowMs) {
   const v2 = showcaseFs.bufferedStore(uid, reader, showcaseFs.LAYOUT_V2);
   const pending = new Map();
   const noted = new Set();
@@ -211,6 +231,15 @@ function leaderboardStore(uid, reader) {
     async deleteEntry(p) {
       queueDelete(entryRef(p, uid));
     },
+    liveMonths: () => liveWindow(currentPeriodKey(nowMs)),
+    async getMonthlySnapshot() {
+      const s = await reader.get(monthlyRef(uid));
+      return s.exists ? s.data() : null;
+    },
+    // Replaced whole, so a finished month leaves nothing behind.
+    async setMonthlySnapshot(next) {
+      queueSet(monthlyRef(uid), Object.assign({}, next, { updatedAtMs: Date.now() }));
+    },
     notePeriods(list) {
       for (const p of list) noted.add(p);
     },
@@ -263,11 +292,11 @@ async function ensurePeriods(periodKeys, nowMs) {
  * the bounded rebuild job. While that job is active this does nothing (the job
  * re-scores every date itself).
  */
-async function applyRequestForUser(uid, request) {
+async function applyRequestForUser(uid, request, nowMs) {
   const req = request || {};
   let periods = [];
   const result = await db().runTransaction(async (tx) => {
-    const store = leaderboardStore(uid, showcaseFs.transactionReader(tx));
+    const store = leaderboardStore(uid, showcaseFs.transactionReader(tx), nowMs);
     const job = await store.getRebuildJob();
     const { isActive } = require('../showcase/rebuild_job');
     if (isActive(job)) return { path: 'job-active', days: [], periods: [] };
@@ -303,7 +332,10 @@ async function applyOrEnqueue(uid, request, reason) {
     return await applyRequestForUser(uid, request);
   } catch (err) {
     try {
-      await enqueueRecalc(uid, request, reason);
+      // An excluded account is never queued for the boards, but its private
+      // day scores and the monthly profile built from them must still recover.
+      if (isLeaderboardEligibleUid(uid)) await enqueueRecalc(uid, request, reason);
+      else await showcaseFs.requestRebuildFor(uid, { mode: 'leaderboard', reason });
     } catch (qErr) {
       logger.error('leaderboard enqueue failed', { uid, error: qErr });
     }
@@ -533,7 +565,9 @@ async function commitInChunks(ops) {
  * athletes move up) and republishes the live website and sex-filtered
  * snapshots at once rather than at the next hourly run.
  *
- * Never touches rePointDays, the showcase, workouts or anything else private.
+ * Never touches rePointDays, the showcase, workouts or anything else private —
+ * so a recalculation that was still queued, which those depend on, is handed
+ * to the rebuild job (it publishes nothing for a hidden athlete).
  * listDocuments() is used so a board whose root document is missing is still
  * covered.
  */
@@ -562,6 +596,9 @@ async function withdrawUser(uid, nowMs, options) {
       { silverUids: admin.firestore.FieldValue.arrayRemove(uid) }, { merge: true })),
     (b) => b.delete(queueRef(uid)),
   ];
+  if ((await queueRef(uid).get()).exists) {
+    await showcaseFs.requestRebuildFor(uid, { mode: 'leaderboard', reason: 'withdrawn' });
+  }
   await commitInChunks(ops);
 
   // Medals are re-derived from the remaining entries; a podium that named the
@@ -618,6 +655,42 @@ const leaderboardOnVisibilityWrite = onDocumentWritten(
     }
   },
 );
+
+/**
+ * Moves the monthly profile snapshots that still start at an earlier month on
+ * to the current one — up to [limit] athletes, found by an indexed query. It
+ * matches nothing on an ordinary day and reads each athlete once a month. The
+ * app does not wait for it: every snapshot already holds the next month. An
+ * athlete not built under the current formula gets a rebuild job instead.
+ */
+async function rollMonthlySnapshots(nowMs, limit, pageSize) {
+  const field = 'currentPeriodKey';
+  const size = pageSize || 50;
+  const out = { rolled: 0, failures: [] };
+  let seen = 0;
+  let after = null;
+  while (seen < limit) {
+    let q = db().collection(MONTHLY_COLLECTION)
+      .where(field, '<', currentPeriodKey(nowMs))
+      .orderBy(field)
+      .select(field)
+      .limit(Math.min(size, limit - seen));
+    if (after) q = q.startAfter(after);
+    const page = await q.get();
+    for (const doc of page.docs) {
+      seen += 1;
+      after = doc;
+      try {
+        const r = await applyRequestForUser(doc.id, { monthly: true, reason: 'month-roll' }, nowMs);
+        if (r.monthly === 'set') out.rolled += 1;
+      } catch (err) {
+        out.failures.push({ uid: doc.id, error: String((err && err.message) || err) });
+      }
+    }
+    if (page.size < size) break;
+  }
+  return out;
+}
 
 /** Firestore-backed dependencies for runReconciliation. */
 function reconcileDeps(nowMs) {
@@ -706,6 +779,7 @@ function reconcileDeps(nowMs) {
         { merge: true },
       );
     },
+    rollMonthlySnapshots: (limit) => rollMonthlySnapshots(nowMs, limit),
     allTimePeriodKey: ALL_TIME_PERIOD,
     refreshMedals: (periodKey) => medalsFs.refreshMedals(periodKey),
     listDirtyMedalBoards: (limit) => medalsFs.listDirtyMedalBoards(limit),
@@ -771,6 +845,9 @@ const leaderboardReconcileDaily = onSchedule(
 
 module.exports = {
   QUEUE_COLLECTION,
+  MONTHLY_COLLECTION,
+  monthlyRef,
+  rollMonthlySnapshots,
   leaderboardOnPublicProfileWrite,
   leaderboardOnShowcaseWrite,
   leaderboardOnVisibilityWrite,
@@ -786,6 +863,7 @@ module.exports = {
   handlePublicProfileWrite,
   leaderboardStore,
   applyRequestForUser,
+  applyOrEnqueue,
   applyForWorkout,
   applyForWeighIn,
   applyForRange,

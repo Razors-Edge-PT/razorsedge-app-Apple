@@ -36,6 +36,7 @@ import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
 
+import '../core/monthly_performance.dart';
 import '../core/showcase_models.dart';
 import '../core/showcase_v2_models.dart';
 
@@ -154,6 +155,12 @@ const String kProfileShowcasesCollection = 'users_showcase';
 const String kShowcaseV1Field = 'profileShowcaseV1';
 const String kShowcaseV2Field = 'profileShowcaseV2';
 
+/// The friend-gated THIS MONTH snapshot, one document per athlete, with the
+/// same audience as [kProfileShowcasesCollection]. There is no other copy:
+/// never read it from `users_public`, where the owner can write unknown
+/// fields and could publish a month they never trained.
+const String kProfileMonthlyCollection = 'users_showcase_monthly';
+
 /// The outcome of reading `users_showcase/{uid}`.
 @immutable
 class ShowcaseSource {
@@ -228,6 +235,39 @@ class ProfileRepository {
         _publicRef(uid).snapshots(includeMetadataChanges: true),
         _showcaseRef(uid).snapshots(),
       );
+
+  /// The THIS MONTH snapshot, live. Separate from [watch], so nothing that
+  /// happens to it can affect the identity or the lifetime showcase.
+  ///
+  /// Metadata changes are included: without them, a cached document the server
+  /// then confirms unchanged would never be reported as confirmed.
+  Stream<MonthlySource> watchMonthly(String uid) => monthlySources(_db
+      .collection(kProfileMonthlyCollection)
+      .doc(uid)
+      .snapshots(includeMetadataChanges: true));
+
+  /// [watchMonthly]'s reading of its snapshots: a refusal is an answer, any
+  /// other failure is an error on the stream.
+  @visibleForTesting
+  static Stream<MonthlySource> monthlySources(
+    Stream<DocumentSnapshot<Map<String, dynamic>>> snapshots,
+  ) =>
+      snapshots.transform(StreamTransformer<
+          DocumentSnapshot<Map<String, dynamic>>, MonthlySource>.fromHandlers(
+        handleData: (DocumentSnapshot<Map<String, dynamic>> s,
+                EventSink<MonthlySource> sink) =>
+            sink.add(MonthlySource.answered(
+          MonthlySnapshot.fromMap(s.data()),
+          isFromCache: s.metadata.isFromCache,
+        )),
+        handleError: (Object e, StackTrace st, EventSink<MonthlySource> sink) {
+          if (e is FirebaseException && e.code == 'permission-denied') {
+            sink.add(const MonthlySource.denied());
+          } else {
+            sink.addError(e, st);
+          }
+        },
+      ));
 
   /// [watch]'s combination of the identity and showcase streams.
   @visibleForTesting

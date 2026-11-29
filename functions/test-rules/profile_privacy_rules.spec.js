@@ -10,6 +10,7 @@
 //                                                   | override holder, assigned coach,
 //                                                   | super admin — read only
 //   users_showcase/{uid} write                    | nobody (server / Admin SDK only)
+//   users_showcase_monthly/{uid} (THIS MONTH)     | exactly as users_showcase/{uid}
 //   users_public identity, usernames index          | any signed-in user (search)
 //   users/{uid}.leaderboardVisible                  | owner (bool only) + super admin
 
@@ -35,6 +36,14 @@ const SHOWCASE = {
   profileShowcaseV2: { schema: 'profileShowcaseV2', categories: {} },
 };
 
+/** THIS MONTH (users_showcase_monthly): dated sets and bodyweight. */
+const MONTHLY = {
+  schema: 'profileMonthlyV1',
+  version: 1,
+  currentPeriodKey: '2026-11',
+  months: { '2026-11': { periodKey: '2026-11', status: 'ready', totalPointsUnits: 0, categories: {} } },
+};
+
 let env;
 
 test.before(async () => {
@@ -53,6 +62,7 @@ test.before(async () => {
     await db.doc(`buddyAssignments/${ONE_SIDED}`).set({ athletes: { [OWNER]: { status: 'accepted' } } });
     await db.doc(`accessGrants/${SUPPORT}`).set({ profileAndDmOverride: true });
     await db.doc(`users_showcase/${OWNER}`).set(SHOWCASE);
+    await db.doc(`users_showcase_monthly/${OWNER}`).set(MONTHLY);
     await db.doc(`users_public/${OWNER}`).set({ username: 'Lifter', usernameLower: 'lifter', photoURL: 'https://example.invalid/a.jpg' });
     await db.doc('usernames/lifter').set({ uid: OWNER });
     await db.doc(`users/${OWNER}`).set({ username: 'Lifter', usernameLower: 'lifter', sex: 'F' });
@@ -92,6 +102,51 @@ test('nobody — not the owner, not the super admin — can write a showcase', a
     await assertFails(as(uid).doc(`users_showcase/${OWNER}`).set({ profileShowcaseV2: { forged: true } }));
   }
   await assertFails(as(OWNER).doc(`users_showcase/${OWNER}`).delete());
+});
+
+// ── THIS MONTH (users_showcase_monthly) ─────────────────────────────────────
+
+test('monthly performance has exactly the showcase audience', async () => {
+  const allowed = { owner: as(OWNER), friend: as(FRIEND), coach: as(COACH), support: as(SUPPORT), super: as(SUPER) };
+  const refused = { stranger: as(STRANGER), oneSided: as(ONE_SIDED), anonymous: anon() };
+  for (const col of ['users_showcase', 'users_showcase_monthly']) {
+    for (const [who, db] of Object.entries(allowed)) await assertSucceeds(db.doc(`${col}/${OWNER}`).get(), `${col} ${who}`);
+    for (const [who, db] of Object.entries(refused)) {
+      await assertFails(db.doc(`${col}/${OWNER}`).get(), `${col} ${who}`);
+      await assertFails(db.collection(col).get(), `${col} ${who} listing`);
+    }
+  }
+  for (const db of [as(STRANGER), as(FRIEND)]) {
+    await assertFails(db.collection('users_showcase_monthly').where('currentPeriodKey', '==', '2026-11').get());
+  }
+});
+
+test('no client can write monthly performance, whoever they are', async () => {
+  for (const uid of [OWNER, FRIEND, COACH, SUPPORT, SUPER, STRANGER]) {
+    const ref = as(uid).doc(`users_showcase_monthly/${OWNER}`);
+    await assertFails(ref.set(MONTHLY), uid);
+    await assertFails(ref.update({ currentPeriodKey: '2099-01' }), uid);
+    await assertFails(ref.delete(), uid);
+    await assertFails(as(uid).doc(`users_showcase_monthly/${uid}_new`).set(MONTHLY), `${uid} create`);
+  }
+});
+
+test('ending a friendship, from either side, ends access to it', async () => {
+  const A = 'priv_rev_a';
+  const B = 'priv_rev_b';
+  const friends = (x, y) => env.withSecurityRulesDisabled((ctx) =>
+    ctx.firestore().doc(`buddyAssignments/${x}`).set({ athletes: { [y]: { status: 'accepted' } } }));
+  const end = (x) => env.withSecurityRulesDisabled((ctx) =>
+    ctx.firestore().doc(`buddyAssignments/${x}`).set({ athletes: {} }));
+  await env.withSecurityRulesDisabled((ctx) => ctx.firestore().doc(`users_showcase_monthly/${A}`).set(MONTHLY));
+  const read = () => as(B).doc(`users_showcase_monthly/${A}`).get();
+  for (const side of [A, B]) {
+    await friends(A, B);
+    await friends(B, A);
+    await assertSucceeds(read());
+    await end(side);
+    await assertFails(read(), `removed by ${side}`);
+  }
 });
 
 test('discovery keeps working: public identity and the username index stay searchable', async () => {
