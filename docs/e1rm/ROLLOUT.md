@@ -64,6 +64,11 @@ node --version                    # must be v22
    ```
    If it is off, decide whether to turn it on or export the data before you continue. Both can cost money.
 4. Check that no rebuild is running or has failed: in the Firestore console, look in `profileRebuildJobs` for a `status` of `queued`, `running` or `error`. Any of them blocks the cut-over, whose dry run also lists them.
+5. **Remove emulator logs.** Running the emulator tests creates `functions/firestore-debug.log`. Git ignores it, but `firebase.json` does not, so a deploy would upload it. This should list nothing:
+   ```powershell
+   Get-ChildItem functions -Filter *.log
+   ```
+   If it lists a log, delete it: `Remove-Item functions\firestore-debug.log`
 
 **No Firestore rules, indexes or Storage rules change.**
 
@@ -174,6 +179,8 @@ node rebootstrap_coach_analytics.js
 
 Release it **after** the cut-over, following the GoodLift release workflow. Use the next unused version (1.7.62+132 is expected, but check Play Console). Keep every existing signed AAB. If the app has to go out first, nothing breaks, because the server works out every official score. Some profile E1RMs the app works out itself, such as those for bodyweight lifts, can differ slightly from the server's until the cut-over.
 
+For the same reason, an **Internal Testing** build can safely go out before step 1. It lets hints, saved formulas and temporary formulas be tested on a phone before standings change. Test official scores after the cut-over.
+
 ## Step 7 (optional): re-score a completed month
 
 **Only if Richard chooses this for D1. It changes a past result.** Each month is named and checked separately:
@@ -197,6 +204,8 @@ GoodLift compared with the old formula (Brzycki up to 25 reps, then Epley with 0
 | Change in E1RM | 0% | 0% | −0.02% | −0.17% | −0.96% | −2.1% | −3.9% | −8.0% | −19.4% | −36.9% | +3.3% | +2.9% | −0.8% | −12.8% | −34.4% |
 
 RE Points change by the same percentage for a given set. Singles do not change. Higher-rep sets lose the most, so **athletes who score mostly from higher reps can drop in the rankings, and a different set can become the best.** Around 26–30 reps, some sets score slightly more. Sex, bodyweight, exercise and age adjustments do not change.
+
+**Proof videos** stay with the exact set they show, and the server never deletes them. If another set becomes the record, the old video is not shown on it, and the athlete can add a new one.
 
 ## Rollback
 
