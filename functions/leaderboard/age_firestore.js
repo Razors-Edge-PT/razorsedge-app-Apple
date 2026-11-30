@@ -52,7 +52,7 @@ const admin = require('firebase-admin');
 const age = require('./age');
 const feed = require('./public_feed');
 const { SEX_FILTERS, sexFilterOf, selectSexEntries, appSexBoard } = require('./sex_filter');
-const { ALL_TIME_PERIOD, isMonthPeriod } = require('./reducer');
+const { ALL_TIME_PERIOD, LEADERBOARD_FORMULA_VERSION, isMonthPeriod } = require('./reducer');
 const {
   isLeaderboardEligibleUid,
   isLeaderboardVisible,
@@ -91,6 +91,11 @@ function today(nowMs) {
   return { todayKey: d, monthKey: d.slice(0, 7) };
 }
 
+/** Today's Auckland date key. */
+function todayKeyOf(nowMs) {
+  return today(nowMs).todayKey;
+}
+
 /** The boards the age view and silver cover: the current month and all time. */
 function liveBoards(nowMs) {
   return [today(nowMs).monthKey, ALL_TIME_PERIOD];
@@ -123,6 +128,31 @@ function withoutStamps(doc) {
   const copy = Object.assign({}, doc);
   delete copy.updatedAt;
   return copy;
+}
+
+/**
+ * The age result to publish for a monthly entry (pure). A month's age scores
+ * come from the private day scores, which move to a new formula before a held
+ * board does (board_formula.js). They then no longer add up to its entry. The
+ * last result that did still describes that unchanged entry, so it stays until
+ * the cut-over replaces both together, instead of dropping the athlete.
+ */
+function keepHeldAgeResult(raw, prev, result) {
+  if (result.complete || result.reason !== age.REASONS.SOURCE_MISMATCH) return result;
+  if (raw.formulaVersion === LEADERBOARD_FORMULA_VERSION) return result;
+  if (
+    !prev || !prev.ageComplete ||
+    prev.ageModelVersion !== age.AGE_MODEL_VERSION ||
+    prev.leaderboardFormulaVersion !== (raw.formulaVersion || null) ||
+    prev.rawTotalPointsUnits !== raw.totalPointsUnits
+  ) return result;
+  return {
+    complete: true,
+    reason: null,
+    totalUnits: prev.adjustedTotalUnits,
+    categoryUnits: prev.adjustedCategoryUnits,
+    rawUnits: raw.totalPointsUnits,
+  };
 }
 
 /**
@@ -163,7 +193,11 @@ async function recomputeAthleteBoard(uid, periodKey, nowMs) {
       result = age.adjustAllTime(raw, dob, todayKey);
     } else {
       const days = await tx.get(db().collection('users').doc(uid).collection('rePointDays').where('periodKey', '==', periodKey));
-      result = age.adjustMonth(Object.assign({ periodKey }, raw), days.docs.map((d) => d.data()), dob, todayKey);
+      result = keepHeldAgeResult(
+        raw,
+        prev,
+        age.adjustMonth(Object.assign({ periodKey }, raw), days.docs.map((d) => d.data()), dob, todayKey),
+      );
     }
     const silver = age.silverEligible(dob, todayKey, periodKey, raw.totalPointsUnits);
     const next = ageEntryDoc(uid, periodKey, raw, result, silver);
@@ -504,6 +538,8 @@ module.exports = {
   AGE_COLLECTION,
   PUBLIC_COLLECTION,
   ageEntryDoc,
+  keepHeldAgeResult,
+  todayKeyOf,
   rawWriteMatters,
   recomputeAthleteBoard,
   refreshAthleteAge,

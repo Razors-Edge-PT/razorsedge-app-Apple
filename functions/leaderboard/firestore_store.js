@@ -5,7 +5,8 @@
 // ── Documents ───────────────────────────────────────────────────────────────
 //   users/{uid}/rePointDays/{dateKey}          private (owner read, server write)
 //   users/{uid}/showcase/leaderboardState      private build marker
-//   leaderboards/{periodKey}                   { periodKey, kind, status, ... }
+//   leaderboards/{periodKey}                   { periodKey, kind, status,
+//                                                entryFormulaVersion, ... }
 //   leaderboards/{periodKey}/entries/{uid}     public ranked entry
 //   leaderboardRecalcQueue/{uid}               private retry queue (server only)
 //   users_showcase_monthly/{uid}               friend-gated monthly profile
@@ -36,6 +37,11 @@
 // The monthly profile follows PROFILE visibility, not this choice: it is kept
 // up to date for a hidden or excluded athlete too. It is written only to its
 // own friend-gated document, never to users_public.
+//
+// ── One formula per board ───────────────────────────────────────────────────
+// setEntry is the only writer of a score. It never adds an entry of this
+// code's formula to a board that still holds another formula's entries. See
+// board_formula.js, and cutover.js for how a board changes formula.
 
 'use strict';
 
@@ -61,6 +67,7 @@ const {
   sameIdentity,
 } = require('./reducer');
 const { liveWindow } = require('./monthly_performance');
+const { BOARD_FORMULA_FIELD, heldFormulaOf, heldBoards } = require('./board_formula');
 const { isBuilt, applyRequest, refreshAllTime } = require('./store');
 const { runReconciliation, requestsOfItem, mergeQueueItem } = require('./reconcile');
 const medalsFs = require('./medals_firestore');
@@ -226,6 +233,9 @@ function leaderboardStore(uid, reader, nowMs) {
         queueDelete(entryRef(p, uid));
         return;
       }
+      // After the removals above, which must always happen. A held board keeps
+      // the entry it has until its cut-over (board_formula.js).
+      if (await heldFormulaOf(p, reader)) return;
       queueSet(entryRef(p, uid), Object.assign({}, entry, { updatedAt: serverTime() }));
     },
     async deleteEntry(p) {
@@ -268,12 +278,16 @@ async function ensurePeriods(periodKeys, nowMs) {
   for (const p of periodKeys) {
     if (knownPeriods.has(p)) continue;
     const month = isMonthPeriod(p);
+    // A board created here starts on this formula, unless only its document
+    // was missing and it still holds another formula's entries.
+    const held = await heldFormulaOf(p);
     try {
       await periodRef(p).create({
         periodKey: p,
         kind: month ? 'month' : 'allTime',
         status: month && p < current ? 'closed' : 'open',
         formulaVersion: LEADERBOARD_FORMULA_VERSION,
+        ...(held ? {} : { [BOARD_FORMULA_FIELD]: LEADERBOARD_FORMULA_VERSION }),
         openedAt: serverTime(),
         updatedAt: serverTime(),
         ...(month && p < current ? { closedAt: serverTime() } : {}),
@@ -708,13 +722,27 @@ function reconcileDeps(nowMs) {
     },
     async listStaleUids(limit) {
       const out = new Set();
+      const onHeld = new Set();
       for (const p of [currentPeriodKey(nowMs), ALL_TIME_PERIOD]) {
+        const held = await heldFormulaOf(p);
         const q = await periodRef(p)
           .collection('entries')
           .where('formulaVersion', '!=', LEADERBOARD_FORMULA_VERSION)
-          .limit(limit)
+          // A held board lists every athlete, built or not.
+          .limit(held ? 10000 : limit)
           .get();
-        for (const d of q.docs) out.add(d.id);
+        for (const d of q.docs) (held ? onHeld : out).add(d.id);
+      }
+      // A rebuild cannot move an entry on a held board; only its cut-over can.
+      // So the only athletes left to rebuild there are the ones not built yet.
+      // Without this, the same rebuilds would repeat every night.
+      const waiting = [...onHeld].filter((uid) => !out.has(uid));
+      for (let i = 0; i < waiting.length; i += 300) {
+        const part = waiting.slice(i, i + 300);
+        const states = await db().getAll(...part.map(stateRef));
+        states.forEach((s, j) => {
+          if (!isBuilt(s.exists ? s.data() : null)) out.add(part[j]);
+        });
       }
       return [...out].filter(isLeaderboardEligibleUid).slice(0, limit);
     },
@@ -800,8 +828,18 @@ async function runDailyLeaderboardMaintenance(nowMs, deps) {
   const d = deps || {
     raw: (at) => runReconciliation(reconcileDeps(at)),
     age: (at) => ageFs.runDailyAgeMaintenance(at),
+    held: (at) => heldBoards([currentPeriodKey(at), ALL_TIME_PERIOD]),
   };
   const out = { raw: null, age: null, errors: [] };
+  // Only a report: live standings stay frozen until someone runs the cut-over.
+  if (typeof d.held === 'function') {
+    try {
+      const boards = await d.held(nowMs);
+      if (boards.length) logger.error('leaderboard boards need their formula cut-over', { boards });
+    } catch (err) {
+      logger.warn('leaderboard held-board check failed', { error: err });
+    }
+  }
   try {
     out.raw = await d.raw(nowMs);
     logger.info('leaderboard reconciliation', out.raw.counts);

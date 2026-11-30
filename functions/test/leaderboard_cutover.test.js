@@ -1,0 +1,207 @@
+'use strict';
+
+// The pure parts of the formula cut-over. Everything that touches Firestore is
+// in test-emulator/leaderboard_formula_cutover.spec.js.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { parseArgs, report } = require('../scripts/cutover_leaderboard_formula');
+const { planAthlete, planBoard, isSettled, isClosedMonth, asOfKey } = require('../leaderboard/cutover');
+const { keepHeldAgeResult } = require('../leaderboard/age_firestore');
+const age = require('../leaderboard/age');
+const {
+  LEADERBOARD_FORMULA_VERSION: NOW_ON,
+} = require('../leaderboard/reducer');
+const { EXCLUDED_LEADERBOARD_UIDS } = require('../leaderboard/eligibility');
+
+const OLD = 'lb2-agg2-re4-e1rm1';
+const NOW = Date.UTC(2026, 11, 5); // 5 December 2026
+
+const day = (dateKey, units, formulaVersion = NOW_ON) => ({
+  formulaVersion,
+  dateKey,
+  periodKey: dateKey.slice(0, 7),
+  totalPointsUnits: units,
+  categories: { horizontalPress: { pointsUnits: units, exerciseId: 'b', slot: 'bench', displayName: 'Bench' } },
+});
+const ready = (uid, days, extra) => ({
+  uid,
+  hasAccount: true,
+  visible: true,
+  state: { formulaVersion: NOW_ON },
+  job: { status: 'done' },
+  profile: { username: uid },
+  days,
+  ...extra,
+});
+
+test('a dry run is the default, and unsafe or unknown options are refused', () => {
+  assert.deepEqual(parseArgs([]), {
+    projectId: 'goodlift-us-storage',
+    periods: [],
+    apply: false,
+    verify: false,
+    includeClosed: false,
+    dropUnscorable: false,
+    help: false,
+  });
+  assert.deepEqual(
+    parseArgs(['--period', '2026-11', '--period', 'all_time', '--period', '2026-11']).periods,
+    ['2026-11', 'all_time'],
+  );
+  for (const bad of [
+    ['--apply', '--verify'],
+    ['--force'],
+    ['--period'],
+    ['--project', '--apply'],
+    ['--period', '2026-13'],
+    ['--period', '2026-11_male'],
+    ['--period', '../users'],
+  ]) {
+    assert.throws(() => parseArgs(bad), undefined, bad.join(' '));
+  }
+});
+
+test('only months that have ended are completed', () => {
+  assert.equal(isClosedMonth('2026-11', NOW), true);
+  assert.equal(isClosedMonth('2026-12', NOW), false);
+  assert.equal(isClosedMonth('all_time', NOW), false);
+  // New Zealand decides: it is already 1 December there.
+  assert.equal(isClosedMonth('2026-11', Date.UTC(2026, 10, 30, 12)), true);
+  assert.equal(isClosedMonth('2026-11', Date.UTC(2026, 10, 30, 10)), false);
+  assert.equal(asOfKey('2026-11', NOW), '2026-11-30');
+  assert.equal(asOfKey('2028-02', Date.UTC(2028, 5, 1)), '2028-02-29');
+  assert.equal(asOfKey('2026-12', NOW), '2026-12-05');
+});
+
+test('every athlete is ready, has nothing to publish, or blocks the board', () => {
+  const P = '2026-12';
+  const days = [day('2026-12-02', 500)];
+  const plan = (a) => planAthlete(P, a);
+  assert.equal(plan(ready('amy', days)).entry.totalPointsUnits, 500);
+  assert.equal(plan(ready('amy', days)).entry.formulaVersion, NOW_ON);
+
+  assert.deepEqual(plan(ready('amy', [])), { none: 'no-score' });
+  assert.deepEqual(plan(ready('amy', days, { visible: false })), { none: 'hidden' });
+  assert.deepEqual(plan(ready('amy', days, { hasAccount: false })), { none: 'no-account' });
+  assert.deepEqual(plan(ready(EXCLUDED_LEADERBOARD_UIDS[0], days)), { none: 'excluded' });
+  assert.deepEqual(plan(ready('new', [], { state: null, job: null })), { none: 'no-training' });
+
+  const blocked = {
+    'old build': { state: { formulaVersion: OLD }, hasWorkouts: true },
+    'never built, on the board': { state: null, hasEntry: true },
+    running: { job: { status: 'running' } },
+    queued: { job: { status: 'queued' } },
+    failed: { job: { status: 'error' } },
+    'old day': { days: [day('2026-12-02', 500), day('2026-12-03', 400, OLD)] },
+    'day with no formula': { days: [{ ...day('2026-12-02', 5), formulaVersion: undefined }] },
+  };
+  for (const [name, extra] of Object.entries(blocked)) {
+    assert.ok(plan(ready('amy', days, extra)).block, name);
+  }
+  // An opted-out athlete has nothing to publish, so they never hold others up.
+  assert.deepEqual(
+    plan(ready('amy', days, { visible: false, job: { status: 'running' } })),
+    { none: 'hidden' },
+  );
+});
+
+test('all time takes only a profile on this formula', () => {
+  const stale = { schema: 'profileShowcaseV2', e1rmFormulaVersion: 1, rePointsFormulaVersion: 4, categories: {} };
+  assert.deepEqual(
+    planAthlete('all_time', ready('amy', undefined, { snapshot: stale })),
+    { block: 'the profile is on another formula' },
+  );
+  assert.deepEqual(planAthlete('all_time', ready('amy', undefined, { snapshot: null })), { none: 'no-score' });
+});
+
+test('the board plan counts ranks and removals, and settles only when nothing is left', () => {
+  const P = '2026-12';
+  const input = (extra) => ({
+    athletes: [ready('amy', [day('2026-12-02', 500)]), ready('bea', [day('2026-12-03', 600)])],
+    entries: new Map([
+      ['amy', { uid: 'amy', totalPointsUnits: 700, tieBreakDateKey: '2026-12-02', formulaVersion: OLD }],
+      ['bea', { uid: 'bea', totalPointsUnits: 650, tieBreakDateKey: '2026-12-03', formulaVersion: OLD }],
+      ['gone', { uid: 'gone', totalPointsUnits: 10, tieBreakDateKey: '2026-12-01', formulaVersion: OLD }],
+    ]),
+    ages: new Map(),
+    board: {},
+    ageBoard: null,
+    medals: null,
+    closed: false,
+    live: true,
+    asOf: '2026-12-05',
+    dropUnscorable: false,
+    ...extra,
+  });
+  const plan = planBoard(P, input());
+  assert.deepEqual(plan.from, { [OLD]: 3 });
+  assert.deepEqual(plan.changed, ['amy', 'bea']);
+  assert.deepEqual(plan.removed, ['gone']);
+  assert.equal(plan.rankChanges, 2, 'bea now leads amy');
+  assert.ok(Math.abs(plan.largestChangePct - (100 * -200) / 700) < 1e-9);
+  // 2 entries + 1 removal + 2 age entries + medals + age board + the marker
+  assert.equal(plan.writes, 8);
+  assert.equal(isSettled(plan), false);
+
+  const settled = planBoard(P, input({
+    entries: new Map([...plan.next].map(([k, v]) => [k, { ...v, updatedAt: 1 }])),
+    ages: new Map([...plan.nextAge].map(([k, v]) => [k, { ...v, updatedAt: 1 }])),
+    board: { entryFormulaVersion: NOW_ON },
+    ageBoard: { ageModelVersion: age.AGE_MODEL_VERSION, silverUids: [] },
+    medals: plan.medals,
+  }));
+  assert.equal(settled.writes, 0);
+  assert.equal(isSettled(settled), true);
+
+  // Right entries are not enough: until it is marked, the board stays held for
+  // any instance that still finds an old entry.
+  const unmarked = planBoard(P, input({
+    entries: plan.next, ages: plan.nextAge, medals: plan.medals,
+    ageBoard: { ageModelVersion: age.AGE_MODEL_VERSION, silverUids: [] },
+  }));
+  assert.equal(unmarked.writes, 1);
+  assert.equal(isSettled(unmarked), false);
+});
+
+test('the report shows counts and hashes, never who', () => {
+  const plan = planBoard('2026-12', {
+    athletes: [ready('uid-secret', [day('2026-12-02', 5, OLD)], { dob: '1980-05-01' })],
+    entries: new Map([['uid-secret', { uid: 'uid-secret', username: 'Name', totalPointsUnits: 5, formulaVersion: OLD }]]),
+    ages: new Map(), board: null, ageBoard: null, medals: null,
+    closed: false, live: true, asOf: '2026-12-05', dropUnscorable: false,
+  });
+  const text = report(plan, 450);
+  assert.match(text, /BLOCKED by 1/);
+  assert.match(text, /[0-9a-f]{8}: the score for 2026-12-02 is on lb2-agg2-re4-e1rm1/);
+  assert.doesNotMatch(text, /uid-secret|Name|1980/);
+  assert.match(report({ ...plan, writes: 451 }, 450), /MORE THAN 450/);
+});
+
+test('an age score is kept only for the exact entry it was worked out from', () => {
+  const raw = { formulaVersion: OLD, totalPointsUnits: 500 };
+  const prev = {
+    ageComplete: true,
+    ageModelVersion: age.AGE_MODEL_VERSION,
+    leaderboardFormulaVersion: OLD,
+    rawTotalPointsUnits: 500,
+    adjustedTotalUnits: 520,
+    adjustedCategoryUnits: { horizontalPress: 520 },
+  };
+  const mismatch = { complete: false, reason: age.REASONS.SOURCE_MISMATCH };
+  assert.equal(keepHeldAgeResult(raw, prev, mismatch).totalUnits, 520);
+
+  const dropped = [
+    [{ ...raw, formulaVersion: NOW_ON }, { ...prev, leaderboardFormulaVersion: NOW_ON }, mismatch],
+    [{ ...raw, totalPointsUnits: 501 }, prev, mismatch],
+    [raw, { ...prev, ageComplete: false }, mismatch],
+    [raw, { ...prev, ageModelVersion: 'other' }, mismatch],
+    [raw, { ...prev, leaderboardFormulaVersion: NOW_ON }, mismatch],
+    [raw, null, mismatch],
+    [raw, prev, { complete: false, reason: age.REASONS.MISSING_DOB }],
+  ];
+  for (const args of dropped) assert.equal(keepHeldAgeResult(...args), args[2]);
+  const fresh = { complete: true, totalUnits: 999 };
+  assert.equal(keepHeldAgeResult(raw, prev, fresh), fresh, 'a real result always wins');
+});
