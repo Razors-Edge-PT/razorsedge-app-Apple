@@ -149,6 +149,9 @@ async function dump() {
   return JSON.parse(JSON.stringify(out));
 }
 
+/** Midday in Auckland on [day] ('01' to '28') of the live month. */
+const liveDay = (day) => Date.parse(`${LIVE}-${day}T00:00:00Z`);
+
 const pointerOf = async (p) => (await lb.periodRef(p).get()).get(guard.BOARD_FORMULA_FIELD);
 const total = async (p, uid) => (await lb.entryRef(p, uid).get()).get('totalPointsUnits');
 
@@ -401,14 +404,41 @@ test('silver and age stay correct for an athlete over 60', async () => {
   await athlete('sage', 230, { dob: '1950-01-01' });
   for (let d = 2; d <= 9; d += 1) await log('sage', `${LIVE}-0${d}`, workout([BENCH, 230, 5], [SQUAT, 300, 5]));
   await makeOld([LIVE, 'all_time']);
+  // A set day. An age score is incomplete while any of its workouts is dated
+  // after today, so on the real date this would fail until the 9th.
+  const nowMs = liveDay('28');
   for (const p of [LIVE, 'all_time']) {
-    await cutover.switchBoard(p);
+    await cutover.switchBoard(p, { nowMs });
     const a = (await ageFs.ageEntryRef(p, 'sage').get()).data();
     const expected = require('../leaderboard/age')
-      .silverEligible('1950-01-01', ageFs.todayKeyOf(), p, await total(p, 'sage'));
+      .silverEligible('1950-01-01', ageFs.todayKeyOf(nowMs), p, await total(p, 'sage'));
+    assert.equal(expected, true, 'this athlete earns silver');
     assert.equal(a.silverEligible, expected);
-    assert.deepEqual((await ageFs.ageBoardRef(p).get()).get('silverUids'), expected ? ['sage'] : []);
+    assert.deepEqual((await ageFs.ageBoardRef(p).get()).get('silverUids'), ['sage']);
     assert.ok(a.adjustedTotalUnits > a.rawTotalPointsUnits, 'the age factor applies');
+    assert.equal(await ageFs.recomputeAthleteBoard('sage', p, nowMs), 'unchanged', 'live scoring agrees');
+  }
+});
+
+test('a workout dated in the future leaves only the age score incomplete, as live scoring does', async () => {
+  await reset();
+  await athlete('sage', 230, { dob: '1950-01-01' });
+  await log('sage', `${LIVE}-09`, workout([BENCH, 240, 5]));
+  await makeOld([LIVE, 'all_time']);
+  for (const p of [LIVE, 'all_time']) {
+    const plan = await cutover.switchBoard(p, { nowMs: liveDay('05') });
+    assert.equal(plan.applied, true, 'it does not block the switch');
+    assert.deepEqual(await formulasOn(p), [NEW()]);
+    assert.ok((await total(p, 'sage')) > 0);
+
+    const age = async () => (await ageFs.ageEntryRef(p, 'sage').get()).data();
+    assert.equal((await age()).ageComplete, false);
+    assert.equal((await age()).adjustedTotalUnits, null);
+    assert.equal(await ageFs.recomputeAthleteBoard('sage', p, liveDay('05')), 'unchanged', 'live scoring agrees');
+
+    // It completes once that day arrives.
+    assert.equal(await ageFs.recomputeAthleteBoard('sage', p, liveDay('09')), 'set');
+    assert.equal((await age()).ageComplete, true);
   }
 });
 
