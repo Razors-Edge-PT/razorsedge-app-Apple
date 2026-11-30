@@ -549,14 +549,18 @@ test('the public snapshot carries no sex and no bodyweight for ordinary lifts', 
 });
 
 test('golden: the sample snapshot the Dart suite parses is exactly what the server builds', () => {
-  const golden = require('./fixtures/showcase_v2_sample.json');
   const { SAMPLE_HISTORY, SAMPLE_WEIGH_INS } = require('./fixtures/showcase_v2_sample_input');
   const bw = weighIns(SAMPLE_WEIGH_INS);
   const snap = buildShowcaseV2(SAMPLE_HISTORY, {
     bodyweightByDate: bwByDateFor(SAMPLE_HISTORY, bw),
     sex: Sex.MALE,
   });
-  assert.deepStrictEqual(JSON.parse(JSON.stringify(snap)), golden);
+  if (process.env.UPDATE_FIXTURES) {
+    require('node:fs').writeFileSync(require.resolve('./fixtures/showcase_v2_sample.json'),
+      JSON.stringify(snap, null, 2) + '\n');
+  }
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(snap)), JSON.parse(
+    require('node:fs').readFileSync(require.resolve('./fixtures/showcase_v2_sample.json'), 'utf8')));
 });
 
 // ── Backfill helpers ────────────────────────────────────────────────────────

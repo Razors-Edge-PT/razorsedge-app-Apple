@@ -1,3 +1,6 @@
+import '../e1rm.dart';
+import '../exercise_formula_field.dart';
+import '../exercise_formula_preferences.dart';
 import '../units/exercise_unit_registry.dart';
 import '../units/weight_unit.dart';
 import 'package:flutter/material.dart';
@@ -79,6 +82,8 @@ class _Wes2ExerciseSettingsDialogState
   // untouched value is never rewritten and can never drift.
   double? _incPrimaryKg;
   double? _incSecondaryKg;
+
+  E1rmFormula? _formulaEdit;
 
   // Dropdown state
   String? _periodizationModel;
@@ -657,6 +662,9 @@ class _Wes2ExerciseSettingsDialogState
         exerciseId: widget.exerciseId,
         patch: patch,
       );
+      if (_formulaEdit != null) {
+        await ExerciseFormulaPreferences.shared.save(widget.uid, widget.exerciseId, _formulaEdit!);
+      }
       if (patch.scalarChanges.containsKey(kWeightUnitField)) {
         // Every screen shows the new unit at once (and offline); the server
         // publishes it for friends in the background.
@@ -861,6 +869,8 @@ class _Wes2ExerciseSettingsDialogState
               ],
             ),
             const SizedBox(height: 10),
+            ExerciseFormulaField(uid: widget.uid, exerciseId: widget.exerciseId,
+              selection: _formulaEdit, onSelected: (f) => setState(() => _formulaEdit = f)),
             _buildIndexFooter(),
             const SizedBox(height: 8),
           ],

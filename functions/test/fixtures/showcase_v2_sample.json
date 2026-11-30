@@ -1,7 +1,7 @@
 {
   "schema": "profileShowcaseV2",
-  "e1rmFormulaVersion": 1,
-  "rePointsFormulaVersion": 4,
+  "e1rmFormulaVersion": 2,
+  "rePointsFormulaVersion": 5,
   "aggregationVersion": 2,
   "categories": {
     "horizontalPress": {
@@ -21,7 +21,7 @@
             "weight": 100,
             "reps": 1,
             "e1rm": 100,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "f3fd87a95c82215500a5ebe34bef5a45"
           },
           "heaviest": {
@@ -32,7 +32,7 @@
             "weight": 100,
             "reps": 1,
             "e1rm": 100,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "f3fd87a95c82215500a5ebe34bef5a45"
           },
           "points": {
@@ -43,7 +43,7 @@
             "weight": 95,
             "reps": 1,
             "e1rm": 95,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "11d6d2df999328a83f63aaa08a286615",
             "rePoints": 73.4665
           }
@@ -62,7 +62,7 @@
             "weight": 50,
             "reps": 1,
             "e1rm": 50,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "d62cfc061ca04c80ee8523b9f79c7d1f"
           },
           "heaviest": {
@@ -73,7 +73,7 @@
             "weight": 50,
             "reps": 1,
             "e1rm": 50,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "d62cfc061ca04c80ee8523b9f79c7d1f"
           },
           "points": {
@@ -84,7 +84,7 @@
             "weight": 50,
             "reps": 1,
             "e1rm": 50,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "d62cfc061ca04c80ee8523b9f79c7d1f",
             "rePoints": 70.044
           }
@@ -108,7 +108,7 @@
             "weight": 20,
             "reps": 1,
             "e1rm": 100,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "0c9fa3ba211cbb3477bcf67793a29fee",
             "loadBasis": "added",
             "addedKg": 20,
@@ -126,7 +126,7 @@
             "weight": 20,
             "reps": 1,
             "e1rm": 100,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "0c9fa3ba211cbb3477bcf67793a29fee",
             "loadBasis": "added",
             "addedKg": 20,
@@ -144,7 +144,7 @@
             "weight": 20,
             "reps": 1,
             "e1rm": 100,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "0c9fa3ba211cbb3477bcf67793a29fee",
             "loadBasis": "added",
             "addedKg": 20,
@@ -170,7 +170,7 @@
             "weight": 90,
             "reps": 1,
             "e1rm": 90,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "2135ebd82278fad0e53d56f68e4c5a4a"
           },
           "heaviest": {
@@ -181,7 +181,7 @@
             "weight": 90,
             "reps": 1,
             "e1rm": 90,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "2135ebd82278fad0e53d56f68e4c5a4a"
           },
           "points": {
@@ -192,7 +192,7 @@
             "weight": 90,
             "reps": 1,
             "e1rm": 90,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "2135ebd82278fad0e53d56f68e4c5a4a",
             "rePoints": 50.7902
           }
@@ -216,7 +216,7 @@
             "weight": 30,
             "reps": 1,
             "e1rm": 30,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "a780d5c44cc127ea041c2c9966abe06c"
           },
           "heaviest": {
@@ -227,7 +227,7 @@
             "weight": 30,
             "reps": 1,
             "e1rm": 30,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "a780d5c44cc127ea041c2c9966abe06c"
           },
           "points": {
@@ -238,7 +238,7 @@
             "weight": 30,
             "reps": 1,
             "e1rm": 30,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "a780d5c44cc127ea041c2c9966abe06c",
             "rePoints": 51.9853
           }
@@ -257,7 +257,7 @@
             "weight": 0,
             "reps": 1,
             "e1rm": 80,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "f5b663f26d04b6302867e4bcba2ebf62",
             "loadBasis": "added",
             "addedKg": 0,
@@ -275,7 +275,7 @@
             "weight": 0,
             "reps": 1,
             "e1rm": 80,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "f5b663f26d04b6302867e4bcba2ebf62",
             "loadBasis": "added",
             "addedKg": 0,
@@ -293,7 +293,7 @@
             "weight": 0,
             "reps": 1,
             "e1rm": 80,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "f5b663f26d04b6302867e4bcba2ebf62",
             "loadBasis": "added",
             "addedKg": 0,
@@ -324,7 +324,7 @@
             "weight": 200,
             "reps": 1,
             "e1rm": 200,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "2be661f37e7f9dda91549686aa58d6ae"
           },
           "heaviest": {
@@ -335,7 +335,7 @@
             "weight": 200,
             "reps": 1,
             "e1rm": 200,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "2be661f37e7f9dda91549686aa58d6ae"
           },
           "points": {
@@ -346,7 +346,7 @@
             "weight": 200,
             "reps": 1,
             "e1rm": 200,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "2be661f37e7f9dda91549686aa58d6ae",
             "rePoints": 98.2608
           }
@@ -365,7 +365,7 @@
             "weight": 200,
             "reps": 1,
             "e1rm": 200,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "42490b67323889fba21442ee698979ea"
           },
           "heaviest": {
@@ -376,7 +376,7 @@
             "weight": 200,
             "reps": 1,
             "e1rm": 200,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "42490b67323889fba21442ee698979ea"
           },
           "points": {
@@ -387,7 +387,7 @@
             "weight": 200,
             "reps": 1,
             "e1rm": 200,
-            "formulaVersion": 1,
+            "formulaVersion": 2,
             "fingerprint": "42490b67323889fba21442ee698979ea",
             "rePoints": 98.2608
           }
@@ -405,8 +405,8 @@
             "setKey": "s0",
             "weight": 140,
             "reps": 8,
-            "e1rm": 173.79310344827587,
-            "formulaVersion": 1,
+            "e1rm": 172.13114754098362,
+            "formulaVersion": 2,
             "fingerprint": "53e6215b95a6362376e85213a29e35b3"
           },
           "heaviest": {
@@ -416,8 +416,8 @@
             "setKey": "s0",
             "weight": 140,
             "reps": 8,
-            "e1rm": 173.79310344827587,
-            "formulaVersion": 1,
+            "e1rm": 172.13114754098362,
+            "formulaVersion": 2,
             "fingerprint": "53e6215b95a6362376e85213a29e35b3"
           }
         }
@@ -431,7 +431,7 @@
           "exerciseId": "VUEvvjuo4cxBghNuux66",
           "displayName": "Bulgarian Split Squat, Barbell",
           "factor": 2.5,
-          "rePoints": 175.7447,
+          "rePoints": 175.709,
           "e1rm": {
             "slot": "bulgarianSplitSquatBarbell",
             "exerciseId": "VUEvvjuo4cxBghNuux66",
@@ -439,8 +439,8 @@
             "setKey": "s0",
             "weight": 100,
             "reps": 3,
-            "e1rm": 105.88235294117648,
-            "formulaVersion": 1,
+            "e1rm": 105.86084300328625,
+            "formulaVersion": 2,
             "fingerprint": "ef3c6dbbe553983ded3a0e20ae83698e"
           },
           "heaviest": {
@@ -450,8 +450,8 @@
             "setKey": "s0",
             "weight": 100,
             "reps": 3,
-            "e1rm": 105.88235294117648,
-            "formulaVersion": 1,
+            "e1rm": 105.86084300328625,
+            "formulaVersion": 2,
             "fingerprint": "ef3c6dbbe553983ded3a0e20ae83698e"
           },
           "points": {
@@ -461,10 +461,10 @@
             "setKey": "s0",
             "weight": 100,
             "reps": 3,
-            "e1rm": 105.88235294117648,
-            "formulaVersion": 1,
+            "e1rm": 105.86084300328625,
+            "formulaVersion": 2,
             "fingerprint": "ef3c6dbbe553983ded3a0e20ae83698e",
-            "rePoints": 175.7447
+            "rePoints": 175.709
           }
         }
       }

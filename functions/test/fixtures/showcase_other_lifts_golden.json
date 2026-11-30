@@ -162,8 +162,8 @@
         "setKey": "s0",
         "weight": 100,
         "reps": 5,
-        "e1rm": 112.5,
-        "formulaVersion": 1,
+        "e1rm": 112.30898941695726,
+        "formulaVersion": 2,
         "fingerprint": "1b695d38686e3189c2e8116c03160f12"
       },
       "heaviest": {
@@ -174,7 +174,7 @@
         "weight": 110,
         "reps": 1,
         "e1rm": 110,
-        "formulaVersion": 1,
+        "formulaVersion": 2,
         "fingerprint": "1848b52cee5044a03122a1445db8c5e3"
       }
     },
@@ -187,8 +187,8 @@
         "setKey": "s0",
         "weight": 120,
         "reps": 12,
-        "e1rm": 172.79999999999998,
-        "formulaVersion": 1,
+        "e1rm": 166.15201242251067,
+        "formulaVersion": 2,
         "fingerprint": "532596c1d3c6264f175fb239ba9a16ee"
       },
       "heaviest": {
@@ -199,7 +199,7 @@
         "weight": 160,
         "reps": 1,
         "e1rm": 160,
-        "formulaVersion": 1,
+        "formulaVersion": 2,
         "fingerprint": "fa24efd1127e878105768692922205d2"
       }
     },
@@ -212,8 +212,8 @@
         "setKey": "s0",
         "weight": 170,
         "reps": 6,
-        "e1rm": 197.4193548387097,
-        "formulaVersion": 1,
+        "e1rm": 196.7523143446485,
+        "formulaVersion": 2,
         "fingerprint": "8798392a3e078792b00c849d68c3e4f6"
       },
       "heaviest": {
@@ -224,7 +224,7 @@
         "weight": 190,
         "reps": 1,
         "e1rm": 190,
-        "formulaVersion": 1,
+        "formulaVersion": 2,
         "fingerprint": "75ad5c2299d50a3c649488468ba9ce9f"
       }
     },
@@ -234,12 +234,12 @@
         "slot": "ohpUnilateral",
         "exerciseId": "RdsGazgdH0xgpjek0n3u",
         "dateKey": "2026-07-05",
-        "setKey": "s1",
-        "weight": 27.5,
-        "reps": 12,
-        "e1rm": 39.6,
-        "formulaVersion": 1,
-        "fingerprint": "44faeb01e1d4129f3971f533336d6461"
+        "setKey": "s0",
+        "weight": 35,
+        "reps": 5,
+        "e1rm": 39.30814629593504,
+        "formulaVersion": 2,
+        "fingerprint": "94c44f00221215d6ed70a920959bdb30"
       },
       "heaviest": {
         "slot": "ohpUnilateral",
@@ -248,8 +248,8 @@
         "setKey": "s0",
         "weight": 35,
         "reps": 5,
-        "e1rm": 39.375,
-        "formulaVersion": 1,
+        "e1rm": 39.30814629593504,
+        "formulaVersion": 2,
         "fingerprint": "94c44f00221215d6ed70a920959bdb30"
       }
     }

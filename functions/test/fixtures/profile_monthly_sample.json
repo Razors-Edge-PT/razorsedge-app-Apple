@@ -2,20 +2,20 @@
   "snapshot": {
     "schema": "profileMonthlyV1",
     "version": 1,
-    "formulaVersion": "lb2-agg2-re4-e1rm1",
+    "formulaVersion": "lb2-agg2-re5-e1rm2",
     "currentPeriodKey": "2026-11",
     "months": {
       "2026-11": {
         "periodKey": "2026-11",
         "status": "ready",
-        "totalPointsUnits": 6595452,
+        "totalPointsUnits": 6584321,
         "categories": {
           "horizontalPress": {
-            "totalPointsUnits": 2567905,
+            "totalPointsUnits": 2561967,
             "best": {
               "dateKey": "2026-11-03",
               "exerciseId": "AmfUWbF1DH3I7qPAdh5k",
-              "pointsUnits": 892199
+              "pointsUnits": 889184
             },
             "history": [
               {
@@ -23,12 +23,12 @@
                 "slot": "bench",
                 "exerciseId": "AmfUWbF1DH3I7qPAdh5k",
                 "displayName": "Bench Press, Barbell",
-                "pointsUnits": 865168,
+                "pointsUnits": 862245,
                 "setKey": "b3",
                 "fingerprint": "b610d50aa3161025fa2a4817f83bed57",
                 "weight": 120,
                 "reps": 6,
-                "e1rm": 139.35483870967744,
+                "e1rm": 138.88398659622248,
                 "bodyweightKg": 90,
                 "bodyweightDateKey": "2026-11-15"
               },
@@ -51,23 +51,23 @@
                 "slot": "bench",
                 "exerciseId": "AmfUWbF1DH3I7qPAdh5k",
                 "displayName": "Bench Press, Barbell",
-                "pointsUnits": 892199,
+                "pointsUnits": 889184,
                 "setKey": "b1",
                 "fingerprint": "e31a2faaa3ce7a84cf66d376ae1620dd",
                 "weight": 120,
                 "reps": 6,
-                "e1rm": 139.35483870967744,
+                "e1rm": 138.88398659622248,
                 "bodyweightKg": 85,
                 "bodyweightDateKey": "2026-10-28"
               }
             ]
           },
           "verticalPull": {
-            "totalPointsUnits": 1473195,
+            "totalPointsUnits": 1472098,
             "best": {
               "dateKey": "2026-11-03",
               "exerciseId": "XM9026peNIu0R8qh7UqY",
-              "pointsUnits": 938886
+              "pointsUnits": 938696
             },
             "history": [
               {
@@ -75,12 +75,12 @@
                 "slot": "latPulldownSupinated",
                 "exerciseId": "1XOIXxeLFhgmgjZS9Cyq",
                 "displayName": "Lat Pull Down, Supinated",
-                "pointsUnits": 534309,
+                "pointsUnits": 533402,
                 "setKey": "l1",
                 "fingerprint": "4bf7f5be8ed7378617f27a6d2b99da8b",
                 "weight": 90,
                 "reps": 5,
-                "e1rm": 101.25,
+                "e1rm": 101.07809047526153,
                 "bodyweightKg": 90,
                 "bodyweightDateKey": "2026-11-15"
               },
@@ -89,12 +89,12 @@
                 "slot": "chinUp",
                 "exerciseId": "XM9026peNIu0R8qh7UqY",
                 "displayName": "Chin-Up",
-                "pointsUnits": 938886,
+                "pointsUnits": 938696,
                 "setKey": "c1",
                 "fingerprint": "e7eaf4abbf1a7710dd7030dbf79ea41d",
                 "weight": 53.5,
                 "reps": 3,
-                "e1rm": 146.64705882352942,
+                "e1rm": 146.61726755955144,
                 "bodyweightKg": 85,
                 "bodyweightDateKey": "2026-10-28",
                 "loadBasis": "added",
@@ -104,11 +104,11 @@
             ]
           },
           "overheadPress": {
-            "totalPointsUnits": 425602,
+            "totalPointsUnits": 421532,
             "best": {
               "dateKey": "2026-11-10",
               "exerciseId": "FtayDmR5BVnGS1FXlXLL",
-              "pointsUnits": 425602
+              "pointsUnits": 421532
             },
             "history": [
               {
@@ -116,12 +116,12 @@
                 "slot": "tricepsDip",
                 "exerciseId": "FtayDmR5BVnGS1FXlXLL",
                 "displayName": "Triceps Dip",
-                "pointsUnits": 425602,
+                "pointsUnits": 421532,
                 "setKey": "dip1",
                 "fingerprint": "d6913fd7e56bcb39c0e968281e4d69fc",
                 "weight": 0,
                 "reps": 8,
-                "e1rm": 105.51724137931035,
+                "e1rm": 104.50819672131148,
                 "bodyweightKg": 85,
                 "bodyweightDateKey": "2026-10-28",
                 "loadBasis": "added",
@@ -131,11 +131,11 @@
             ]
           },
           "hipHinge": {
-            "totalPointsUnits": 2128750,
+            "totalPointsUnits": 2128724,
             "best": {
               "dateKey": "2026-11-03",
               "exerciseId": "MsGl7e9yanDeEnYX0e4X",
-              "pointsUnits": 1072083
+              "pointsUnits": 1072057
             },
             "history": [
               {
@@ -157,12 +157,12 @@
                 "slot": "deadlift",
                 "exerciseId": "MsGl7e9yanDeEnYX0e4X",
                 "displayName": "Deadlift, Conventional",
-                "pointsUnits": 1072083,
+                "pointsUnits": 1072057,
                 "setKey": "d1",
                 "fingerprint": "1d14ba01b0ef1ad3311e81e8f586749a",
                 "weight": 220,
                 "reps": 2,
-                "e1rm": 226.28571428571428,
+                "e1rm": 226.280109476698,
                 "bodyweightKg": 85,
                 "bodyweightDateKey": "2026-10-28"
               }
@@ -210,12 +210,12 @@
     }
   },
   "leaderboard": {
-    "totalPointsUnits": 6595452,
+    "totalPointsUnits": 6584321,
     "categoryTotalsUnits": {
-      "horizontalPress": 2567905,
-      "verticalPull": 1473195,
-      "overheadPress": 425602,
-      "hipHinge": 2128750,
+      "horizontalPress": 2561967,
+      "verticalPull": 1472098,
+      "overheadPress": 421532,
+      "hipHinge": 2128724,
       "squatPattern": 0
     },
     "categoryExerciseBreakdown": {
@@ -223,7 +223,7 @@
         {
           "exerciseId": "AmfUWbF1DH3I7qPAdh5k",
           "displayName": "Bench Press, Barbell",
-          "pointsUnits": 1757367,
+          "pointsUnits": 1751429,
           "sessionCount": 2
         },
         {
@@ -237,13 +237,13 @@
         {
           "exerciseId": "XM9026peNIu0R8qh7UqY",
           "displayName": "Chin-Up",
-          "pointsUnits": 938886,
+          "pointsUnits": 938696,
           "sessionCount": 1
         },
         {
           "exerciseId": "1XOIXxeLFhgmgjZS9Cyq",
           "displayName": "Lat Pull Down, Supinated",
-          "pointsUnits": 534309,
+          "pointsUnits": 533402,
           "sessionCount": 1
         }
       ],
@@ -251,7 +251,7 @@
         {
           "exerciseId": "FtayDmR5BVnGS1FXlXLL",
           "displayName": "Triceps Dip",
-          "pointsUnits": 425602,
+          "pointsUnits": 421532,
           "sessionCount": 1
         }
       ],
@@ -259,7 +259,7 @@
         {
           "exerciseId": "MsGl7e9yanDeEnYX0e4X",
           "displayName": "Deadlift, Conventional",
-          "pointsUnits": 1072083,
+          "pointsUnits": 1072057,
           "sessionCount": 1
         },
         {

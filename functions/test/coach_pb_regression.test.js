@@ -77,7 +77,7 @@ test('regression 2: an exact 25x15 repeat is an equal, not a new PB or E1RM PB',
 // without ever letting a genuine tie through as an improvement.
 
 test('regression 3: a mathematically equivalent E1RM is not a new E1RM PB', () => {
-  const later = { weight: 43.9 * 25 / 36, reps: 12 }; // 36/(37-12) = 1.44
+  const later = { weight: 43.9 / coachE1rm(1, 12), reps: 12 }; 
   const a = coachE1rm(43.9, 1);
   const b = coachE1rm(later.weight, later.reps);
   assert.equal(a, 43.9);
@@ -110,8 +110,8 @@ test('regression 4: 27x15 after 28x15 is neither a rep PB nor an E1RM PB', () =>
   });
   assert.deepEqual(events, []);
   assert.equal(repBest['15'].weightKg, 28);
-  assert.ok(Math.abs(e1rmBest.e1rmKg - 45.8) < 0.05, `expected ~45.8, got ${e1rmBest.e1rmKg}`);
-  assert.ok(Math.abs(coachE1rm(27, 15) - 44.2) < 0.05);
+  assert.equal(e1rmBest.e1rmKg, coachE1rm(28, 15));
+  assert.ok(Math.abs(coachE1rm(27, 15) - 40.657385778089605) < 0.05);
 });
 
 // ── 4b. Exercise-identity case split (the ACTUAL Face Pull cause) ───────────
@@ -151,7 +151,7 @@ test('regression 4b: case-split exercise ids resolve to one lifetime stream', ()
   assert.deepEqual(events.filter((e) => e.dateKey === '2026-08-06'), []);
   assert.equal(repBest['15'].weightKg, 28);
   assert.equal(repBest['15'].dateKey, '2026-05-04');
-  assert.ok(Math.abs(e1rmBest.e1rmKg - 45.818) < 0.01);
+  assert.equal(e1rmBest.e1rmKg, coachE1rm(28, 15));
   assert.equal(e1rmBest.dateKey, '2026-05-04');
 
   // The catalog casing is preserved for display/reference.

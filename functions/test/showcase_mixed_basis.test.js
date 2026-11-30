@@ -92,8 +92,8 @@ test('each record uses the bodyweight recorded for its own date', () => {
     { [OLD]: chinDay([legacy(140, 50, 3)]), [NEW]: chinDay([wes2(52, 3)]) },
     { [OLD]: bw(90, OLD), [NEW]: bw(80, NEW) },
   );
-  close(showcaseE1rm(140, 3) - 90, 58.235294, 1e-5);
-  close(showcaseE1rm(132, 3) - 80, 59.764706, 1e-5);
+  close(showcaseE1rm(140, 3) - 90, 58.205180, 1e-5);
+  close(showcaseE1rm(132, 3) - 80, 59.736313, 1e-5);
   assert.equal(chin.e1rm.dateKey, NEW);
   assert.equal(chin.e1rm.bodyweightKg, 80);
   assert.equal(chin.heaviest.dateKey, NEW);

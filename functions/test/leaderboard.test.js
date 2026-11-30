@@ -307,9 +307,9 @@ test('incline press, safety bar squat and single-leg hip thrust score from the r
   });
 });
 
-test('the new lifts make stored entries stale (version re4)', () => {
-  assert.strictEqual(RE_POINTS_FORMULA_VERSION, 4);
-  assert.ok(LEADERBOARD_FORMULA_VERSION.includes('-re4-'));
+test('GoodLift invalidates the previous competition generation', () => {
+  assert.strictEqual(RE_POINTS_FORMULA_VERSION, 5);
+  assert.ok(LEADERBOARD_FORMULA_VERSION.includes('-re5-e1rm2'));
 });
 
 test('missing bodyweight scores nothing, exactly as on the profile', async () => {

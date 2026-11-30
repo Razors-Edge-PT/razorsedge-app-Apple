@@ -364,7 +364,8 @@ async function rebuildStep(io) {
   try {
     // A stale checkpoint or showcase can be missing day contributions for
     // newly eligible lifts. Go back to the original workouts in that case.
-    const startsWithDerivedDays = job.mode === 'leaderboard' && job.phase === Phase.LB_DAYS && !job.cursor;
+    const startsWithDerivedDays = (job.mode === 'leaderboard' && job.phase === Phase.LB_DAYS && !job.cursor) ||
+      (job.mode === 'fold' && job.phase === Phase.FOLD && !job.foldIndex);
     if (job.rePointsFormulaVersion !== RE_POINTS_FORMULA_VERSION ||
         (startsWithDerivedDays && !isCurrentState(await io.v2.getState()))) {
       const committed = await io.unit(job, async ({ job: fresh }) =>

@@ -65,9 +65,9 @@ test('a Chin-Up record is published with the bodyweight for its own date', async
     await weighIn(uid, '2026-05-31', 85);
     await weighIn(uid, '2026-06-14', 83.4);
     await weighIn(uid, '2026-06-20', 80); // after both lifts
-    // Best E1RM: 120 × 8 at 85 kg (+64.0); heaviest: 142 × 2 at 83.4 (+58.6).
+    // Best E1RM: 120 × 9 at 85 kg (+64.0); heaviest: 142 × 2 at 83.4 (+58.6).
     await store.applyWorkoutDayTransactionally(uid, '2026-06-01',
-      workout(CHIN, [{ weight: 120, reps: 8 }]));
+      workout(CHIN, [{ weight: 120, reps: 9 }]));
     await store.applyWorkoutDayTransactionally(uid, '2026-06-15',
       workout(CHIN, [{ weight: 142, reps: 2 }]));
 

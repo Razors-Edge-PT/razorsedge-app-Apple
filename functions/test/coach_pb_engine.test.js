@@ -12,18 +12,9 @@ test('e1rm: 1 rep returns the weight itself', () => {
   assert.equal(coachE1rm(100, 1), 100);
 });
 
-test('e1rm: <=25 reps uses Brzycki', () => {
-  // 100 x 5 → 100 * 36 / 32 = 112.5
-  assert.ok(Math.abs(coachE1rm(100, 5) - 112.5) < 1e-9);
-  // 100 x 10 → 100 * 36 / 27 = 133.333… (pinned identically in the Dart suite)
-  assert.ok(Math.abs(coachE1rm(100, 10) - 100 * 36 / 27) < 1e-9);
-  // boundary: 25 reps still Brzycki → 100 * 36 / 12 = 300
-  assert.ok(Math.abs(coachE1rm(100, 25) - 300) < 1e-9);
-});
-
-test('e1rm: >25 reps uses Epley (1 + 0.0333 r)', () => {
-  // 100 x 26 → 100 * (1 + 0.0333*26) = 186.58
-  assert.ok(Math.abs(coachE1rm(100, 26) - 186.58) < 1e-9);
+test('coach estimates agree with the official curve at the old crossover', () => {
+  const factors = require('./fixtures/goodlift_multipliers.json');
+  for (const r of [5, 10, 25, 26]) assert.ok(Math.abs(coachE1rm(100, r) - 100 * factors[r-1]) < 1e-9);
 });
 
 test('e1rm: invalid weight/reps return 0', () => {
@@ -36,7 +27,7 @@ test('e1rm: invalid weight/reps return 0', () => {
 });
 
 test('e1rm: formula version exported and versioned', () => {
-  assert.equal(E1RM_FORMULA_VERSION, 1);
+  assert.equal(E1RM_FORMULA_VERSION, 2);
 });
 
 // ── Day summary ─────────────────────────────────────────────────────────────
@@ -67,7 +58,7 @@ test('summary: RIR present is ignored, not disqualifying', () => {
   ]));
   assert.equal(s.bench.bestByReps['5'], 100);
   // E1RM uses weight+reps only: 100x5 → 112.5 regardless of rir
-  assert.ok(Math.abs(s.bench.bestE1rm - 112.5) < 1e-9);
+  assert.ok(Math.abs(s.bench.bestE1rm - 112.30898941695725) < 1e-9);
 });
 
 test('summary: invalid/missing weight or reps sets are ignored', () => {

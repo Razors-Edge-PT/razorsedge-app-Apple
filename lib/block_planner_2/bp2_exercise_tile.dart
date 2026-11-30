@@ -1,3 +1,4 @@
+import '../exercise_formula_field.dart';
 /// One catalogue row of Block Planner 2 and its inline settings panel.
 library;
 
@@ -215,6 +216,8 @@ class Bp2ExerciseSettingsPanel extends StatelessWidget {
             ),
           ),
         ),
+        const SizedBox(height: 10),
+        ExerciseFormulaField(uid: controller.uid, exerciseId: id),
       ],
     );
   }
