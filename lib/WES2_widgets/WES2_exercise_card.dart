@@ -373,6 +373,7 @@ class Wes2ExerciseCard extends StatelessWidget {
                       weightUnit: weightUnit,
                       timerKey: Wes2SetTimerHub.keyFor(row.exerciseId, s.setIndex),
                       uid: wes2Ctrl.actingUid,
+                      exerciseId: row.exerciseId,
                       selectedDate: wes2Ctrl.selectedDate,
                       onFieldChanged: (fieldKey, rawText) =>
                           wes2Ctrl.updateSetField(

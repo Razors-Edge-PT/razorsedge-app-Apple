@@ -1,3 +1,4 @@
+import '../e1rm.dart';
 import '../units/weight_unit.dart';
 import 'dart:async';
 import 'WES2_tap_target.dart';
@@ -219,6 +220,7 @@ class Wes2SetRow extends StatefulWidget {
 
   final bool isPlanNoteRead;
   /// Required only for timedWeighted E1RM display. Passed from the exercise card.
+  final String? exerciseId;
   final String? uid;
   final DateTime? selectedDate;
   /// Active tutorial step (1=weight, 2=reps, 3=RIR). 0 = inactive — no change
@@ -251,6 +253,7 @@ class Wes2SetRow extends StatefulWidget {
     this.onVideoTap,
     this.hasVideo = false,
     this.isPlanNoteRead = false,
+    this.exerciseId,
     this.uid,
     this.selectedDate,
     this.tutorialStep = 0,
@@ -480,6 +483,8 @@ class _Wes2SetRowState extends State<Wes2SetRow> {
     super.dispose();
   }
 
+  E1rmFormula get formula => PeriodizationModelUtils.formulaFor(widget.exerciseId, null, uid: widget.uid);
+
   _E1rmDisplay _resolveE1rmDisplay(Wes2SetState set) {
     // Use the currently visible value for each field: actual if present, else hint.
     final currentWeight = set.weight.actualValue ?? set.weight.hintValue;
@@ -491,7 +496,7 @@ class _Wes2SetRowState extends State<Wes2SetRow> {
     final e1rm = PeriodizationModelUtils.calculateE1RM(
       currentWeight,
       currentReps.toDouble(),
-      currentRir,
+      currentRir, formula: formula,
     );
     if (e1rm <= 0) return const _E1rmDisplay('—');
     // White/actual style only when all three fields are user-entered actuals.
@@ -517,12 +522,12 @@ class _Wes2SetRowState extends State<Wes2SetRow> {
     final absoluteTimedE1rm = PeriodizationModelUtils.calculateE1RM(
       absoluteLoad,
       repEquivalent,
-      0.0,
+      0.0, formula: formula,
     );
     final absoluteFiveSecondMax = PeriodizationModelUtils.reverseCalculateWeight(
       targetE1RM: absoluteTimedE1rm,
       reps: 1,
-      rir: 0.0,
+      rir: 0.0, formula: formula,
     );
     final displayAdded = absoluteFiveSecondMax - bw;
     if (displayAdded <= 0) return const _E1rmDisplay('—');

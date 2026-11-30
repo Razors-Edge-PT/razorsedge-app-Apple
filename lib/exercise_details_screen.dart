@@ -1,3 +1,6 @@
+import 'e1rm.dart';
+import 'exercise_formula_field.dart';
+import 'exercise_formula_preferences.dart';
 import 'units/exercise_unit_registry.dart';
 import 'aurelian/aurelian_bus.dart';
 import 'aurelian/aurelian_command.dart';
@@ -494,6 +497,7 @@ String _dayKey(DateTime d) => '${d.year.toString().padLeft(4, '0')}-'
 /// whichever workout wins here.
 double _rawBestE1rm(
   List<Exercise> matchingExercises, {
+  E1rmFormula formula = E1rmFormula.goodlift,
   bool isBodyweight = false,
   double? bodyweightKg,
 }) {
@@ -516,7 +520,8 @@ double _rawBestE1rm(
       final double weight = isBodyweight
           ? (s.bodyweightLoad(bodyweightKg).totalKg ?? s.weight ?? 0.0)
           : (s.weight ?? 0.0);
-      final e1 = PeriodizationModelUtils.calculateE1RM(weight, reps, rir);
+      if (!formula.supports(reps, rir)) continue;
+      final e1 = formula.estimate(weight, reps, rir) ?? 0;
       if (e1 > best) best = e1;
     }
   }
@@ -530,6 +535,7 @@ double _rawBestE1rm(
 /// NOT use this — see [deriveVelocitySamplesForExercise], which considers
 /// every matching set from every workout that day, on purpose.
 List<Workout> deriveWorkoutsForExercise({
+  E1rmFormula formula = E1rmFormula.goodlift,
   required List<RawWorkoutDoc> docs,
   required String? targetId,
   String? targetName,
@@ -562,7 +568,7 @@ List<Workout> deriveWorkoutsForExercise({
     if (matching.isEmpty) continue;
 
     final docBestE1 = _rawBestE1rm(
-      matching,
+      matching, formula: formula,
       isBodyweight: isBodyweight,
       bodyweightKg: isBodyweight ? bodyweightKgForDate?.call(raw.date) : null,
     );
@@ -1084,6 +1090,9 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
   /// constructor values (BB3/WES2/workout-history preselect it); Home leaves
   /// both null and the picker below fills them in — restored from this
   /// athlete's last selection when one exists, or chosen from the dropdown.
+  E1rmFormula? _analysisFormula;
+  E1rmFormula get _formula => _analysisFormula ??
+      PeriodizationModelUtils.formulaFor(_activeExerciseId, _activeExerciseName, uid: userId);
   String? _activeExerciseId;
 
   /// The exercise's display unit (the athlete's exerciseSettings.weightUnit).
@@ -1148,7 +1157,7 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
   }
 
   double calculateE1RM(double weight, double reps, double rir) {
-    return PeriodizationModelUtils.calculateE1RM(weight, reps, rir);
+    return _formula.estimate(weight, reps, rir) ?? 0;
   }
 
 
@@ -1163,6 +1172,7 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
     if (loader == null || !_hasExercise) return <Workout>[];
     final target = _activeTarget();
     return deriveWorkoutsForExercise(
+      formula: _formula,
       docs: loader.docs,
       targetId: target.id,
       targetName: target.name,
@@ -1697,6 +1707,7 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
   void _selectExercise(ExerciseHistoryOption option, {bool persist = false}) {
     final uid = userId;
     setState(() {
+      if (_activeExerciseId != option.id || _activeExerciseName != option.name) _analysisFormula = null;
       _activeExerciseId = option.id;
       _activeExerciseName = option.name;
       _selectedVelocityReps = null;
@@ -2522,6 +2533,8 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
   @override
   void initState() {
     super.initState();
+    ExerciseFormulaPreferences.shared.watch(userId);
+    ExerciseFormulaPreferences.shared.addListener(_onUnitsChanged);
     ExerciseUnitRegistry.shared.addListener(_onUnitsChanged);
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -2581,6 +2594,7 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
   @override
   void dispose() {
     AurelianCommandBus.instance.unregister(_aurelianHandle);
+    ExerciseFormulaPreferences.shared.removeListener(_onUnitsChanged);
     ExerciseUnitRegistry.shared.removeListener(_onUnitsChanged);
     WidgetsBinding.instance.removeObserver(this);
     _repTargetCtrl.dispose();
@@ -2606,7 +2620,7 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
 
     for (final workout in sortedWorkouts) {
       // Already only the matching entries (matchingSetsOf).
-      final sets = matchingSetsOf(workout);
+      final sets = matchingSetsOf(workout).where((s) => _formula.supports(s.reps ?? 0, s.rir ?? 0)).toList();
       if (sets.isEmpty) continue;
 
       matchedWorkouts++;
@@ -2620,6 +2634,7 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
       final double? topW = _chartWeight(top, workout.date);
       if (topW == null) continue;
       final e1 = calculateE1RM(topW, (top.reps ?? 0).toDouble(), _includeRIRForTrend ? (top.rir ?? 0.0) : 0.0);
+      if (e1 <= 0) continue;
       series.add(E1RMPoint(workout.date, e1));
       _metaAllTop[workout.date] = _PointMeta(
         topW,
@@ -2685,7 +2700,7 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
 
       for (final workout in sortedWorkouts) {
         // Already only the matching entries (matchingSetsOf).
-        final sets = matchingSetsOf(workout);
+        final sets = matchingSetsOf(workout).where((s) => _formula.supports(s.reps ?? 0, s.rir ?? 0)).toList();
         if (sets.isEmpty) continue;
 
         // choose THE day's top set USING RIR
@@ -2698,7 +2713,7 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
           if (w <= 0 || r <= 0) continue;
 
           final e1 = calculateE1RM(w, r, rir);
-          if (e1 > bestInc) {
+          if (e1 > 0 && e1 > bestInc) {
             bestInc = e1;
             topSetInc = s;
           }
@@ -2715,7 +2730,7 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
         final rirForY = _includeRIRForTarget ? (topSetInc!.rir ?? 0.0) : 0.0;
         final y = calculateE1RM(w, r, rirForY);
 
-        if (window2.contains(workout.date)) {
+        if (y > 0 && window2.contains(workout.date)) {
           pts.add(E1RMPoint(workout.date, y));
           metaForGroup[workout.date] = _PointMeta(w, r.toInt(), (topSetInc!.rir ?? 0.0));
           allDates.add(workout.date);
@@ -2894,6 +2909,10 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
             ),
 
           if (_metric == AnalyticsMetric.e1rm) ...[
+            Padding(padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: ExerciseFormulaField(uid: userId, exerciseId: _activeExerciseId,
+                selection: _formula, analysis: true,
+                onSelected: (f) => setState(() => _analysisFormula = f))),
           // Title + inline range toggle
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
@@ -3460,7 +3479,7 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
           final workout = sortedWorkouts[revIndex];
           // Already only the matching entries (matchingSetsOf), matched
           // ID-first by the selected identity.
-          final sets = matchingSetsOf(workout);
+          final sets = matchingSetsOf(workout).where((s) => _formula.supports(s.reps ?? 0, s.rir ?? 0)).toList();
 
           if (sets.isEmpty) return const SizedBox.shrink();
 

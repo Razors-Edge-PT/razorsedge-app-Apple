@@ -1,3 +1,5 @@
+import 'e1rm.dart';
+import 'exercise_formula_preferences.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -87,6 +89,7 @@ class PeriodizationModelUtils {
   /// Bumped every time the index is (re)built. Tests and diagnostics use this
   /// to prove that repeated hint passes reuse a single build.
   static int historyIndexBuilds = 0;
+  static int _indexedFormulaRevision = -1;
 
   static List<Map<String, dynamic>>? _indexedList;
   static int _indexedLength = -1;
@@ -154,6 +157,7 @@ class PeriodizationModelUtils {
   /// Two candidates equal on all four are indistinguishable in every value
   /// progression reads, so either may win — the stored sample is identical.
   static int compareTopSetCandidates({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required double aWeight,
     required double aReps,
     required double aRir,
@@ -162,8 +166,8 @@ class PeriodizationModelUtils {
     required double bRir,
   }) {
     const double eps = 1e-9;
-    final double aE1rm = calculateE1RM(aWeight, aReps, aRir);
-    final double bE1rm = calculateE1RM(bWeight, bReps, bRir);
+    final double aE1rm = calculateE1RM(aWeight, aReps, aRir, formula: formula);
+    final double bE1rm = calculateE1RM(bWeight, bReps, bRir, formula: formula);
     if ((aE1rm - bE1rm).abs() > eps) return aE1rm > bE1rm ? -1 : 1;
     if ((aWeight - bWeight).abs() > eps) return aWeight > bWeight ? -1 : 1;
     if ((aReps - bReps).abs() > eps) return aReps > bReps ? -1 : 1;
@@ -175,6 +179,7 @@ class PeriodizationModelUtils {
   /// Thin wrapper over [compareTopSetCandidates] so every caller — the history
   /// index and the Top Sets screen — applies one rule.
   static bool beatsTopSet({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required double candidateWeight,
     required double candidateReps,
     required double candidateRir,
@@ -183,6 +188,7 @@ class PeriodizationModelUtils {
     required double incumbentRir,
   }) =>
       compareTopSetCandidates(
+        formula: formula,
         aWeight: candidateWeight,
         aReps: candidateReps,
         aRir: candidateRir,
@@ -259,6 +265,7 @@ class PeriodizationModelUtils {
     if (identical(_indexedList, savedWorkoutsList) &&
         _indexedLength == savedWorkoutsList.length &&
         _indexedUid == historyUid &&
+        _indexedFormulaRevision == ExerciseFormulaPreferences.shared.revision(historyUid) &&
         _indexedNameToIdLength == nameToId.length &&
         _indexedBwVersion == _bwHistoryVersionFor(historyUid)) {
       return;
@@ -312,6 +319,7 @@ class PeriodizationModelUtils {
 
         // exerciseId-first keying: two exercises that merely share a display
         // name keep separate history buckets.
+        final formula = formulaFor(exId, exName, uid: activeUid);
         final String key = exId.isNotEmpty ? exId : exName;
         if (exId.isEmpty) legacyNameKeys.add(key);
         if (exName.isNotEmpty) displayNameForKey[key] = exName;
@@ -363,6 +371,7 @@ class PeriodizationModelUtils {
               weightKg: wRawKg, reps: r, isBodyweight: isBwEx)) {
             continue;
           }
+          if (!formula.supports(r, rir)) continue;
           double wKg = wRawKg!;
           if (isBwEx) {
             final double? total = totalLoadKg(
@@ -378,6 +387,7 @@ class PeriodizationModelUtils {
           // `sets` array is never consulted.
           if (best == null ||
               beatsTopSet(
+                formula: formula,
                 candidateWeight: wKg,
                 candidateReps: r,
                 candidateRir: rir,
@@ -403,6 +413,7 @@ class PeriodizationModelUtils {
           final existing = dayMap[ymd];
           if (existing == null ||
               beatsTopSet(
+                formula: formula,
                 candidateWeight: _histNum(best['weight']),
                 candidateReps: _histNum(best['reps']),
                 candidateRir: _histNum(best['rir']),
@@ -476,6 +487,7 @@ class PeriodizationModelUtils {
     _indexedList = savedWorkoutsList;
     _indexedLength = savedWorkoutsList.length;
     _indexedUid = historyUid;
+    _indexedFormulaRevision = ExerciseFormulaPreferences.shared.revision(historyUid);
     _indexedNameToIdLength = nameToId.length;
     _indexedBwVersion = _bwHistoryVersionFor(historyUid);
     historyIndexBuilds++;
@@ -595,68 +607,26 @@ class PeriodizationModelUtils {
 
 
 
-  static double calculateE1RM(double? weight, double? reps, double? rir) {
-    double w = weight ?? 0.0;
-    double r = reps ?? 0.0;
-    double rValue = rir ?? 0.0;
+  static E1rmFormula formulaFor(String? id, String? name, {String? uid}) =>
+      ExerciseFormulaPreferences.shared.forExercise(uid ?? historyUid,
+          id != null && id.isNotEmpty ? id : nameToId[name] ?? name);
 
-    double totalReps = r + rValue;
-
-    // Round to avoid floating point edge cases like 6.000000003
-    totalReps = double.parse(totalReps.toStringAsFixed(4));
-
-    if (totalReps <= 25.0) {
-      // Brzycki
-      return w * (36 / (37 - totalReps));
-    } else {
-      // Epley
-      return w * (1 + 0.0333 * totalReps);
-    }
-  }
-
+  static double calculateE1RM(double? weight, double? reps, double? rir,
+      {E1rmFormula formula = E1rmFormula.goodlift}) =>
+      formula.estimate(weight ?? 0, reps ?? 0, rir ?? 0) ?? 0;
 
   static double reverseCalculateWeight({
-    required double targetE1RM,
-    required int reps,
-    double rir = 0.0,
-  }) {
-    final double totalReps = reps + rir;
-
-    if (totalReps <= 25) {
-      // Invert: E1RM = W * (36 / (37 - reps))
-      return targetE1RM * ((37 - totalReps) / 36);
-    } else {
-      // Invert: E1RM = W * (1 + 0.0333 * reps)
-      return targetE1RM / (1 + 0.0333 * totalReps);
-    }
-  }
+    required double targetE1RM, required int reps, double rir = 0,
+    E1rmFormula formula = E1rmFormula.goodlift,
+  }) => formula.weightFor(targetE1RM, reps, rir) ?? 0;
 
   static double reverseCalculateReps({
-    required double targetE1RM,
-    required double weight,
-    required double baseWeight,
-    double rir = 0.0,
-    double? minReps,
+    required double targetE1RM, required double weight, required double baseWeight,
+    double rir = 0, double? minReps, E1rmFormula formula = E1rmFormula.goodlift,
   }) {
-    if (weight <= 0) return 0;
-
-    const double switchTotalReps = 25.0; // set this to your chosen cutoff
-    final double ratio = targetE1RM / weight;
-
-    // Brzycki implied total reps
-    final double totalRepsBrzycki = 37.0 - (36.0 / ratio);
-
-    double totalReps;
-    if (totalRepsBrzycki.isFinite &&
-        totalRepsBrzycki >= 1.0 &&
-        totalRepsBrzycki <= switchTotalReps) {
-      totalReps = totalRepsBrzycki;
-    } else {
-      // Epley implied total reps
-      totalReps = (ratio - 1.0) / 0.0333;
-    }
-
-    double reps = totalReps - rir;
+    final inverse = formula.repsFor(targetE1RM, weight, rir);
+    if (inverse == null) return 0;
+    var reps = inverse;
 
     if (minReps != null && weight < baseWeight && reps < minReps) {
       print(
@@ -682,6 +652,7 @@ class PeriodizationModelUtils {
   /// [topSetHistory] must already be identity-resolved (see
   /// [resolveTopSetHistory]). Passing null is a legacy path only.
   static Map<String, dynamic> computeBaseE1RMFromHistory({
+    String? exerciseId,
     required String exerciseName,
     required int repTarget,
     required double plannedRIR,
@@ -693,7 +664,7 @@ class PeriodizationModelUtils {
     final DateTime _asOfDay = DateTime(_now.year, _now.month, _now.day);
     final List<Map<String, dynamic>> raw = topSetHistory ??
         resolveTopSetHistory(
-          exerciseId: nameToId[exerciseName] ?? exerciseName,
+          exerciseId: exerciseId ?? nameToId[exerciseName] ?? exerciseName,
           exerciseName: exerciseName,
           asOfDate: asOfDate,
         );
@@ -719,7 +690,7 @@ class PeriodizationModelUtils {
         'weight': w,
         'reps': r,
         'rir': rir,
-        'e1rm': calculateE1RM(w, r, rir),
+        'e1rm': calculateE1RM(w, r, rir, formula: formulaFor(exerciseId, exerciseName)),
         'effectiveReps': r + rir,
         'date': d,
       };
@@ -728,6 +699,7 @@ class PeriodizationModelUtils {
         // a sample recorded ON or AFTER the workout being planned can never
         // inform that workout's baseline.
         .where((e) {
+      if ((e['e1rm'] as double) <= 0) return false;
       final DateTime? d = e['date'] as DateTime?;
       return d == null || DateTime(d.year, d.month, d.day).isBefore(_asOfDay);
     }).toList()
@@ -1182,7 +1154,7 @@ class PeriodizationModelUtils {
     String? exerciseType,
     DateTime? asOfDate, // ⬅️ new
   }) {
-    final e = calculateE1RM(absoluteKg, reps.toDouble(), rir);
+    final e = calculateE1RM(absoluteKg, reps.toDouble(), rir, formula: formulaFor(exerciseId, exerciseName, uid: uid));
     if (!isBodyweightExercise(
         id: exerciseId, name: exerciseName, type: exerciseType)) {
       return e;
@@ -1788,6 +1760,7 @@ class PeriodizationModelUtils {
 
     // 1) Pull a unified base E1RM from history (no week-1 logic here)
     final info = computeBaseE1RMFromHistory(
+      exerciseId: exerciseId,
       exerciseName: exerciseName,
       repTarget: reps,
       plannedRIR: rir,
@@ -1806,6 +1779,7 @@ class PeriodizationModelUtils {
 
     // 2) Convert E1RM → weight for the current plan
     final double suggestedWeight = reverseCalculateWeight(
+      formula: formulaFor(exerciseId, exerciseName),
       targetE1RM: baseE1RM,
       reps: reps,
       rir: rir,
@@ -2162,6 +2136,7 @@ class PeriodizationModelUtils {
 
     // Unified history/E1RM context (athlete/block/date aware, like Smart/AddReps)
     final baseInfo = PeriodizationModelUtils.computeBaseE1RMFromHistory(
+      exerciseId: exerciseId,
       exerciseName: exerciseName,
       repTarget: repTarget,
       plannedRIR: rirValue,
@@ -2289,7 +2264,7 @@ class PeriodizationModelUtils {
       final double nextHigher = validGrid.next(weightUsed);
 
       if (nextHigher == weightUsed) {
-        final finalE1RM = calculateE1RM(weightUsed, repTarget.toDouble(), rirValue);
+        final finalE1RM = calculateE1RM(weightUsed, repTarget.toDouble(), rirValue, formula: formulaFor(exerciseId, exerciseName));
         print('🚧 [LinearAdded] No higher increment → stay $weightUsed '
             '(E1RM=${finalE1RM.toStringAsFixed(2)}, base=${baseE1RM.toStringAsFixed(2)})');
         print('🏁 [LinearAdded] Final weight=$weightUsed');
@@ -2300,7 +2275,7 @@ class PeriodizationModelUtils {
       final promoKey = '${nextHigher.toStringAsFixed(1)}_${repTarget}_${rirValue.toStringAsFixed(1)}';
       if (usedCombos.contains(promoKey)) {
         print('⛔ [LinearAdded] Skipping used combo $promoKey → keep $weightUsed');
-        final finalE1RM = calculateE1RM(weightUsed, repTarget.toDouble(), rirValue);
+        final finalE1RM = calculateE1RM(weightUsed, repTarget.toDouble(), rirValue, formula: formulaFor(exerciseId, exerciseName));
         print('🏁 [LinearAdded] Final weight=$weightUsed '
             '(E1RM=${finalE1RM.toStringAsFixed(2)}, base=${baseE1RM.toStringAsFixed(2)})');
         return weightUsed;
@@ -2385,6 +2360,7 @@ class PeriodizationModelUtils {
 
 // 🔎 Unified history-based E1RM (no week-1 logic here)
     final baseInfo = PeriodizationModelUtils.computeBaseE1RMFromHistory(
+      exerciseId: exerciseId,
       exerciseName: exerciseName,
       repTarget: repTarget,
       plannedRIR: rirValue,
@@ -2447,6 +2423,7 @@ class PeriodizationModelUtils {
 // 🎯 Center trials on the weight implied by baseE1RM at (repTarget, RIR),
 // then snap to the nearest valid increment.
     final double implied = PeriodizationModelUtils.reverseCalculateWeight(
+      formula: formulaFor(exerciseId, exerciseName),
       targetE1RM: baseE1RM,
       reps: repTarget,
       rir: rirValue,
@@ -2505,9 +2482,9 @@ class PeriodizationModelUtils {
     for (final w in trialWeights) {
 
       for (final r in trialReps) {
-        final double trialE1RM = calculateE1RM(w, r.toDouble(), rirValue);
+        final double trialE1RM = calculateE1RM(w, r.toDouble(), rirValue, formula: formulaFor(exerciseId, exerciseName));
         final String comboKey = '${w.toStringAsFixed(1)}_${r}_${rirValue.toStringAsFixed(1)}';
-        final double tryE1RM = calculateE1RM(w, r.toDouble(), rirValue);
+        final double tryE1RM = calculateE1RM(w, r.toDouble(), rirValue, formula: formulaFor(exerciseId, exerciseName));
         if (tryE1RM < baseE1RM) {
           continue;
         }
@@ -2534,7 +2511,7 @@ class PeriodizationModelUtils {
           continue;
         }
 
-        final double tryE1RM = calculateE1RM(w, r.toDouble(), rirValue);
+        final double tryE1RM = calculateE1RM(w, r.toDouble(), rirValue, formula: formulaFor(exerciseId, exerciseName));
         if (tryE1RM < baseE1RM) {
 
           continue;
@@ -2611,6 +2588,7 @@ class PeriodizationModelUtils {
 
     // 🧮 Unified E1RM context (same as Smart Progression)
     final baseInfo = PeriodizationModelUtils.computeBaseE1RMFromHistory(
+      exerciseId: exerciseId,
       exerciseName: exerciseName,
       repTarget: repTarget,
       plannedRIR: rirValue,
@@ -2685,7 +2663,7 @@ class PeriodizationModelUtils {
     print('📦 Last top set → $lastWeight kg × $lastReps @ RIR $lastRIR');
 
     final double currentE1RM =
-    calculateE1RM(lastWeight, lastReps.toDouble(), lastRIR);
+    calculateE1RM(lastWeight, lastReps.toDouble(), lastRIR, formula: formulaFor(exerciseId, exerciseName));
     print('📈 Current E1RM = ${currentE1RM.toStringAsFixed(2)} '
         '(base = ${baseE1RM.toStringAsFixed(2)})');
 
@@ -2700,6 +2678,7 @@ class PeriodizationModelUtils {
       isNewTargetHigher ? currentE1RM : currentE1RM * 0.96;
 
       final double estWeight = reverseCalculateWeight(
+      formula: formulaFor(exerciseId, exerciseName),
         targetE1RM: adjustedE1RM,
         reps: repTarget,
         rir: rirValue,
@@ -2719,14 +2698,14 @@ class PeriodizationModelUtils {
       }
 
       int adjustedReps = repTarget;
-      double finalE1RM = calculateE1RM(chosen, adjustedReps.toDouble(), rirValue);
+      double finalE1RM = calculateE1RM(chosen, adjustedReps.toDouble(), rirValue, formula: formulaFor(exerciseId, exerciseName));
       while (finalE1RM < adjustedE1RM && adjustedReps < 20) {
         adjustedReps++;
-        finalE1RM = calculateE1RM(chosen, adjustedReps.toDouble(), rirValue);
+        finalE1RM = calculateE1RM(chosen, adjustedReps.toDouble(), rirValue, formula: formulaFor(exerciseId, exerciseName));
       }
       if (finalE1RM > adjustedE1RM && adjustedReps > 1) {
         adjustedReps--;
-        finalE1RM = calculateE1RM(chosen, adjustedReps.toDouble(), rirValue);
+        finalE1RM = calculateE1RM(chosen, adjustedReps.toDouble(), rirValue, formula: formulaFor(exerciseId, exerciseName));
       }
 
       final comboKey =
@@ -2764,7 +2743,7 @@ class PeriodizationModelUtils {
 
     for (final reps in allowed) {
       if (reps < 1) continue;
-      final double tryE1RM = calculateE1RM(nextWeight, reps.toDouble(), rirValue);
+      final double tryE1RM = calculateE1RM(nextWeight, reps.toDouble(), rirValue, formula: formulaFor(exerciseId, exerciseName));
       final double threshold = tryE1RM * 1.040;
       if (currentE1RM >= threshold) {
         promotedW = nextWeight;
@@ -2782,7 +2761,7 @@ class PeriodizationModelUtils {
       }
 
       print('✅ Promote → $promotedW kg × $promotedR '
-          '(E1RM=${calculateE1RM(promotedW, promotedR.toDouble(), rirValue).toStringAsFixed(2)} '
+          '(E1RM=${calculateE1RM(promotedW, promotedR.toDouble(), rirValue, formula: formulaFor(exerciseId, exerciseName)).toStringAsFixed(2)} '
           'vs base ${baseE1RM.toStringAsFixed(2)})');
       return {'weight': promotedW, 'reps': promotedR};
     }
@@ -3005,6 +2984,7 @@ class PeriodizationModelUtils {
 
 
   static double getDupSignatureSet2SuggestedReps({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required double set2E1RM,
     required double? set1Reps,
     required String weightText,
@@ -3022,11 +3002,9 @@ class PeriodizationModelUtils {
       return 1.0;
     }
 
-    final rawReps = (weight / set2E1RM < 0.85)
-        ? ((set2E1RM / weight) - 1) / 0.0333
-        : (37 - ((weight * 36) / set2E1RM));
-
-    double finalReps = rawReps - rir;
+    final inverse = formula.repsFor(set2E1RM, weight, rir);
+    if (inverse == null) return 0;
+    double finalReps = inverse;
     final decimalPart = finalReps - finalReps.floor();
 
     finalReps = (decimalPart >= 0.652)
@@ -3051,6 +3029,7 @@ class PeriodizationModelUtils {
 
       case PeriodizationModelType.dupSignature:
         return getDupSignatureSet2SuggestedReps(
+          formula: formulaFor(null, exerciseName),
           set2E1RM: set2E1RM,
           set1Reps: set1Reps,
           weightText: weightText,
@@ -3067,6 +3046,7 @@ class PeriodizationModelUtils {
   }
 
   static double getDupSignatureSet3SuggestedReps({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required double set3E1RM,
     required double? set2Reps,
     required String weightText,
@@ -3084,11 +3064,9 @@ class PeriodizationModelUtils {
       return 1.0;
     }
 
-    final rawReps = (weight / set3E1RM < 0.85)
-        ? ((set3E1RM / weight) - 1) / 0.0333
-        : (37 - ((weight * 36) / set3E1RM));
-
-    double finalReps = rawReps - rir;
+    final inverse = formula.repsFor(set3E1RM, weight, rir);
+    if (inverse == null) return 0;
+    double finalReps = inverse;
     final decimalPart = finalReps - finalReps.floor();
 
     finalReps = (decimalPart >= 0.652)
@@ -3113,6 +3091,7 @@ class PeriodizationModelUtils {
 
       case PeriodizationModelType.dupSignature:
         return getDupSignatureSet3SuggestedReps(
+          formula: formulaFor(null, exerciseName),
           set3E1RM: set3E1RM,
           set2Reps: set2Reps,
           weightText: weightText,
@@ -3139,13 +3118,9 @@ class PeriodizationModelUtils {
     final avgE1RM = getAverageE1RM(exerciseName);
     final effectiveReps = reps + rir;
 
-    double suggestedWeight;
-
-    if (effectiveReps <= 6) {
-      suggestedWeight = avgE1RM * (37 - effectiveReps) / 36;
-    } else {
-      suggestedWeight = avgE1RM / (1 + 0.0333 * effectiveReps);
-    }
+    final estimate = formulaFor(null, exerciseName).weightFor(avgE1RM, reps, rir);
+    if (estimate == null) return 0;
+    double suggestedWeight = estimate;
 
     suggestedWeight = suggestedWeight.clamp(2.5, double.infinity);
     return (suggestedWeight / 2.5).round() * 2.5;
@@ -3172,19 +3147,16 @@ class PeriodizationModelUtils {
 
 
   static double getDupSignatureSet2SuggestedWeight({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required double set2E1RM,
     required double reps,
     required double rir,
   }) {
     double effectiveReps = reps + rir;
 
-    double suggestedWeight;
-
-    if (effectiveReps <= 6) {
-      suggestedWeight = set2E1RM * (37 - effectiveReps) / 36;
-    } else {
-      suggestedWeight = set2E1RM / (1 + (0.0333 * effectiveReps));
-    }
+    final estimate = formula.weightFor(set2E1RM, reps, rir);
+    if (estimate == null) return 0;
+    double suggestedWeight = estimate;
 
     suggestedWeight = suggestedWeight.clamp(2.5, double.infinity);
     return (suggestedWeight / 2.5).round() * 2.5;
@@ -3206,6 +3178,7 @@ class PeriodizationModelUtils {
 
       case PeriodizationModelType.dupSignature:
         return getDupSignatureSet2SuggestedWeight(
+          formula: formulaFor(null, exerciseName),
           set2E1RM: set2E1RM,
           reps: reps,
           rir: rir,
@@ -3223,21 +3196,16 @@ class PeriodizationModelUtils {
 
 
   static double getDupSignatureSet3SuggestedWeight({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required double set3E1RM,
     required double reps,
     required double rir,
   }) {
     double effectiveReps = reps + rir;
 
-    double suggestedWeight;
-
-    if (effectiveReps <= 6) {
-      // ✅ Brzycki formula
-      suggestedWeight = set3E1RM * (37 - effectiveReps) / 36;
-    } else {
-      // ✅ Epley formula
-      suggestedWeight = set3E1RM / (1 + (0.0333 * effectiveReps));
-    }
+    final estimate = formula.weightFor(set3E1RM, reps, rir);
+    if (estimate == null) return 0;
+    double suggestedWeight = estimate;
 
     suggestedWeight = suggestedWeight.clamp(2.5, double.infinity);
     return (suggestedWeight / 2.5).round() * 2.5;
@@ -3258,6 +3226,7 @@ class PeriodizationModelUtils {
 
       case PeriodizationModelType.dupSignature:
         return getDupSignatureSet3SuggestedWeight(
+          formula: formulaFor(null, exerciseName),
           set3E1RM: set3E1RM,
           reps: reps,
           rir: rir,
@@ -3333,7 +3302,7 @@ class PeriodizationModelUtils {
   // callers, so it was removed rather than left as a way to silently clobber
   // exerciseId-keyed history. Use ProgressionHistoryStore.ensureHydrated().
 
-  static void _applyTopSetsFromSnapshot(QuerySnapshot<Map<String, dynamic>> snapshot) {
+  static void _applyTopSetsFromSnapshot(QuerySnapshot<Map<String, dynamic>> snapshot, String uid) {
     if (snapshot.docs.isEmpty) return;
 
     // ✅ Clear ONLY if new data exists
@@ -3358,11 +3327,8 @@ class PeriodizationModelUtils {
           double weight = _parseToDouble(set.weight);
           double reps = _parseToDouble(set.reps);
           double rir = _parseToDouble(set.rir);
-          double totalReps = reps + rir;
-
-          double e1rm = (totalReps <= 6)
-              ? (weight * (36 / (37 - totalReps))) // Brzycki
-              : (weight * (1 + (0.0333 * totalReps))); // Epley
+          final e1rm = formulaFor(exercise.id, exerciseName, uid: uid).estimate(weight, reps, rir);
+          if (e1rm == null) continue;
 
           if (topSet == null || e1rm > highestE1RM) {
             highestE1RM = e1rm;
@@ -3410,14 +3376,14 @@ class PeriodizationModelUtils {
     try {
       final cacheSnap = await query.get(const GetOptions(source: Source.cache));
       if (cacheSnap.docs.isNotEmpty) {
-        _applyTopSetsFromSnapshot(cacheSnap);
+        _applyTopSetsFromSnapshot(cacheSnap, uid);
 
         // 2) Reconcile with server in background (non-blocking)
         unawaited(() async {
           try {
             try {
               final serverSnap = await query.get(const GetOptions(source: Source.server));
-              _applyTopSetsFromSnapshot(serverSnap);
+              _applyTopSetsFromSnapshot(serverSnap, uid);
             } catch (e) {
 
             }
@@ -3432,7 +3398,7 @@ class PeriodizationModelUtils {
 
     // 3) Cold path: server
     final serverSnap = await query.get(const GetOptions(source: Source.server));
-    _applyTopSetsFromSnapshot(serverSnap);
+    _applyTopSetsFromSnapshot(serverSnap, uid);
   }
 
 
@@ -3476,11 +3442,8 @@ class PeriodizationModelUtils {
             double weight = _parseToDouble(set.weight);
             double reps = _parseToDouble(set.reps);
             double rir = _parseToDouble(set.rir);
-            double totalReps = reps + rir;
-
-            double e1rm = (totalReps <= 6)
-                ? (weight * (36 / (37 - totalReps))) // Brzycki
-                : (weight * (1 + (0.0333 * totalReps))); // Epley
+            final e1rm = formulaFor(exercise.id, exerciseName, uid: uid).estimate(weight, reps, rir);
+          if (e1rm == null) continue;
 
             if (topSet == null || e1rm > highestE1RM) {
               highestE1RM = e1rm;
@@ -4393,16 +4356,10 @@ class PeriodizationModelUtils {
         return 1; // ✅ If weight is too high, set to 1 rep
       }
 
-      // ✅ Reverse Brzycki/Epley formula to calculate reps
-      double rawReps = (weight / avgE1RM < 0.85)
-          ? ((avgE1RM / weight) - 1) / 0.0333  // ✅ Epley formula for higher reps
-          : (37 - ((weight * 36) / avgE1RM));  // ✅ Brzycki formula for lower reps
-
-      // ✅ Get the current RIR (user input or default)
-      double rir = double.tryParse(rirText) ?? 0.5;
-
-      // ✅ Subtract RIR from calculated reps
-      double finalReps = (rawReps - rir).clamp(1.0, 200.0);
+      final rir = double.tryParse(rirText) ?? 0.5;
+      final inverse = formulaFor(null, exerciseName).repsFor(avgE1RM, weight, rir);
+      if (inverse == null) return 0;
+      double finalReps = inverse.clamp(1.0, 200.0);
 
       // ✅ Round reps intelligently
       finalReps = (finalReps - finalReps.floor() >= 0.652)
@@ -4437,13 +4394,9 @@ class PeriodizationModelUtils {
     double rir = double.tryParse(rirController.text) ?? 0.5;
     double effectiveReps = reps + rir;
 
-    double suggestedWeight;
-
-    if (effectiveReps <= 6) {
-      suggestedWeight = avgE1RM * (37 - effectiveReps) / 36;
-    } else {
-      suggestedWeight = avgE1RM / (1 + (0.0333 * effectiveReps));
-    }
+    final estimate = formulaFor(null, exerciseName).weightFor(avgE1RM, reps, rir);
+    if (estimate == null) return 0;
+    double suggestedWeight = estimate;
 
     suggestedWeight = suggestedWeight.clamp(2.5, double.infinity);
     return (suggestedWeight / 2.5).round() * 2.5;
@@ -4502,15 +4455,9 @@ class PeriodizationModelUtils {
     double rir = double.tryParse(rirController.text) ?? 0.5; // Default RIR if none entered
     double effectiveReps = reps + rir;
 
-    double suggestedWeight;
-
-    if (effectiveReps <= 6) {
-      // ✅ Use Brzycki formula for lower rep ranges
-      suggestedWeight = avgE1RM * (37 - effectiveReps) / 36;
-    } else {
-      // ✅ Use Epley formula for higher rep ranges
-      suggestedWeight = avgE1RM / (1 + (0.0333 * effectiveReps));
-    }
+    final estimate = formulaFor(null, exerciseName).weightFor(avgE1RM, reps, rir);
+    if (estimate == null) return ;
+    double suggestedWeight = estimate;
 
     // ✅ Prevent negative or unrealistic weight
     suggestedWeight = suggestedWeight.clamp(2.5, double.infinity);

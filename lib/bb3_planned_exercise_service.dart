@@ -698,9 +698,8 @@ class BB3PlannedExerciseService {
               if (w <= 0 || r <= 0) continue;
               final rir = ((s['rir'] ?? 0) as num).toDouble();
               final total = r + rir;
-              final e1rm = total <= 6
-                  ? w * (36 / (37 - total))
-                  : w * (1 + 0.0333 * total);
+              final e1rm = PeriodizationModelUtils.formulaFor(exerciseId, exerciseName, uid: uid).estimate(w, r, rir);
+              if (e1rm == null) continue;
               if (e1rm > topE1rm) {
                 topE1rm = e1rm;
                 topEffReps = total.floor();

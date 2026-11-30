@@ -1,3 +1,4 @@
+import 'e1rm.dart';
 import 'package:meta/meta.dart';
 
 import 'WES2_models.dart';
@@ -226,6 +227,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
   ///
   /// Always returns a set; never returns null.
   Wes2SetState _computeSet1Hints({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required Wes2ExerciseRow row,
     required Wes2SetState set,
     required int weekIndex,
@@ -326,7 +328,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
     // BB3-implied target E1RM: weight+reps locked (plus RIR when also locked).
     // Bodyweight-aware; used as priority target over history when BB3 has
     // prescribed this set. Placed after rirForWeight so fallbackRir is available.
-    final bb3SetTarget = _bb3ImpliedSetTargetE1rm(set, rirForWeight, row, date);
+    final bb3SetTarget = _bb3ImpliedSetTargetE1rm(set, rirForWeight, row, date, formula: formula);
 
     double? weightHint;
     int? repsHint;
@@ -435,13 +437,13 @@ class Wes2HintServiceImpl implements Wes2HintService {
           date: date,
           uid: uid,
           rirSessionIndex: rirIdx,
-          exposurePosition: exposurePosition,
+          exposurePosition: exposurePosition, formula: formula,
         );
         if (targetE1rm != null) {
           final rawWeight = PeriodizationModelUtils.reverseCalculateWeight(
             targetE1RM: targetE1rm,
             reps: repsForWeight,
-            rir: rirForWeight,
+            rir: rirForWeight, formula: formula,
           );
           final best = _closestE1rmWeight(
             targetE1rm: targetE1rm,
@@ -451,7 +453,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
             exerciseName: row.name,
             localGrid: PeriodizationModelUtils.gridFromRaw(
               exSettings?['increments'],
-            ),
+            ), formula: formula,
           );
           if (best != null) weightHint = best;
         }
@@ -578,7 +580,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
         date: date,
         uid: uid,
         rirSessionIndex: rirIdx,
-        exposurePosition: exposurePosition,
+        exposurePosition: exposurePosition, formula: formula,
       );
       // Both entered by the athlete: a BB3 prescription on this set still
       // defines the target (unchanged behaviour). Otherwise the constraint
@@ -604,7 +606,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
           ? _solveRirForTargetE1rm(
               targetE1rm: targetE1rm,
               weight: solveWAbs,
-              reps: constrainedReps,
+              reps: constrainedReps, formula: formula,
             )
           : null;
       if (solved != null) {
@@ -650,7 +652,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
           date: date,
           uid: uid,
           rirSessionIndex: rirIdx,
-          exposurePosition: exposurePosition,
+          exposurePosition: exposurePosition, formula: formula,
         );
       }
     }
@@ -662,7 +664,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
       final rawFreeW = PeriodizationModelUtils.reverseCalculateWeight(
         targetE1RM: targetE1rmForCue,
         reps: repsForWeight,
-        rir: rirForWeight,
+        rir: rirForWeight, formula: formula,
       );
       if (rawFreeW > 0) {
         final freeW = _closestE1rmWeight(
@@ -670,7 +672,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
           rawWeight: rawFreeW,
           reps: repsForWeight,
           rir: rirForWeight,
-          exerciseName: row.name,
+          exerciseName: row.name, formula: formula,
         );
         if (freeW != null && (freeW - set.weight.hintValue!).abs() >= 0.25) {
           weightCue = true;
@@ -689,7 +691,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
         targetE1RM: targetE1rmForCue,
         weight: constrainedWeight,
         baseWeight: constrainedWeight,
-        rir: rirForWeight,
+        rir: rirForWeight, formula: formula,
       ).clamp(1.0, 100.0);
       final freeR = freeD.round().clamp(1, 100);
       if ((freeR - set.reps.hintValue!).abs() >= 1) {
@@ -707,7 +709,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
       final freeSolvedRir = _solveRirForTargetE1rm(
         targetE1rm: targetE1rmForCue,
         weight: set.weight.actualValue!,
-        reps: set.reps.actualValue!,
+        reps: set.reps.actualValue!, formula: formula,
       );
       if (freeSolvedRir != null &&
           (freeSolvedRir - set.rir.hintValue!).abs() >= 0.5) {
@@ -729,6 +731,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
   /// then derives E1RM from them.  Returns null when history is absent or the
   /// engine cannot produce a valid result.
   double? _getTargetE1rm({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required Wes2ExerciseRow row,
     required int weekIndex,
     required int sessionIndex,
@@ -761,7 +764,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
     final r = double.tryParse(baseline.repsDisplay);
     final rir = double.tryParse(baseline.rirDisplay) ?? 0.0;
     if (w == null || r == null || w <= 0 || r <= 0) return null;
-    return PeriodizationModelUtils.calculateE1RM(w, r, rir);
+    return PeriodizationModelUtils.calculateE1RM(w, r, rir, formula: formula);
   }
 
   /// Computes Set N (N ≥ 2, setIdx ≥ 1) hints using the WES drop-off cascade.
@@ -772,6 +775,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
   /// RIR priority: actual > BB3 explicit hint > rirPlan set-specific > 0.0 fallback.
   /// Fields with BB3 locks or actuals are left untouched via _mergeDouble/_mergeInt.
   Wes2SetState _computeSetNHints({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required Wes2ExerciseRow row,
     required Wes2SetState set,
     required Wes2SetState prevSet,
@@ -854,7 +858,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
     final prevE1rm = PeriodizationModelUtils.calculateE1RM(
       prevWeightAbs,
       prevReps.toDouble(),
-      prevRir,
+      prevRir, formula: formula,
     );
     if (prevE1rm <= 0) {
       if (Wes2HintTrace.enabled) {
@@ -903,7 +907,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
     final rirHint = constrainedRir == null ? effectivePlanRir : null;
 
     // BB3-implied target wins when BB3 has prescribed this set; cascade is fallback.
-    final bb3ImpliedTarget = _bb3ImpliedSetTargetE1rm(set, thisRir, row, date);
+    final bb3ImpliedTarget = _bb3ImpliedSetTargetE1rm(set, thisRir, row, date, formula: formula);
     final targetE1rm = bb3ImpliedTarget ?? cascadeTarget;
 
     final cwt = _constraintWeight(set);
@@ -958,7 +962,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
       targetE1rm: targetE1rm,
       absoluteWeight: centreWeightAbs,
       thisRir: thisRir,
-      fallbackReps: prevReps > 0 ? prevReps : null,
+      fallbackReps: prevReps > 0 ? prevReps : null, formula: formula,
     );
     final int preferredRep = centre.rep;
 
@@ -981,7 +985,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
         previousResolvedDisplayWeight: prevWeight,
         grid: _sNGrid,
         keepCandidate: (w) => toAbs(w) > 0,
-        toAbsolute: toAbs,
+        toAbsolute: toAbs, formula: formula,
       );
       if (choice != null) weightHint = choice.weight;
     } else if (cwt != null) {
@@ -997,7 +1001,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
           thisRir: thisRir,
           preferredRep: preferredRep,
           previousResolvedDisplayWeight: prevWeight,
-          toAbsolute: toAbs,
+          toAbsolute: toAbs, formula: formula,
         );
         if (choice != null) repsHint = choice.reps;
       }
@@ -1020,7 +1024,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
         previousResolvedDisplayWeight: prevWeight,
         grid: _sNGrid,
         keepCandidate: (w) => toAbs(w) > 0,
-        toAbsolute: toAbs,
+        toAbsolute: toAbs, formula: formula,
       );
       if (choice != null) {
         weightHint = choice.weight;
@@ -1086,7 +1090,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
       final solved = _solveRirForTargetE1rm(
         targetE1rm: targetE1rm,
         weight: solveWAbs,
-        reps: set.reps.actualValue!,
+        reps: set.reps.actualValue!, formula: formula,
       );
       if (solved != null) {
         result = result.copyWith(
@@ -1120,13 +1124,13 @@ class Wes2HintServiceImpl implements Wes2HintService {
           targetE1RM: targetE1rm,
           weight: prevWeightAbs,
           baseWeight: prevWeightAbs,
-          rir: thisRir,
+          rir: thisRir, formula: formula,
         ).clamp(1.0, 100.0);
         final freeRepInt = freeD.round().clamp(1, 100);
         final rawFreeW = PeriodizationModelUtils.reverseCalculateWeight(
           targetE1RM: targetE1rm,
           reps: freeRepInt,
-          rir: thisRir,
+          rir: thisRir, formula: formula,
         );
         if (rawFreeW > 0) {
           final freeW = _sNSnap(rawFreeW);
@@ -1154,7 +1158,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
           targetE1RM: targetE1rm,
           weight: anchorWAbs,
           baseWeight: anchorWAbs,
-          rir: thisRir,
+          rir: thisRir, formula: formula,
         ).clamp(1.0, 100.0).round().clamp(1, 100);
         if ((freeRepForCue - set.reps.hintValue!).abs() >= 1) {
           repsCue = true;
@@ -1180,7 +1184,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
       final freeSolvedRir = _solveRirForTargetE1rm(
         targetE1rm: targetE1rm,
         weight: solveWAbs,
-        reps: set.reps.actualValue!,
+        reps: set.reps.actualValue!, formula: formula,
       );
       if (freeSolvedRir != null &&
           (freeSolvedRir - set.rir.hintValue!).abs() >= 0.5) {
@@ -1206,6 +1210,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
   /// falls back to the global name-based PMU helper.  The lattice is unbounded,
   /// so this stays correct above the old 100-position list ceiling.
   static double? _closestE1rmWeight({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required double targetE1rm,
     required double rawWeight,
     required int reps,
@@ -1228,7 +1233,8 @@ class Wes2HintServiceImpl implements Wes2HintService {
     double bestDiff = double.infinity;
     for (final w in candidates) {
       final e1rm =
-          PeriodizationModelUtils.calculateE1RM(w, reps.toDouble(), rir);
+          PeriodizationModelUtils.calculateE1RM(w, reps.toDouble(), rir, formula: formula);
+      if (e1rm <= 0) continue;
       final diff = (e1rm - targetE1rm).abs();
       if (diff < bestDiff) {
         bestDiff = diff;
@@ -1321,7 +1327,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
   /// full three-field locks.  Bodyweight-aware: converts display-added load to
   /// absolute load before calling calculateE1RM.
   double? _bb3ImpliedSetTargetE1rm(Wes2SetState set, double fallbackRir,
-      Wes2ExerciseRow row, DateTime date) {
+      Wes2ExerciseRow row, DateTime date, {E1rmFormula formula = E1rmFormula.goodlift}) {
     if (!_isBb3Locked(set.weight) || !_isBb3Locked(set.reps)) return null;
     double absWeight = set.weight.hintValue!;
     if (PeriodizationModelUtils.isBodyweightExercise(
@@ -1340,7 +1346,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
     final e = PeriodizationModelUtils.calculateE1RM(
       absWeight,
       set.reps.hintValue!.toDouble(),
-      effectiveRir,
+      effectiveRir, formula: formula,
     );
     return e > 0 ? e : null;
   }
@@ -1393,6 +1399,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
   /// Candidates are at 0.5 increments, so the result is already rounded to 0.5.
   /// Returns null when any input is invalid (≤ 0).
   static double? _solveRirForTargetE1rm({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required double targetE1rm,
     required double weight,
     required int reps,
@@ -1405,8 +1412,9 @@ class Wes2HintServiceImpl implements Wes2HintService {
       final e1rm = PeriodizationModelUtils.calculateE1RM(
         weight,
         reps.toDouble(),
-        candidate,
+        candidate, formula: formula,
       );
+      if (e1rm <= 0) continue;
       final diff = (e1rm - targetE1rm).abs();
       if (diff < bestDiff) {
         bestDiff = diff;
@@ -1671,6 +1679,8 @@ class Wes2RowHintContext implements Wes2SetHintComputer {
     required this.isWeightedTimed,
   });
 
+  E1rmFormula get formula => PeriodizationModelUtils.formulaFor(row.exerciseId, row.name, uid: uid);
+
   final Wes2HintServiceImpl service;
   final Wes2ExerciseRow row;
   final String uid;
@@ -1740,7 +1750,7 @@ class Wes2RowHintContext implements Wes2SetHintComputer {
         uid: uid,
         pureSet1E1rm: _pureSet1,
         rirSessionIndex: rirSessionIndex,
-        exposurePosition: exposurePosition,
+        exposurePosition: exposurePosition, formula: formula,
       );
     }
     return service._computeSetNHints(
@@ -1753,7 +1763,7 @@ class Wes2RowHintContext implements Wes2SetHintComputer {
       weekIndex: weekIndex,
       // Set N reads only the RIR plan from this index.
       sessionIndex: rirSessionIndex,
-      date: date,
+      date: date, formula: formula,
     );
   }
 
@@ -1782,7 +1792,7 @@ class Wes2RowHintContext implements Wes2SetHintComputer {
         date: date,
         uid: uid,
         rirSessionIndex: rirSessionIndex,
-        exposurePosition: exposurePosition,
+        exposurePosition: exposurePosition, formula: formula,
       );
       final double? w = pure.weight.hintValue;
       final int? r = pure.reps.hintValue;
@@ -1799,7 +1809,7 @@ class Wes2RowHintContext implements Wes2SetHintComputer {
               )
             : w;
         final double e = PeriodizationModelUtils.calculateE1RM(
-            absW, r.toDouble(), pure.rir.hintValue ?? 0.0);
+            absW, r.toDouble(), pure.rir.hintValue ?? 0.0, formula: formula);
         if (e > 0) _pureSet1E1rm = e;
       }
     } catch (_) {

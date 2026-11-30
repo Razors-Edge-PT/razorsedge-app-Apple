@@ -1,3 +1,6 @@
+import 'e1rm.dart';
+import 'exercise_formula_field.dart';
+import 'exercise_formula_preferences.dart';
 import 'units/exercise_unit_registry.dart';
 import 'units/weight_unit.dart';
 import 'package:flutter/foundation.dart';
@@ -107,6 +110,9 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
   bool _isInitialLoading = true;
   bool _isLoadingMore = false;
   bool _hasMore = true;
+  E1rmFormula? _analysisFormula;
+  E1rmFormula get _formula => _analysisFormula ??
+      PeriodizationModelUtils.formulaFor(widget.exerciseId, widget.exerciseName, uid: userId);
   String _sortOption = 'date';
   int? _selectedRepTarget;
 
@@ -139,6 +145,8 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
   void initState() {
     super.initState();
     // Loads are shown in each exercise's unit; rebuild when a unit arrives.
+    ExerciseFormulaPreferences.shared.watch(userId);
+    ExerciseFormulaPreferences.shared.addListener(_sortWorkouts);
     ExerciseUnitRegistry.shared.addListener(_onUnitsChanged);
     _loadInitialWorkouts();
     _scrollController.addListener(_onScroll);
@@ -186,6 +194,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
 
   @override
   void dispose() {
+    ExerciseFormulaPreferences.shared.removeListener(_sortWorkouts);
     ExerciseUnitRegistry.shared.removeListener(_onUnitsChanged);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
@@ -267,7 +276,8 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
             for (final ex in w.exercises) {
               if (!_matchesExercise(ex)) continue;
               for (final s in ex.sets) {
-                final metrics = topSetBodyweightMetrics(s, bw);
+                if (!_formula.supports(s.reps ?? 0, s.rir ?? 0)) continue;
+                final metrics = topSetBodyweightMetrics(s, bw, formula: _formula);
                 if (best == null || bodyweightTopSetBeats(metrics, best)) {
                   best = metrics;
                 }
@@ -311,7 +321,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
 
 
   double calculateE1RM(double weight, double reps, double rir) {
-    return PeriodizationModelUtils.calculateE1RM(weight, reps, rir);
+    return _formula.estimate(weight, reps, rir) ?? 0;
   }
 
 
@@ -374,6 +384,13 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
       ),
       body: Column(
         children: [
+          Padding(padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: ExerciseFormulaField(uid: userId, exerciseId: widget.exerciseId,
+              selection: _formula, analysis: true, onSelected: (f) {
+                _analysisFormula = f;
+                _sortWorkouts();
+              })),
+
           Padding(
             padding: const EdgeInsets.all(8.0),
             child: Row(
@@ -486,8 +503,9 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
                     final rir  = set.rir ?? 0.0;
                     final e1rm = calculateE1RM(weight, reps, rir);
 
+                    if (!_formula.supports(reps, rir) || (!isBw && e1rm <= 0)) continue;
                     if (isBw) {
-                      final metrics = topSetBodyweightMetrics(set, dayBw);
+                      final metrics = topSetBodyweightMetrics(set, dayBw, formula: _formula);
                       if (topBodyweightMetrics == null ||
                           bodyweightTopSetBeats(
                             metrics,
@@ -505,6 +523,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
                     // as that date's history can never be different sets.
                     if (topSet == null ||
                         PeriodizationModelUtils.beatsTopSet(
+                          formula: _formula,
                           candidateWeight: weight,
                           candidateReps: reps,
                           candidateRir: rir,

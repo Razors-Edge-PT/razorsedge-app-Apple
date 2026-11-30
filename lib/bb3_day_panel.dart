@@ -880,6 +880,7 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
         .toString();
 
     final topSet = BB3HintService.getTopSet(
+      uid: widget.uid,
       exerciseId: exerciseId,
       completedExercisesForDay: widget.completedExercises,
     );
@@ -1053,6 +1054,7 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
   int _topCompletedSetIndex(String exId, int maxIdx) {
     if (maxIdx < 0) return 0;
     final top = BB3HintService.getTopSet(
+      uid: widget.uid,
       exerciseId: exId,
       completedExercisesForDay: widget.completedExercises,
     );

@@ -1,3 +1,4 @@
+import 'exercise_formula_preferences.dart';
 import 'dart:async';
 
 import 'package:firebase_auth/firebase_auth.dart';
@@ -337,6 +338,7 @@ class _Wes2ScreenState extends State<Wes2Screen> with WidgetsBindingObserver {
     super.initState();
     // Each exercise's kg/lb display unit (block setting → published choice);
     // a unit saved from the cog or elsewhere re-renders the rows at once.
+    ExerciseFormulaPreferences.shared.addListener(_onFormulaChanged);
     ExerciseUnitRegistry.shared.addListener(_onUnitsChanged);
     WidgetsBinding.instance.addObserver(this);
     final raw = widget.initialDate ?? DateTime.now();
@@ -426,6 +428,7 @@ class _Wes2ScreenState extends State<Wes2Screen> with WidgetsBindingObserver {
   void dispose() {
     AurelianCommandBus.instance.unregister(_aurelianHandle);
     AurelianActionService.instance.unregisterWorkout(_actionPortHandle);
+    ExerciseFormulaPreferences.shared.removeListener(_onFormulaChanged);
     ExerciseUnitRegistry.shared.removeListener(_onUnitsChanged);
     _timerTicker?.cancel();
     _hintRunner.dispose();
@@ -846,6 +849,12 @@ class _Wes2ScreenState extends State<Wes2Screen> with WidgetsBindingObserver {
   /// Everything the pass needs to guard against — a date change, an athlete
   /// switch, a reload, a settings save landing mid-flight — lives in the
   /// runner, which applies its result only while it is still the current pass.
+  void _onFormulaChanged() {
+    if (!mounted) return;
+    _hintRunner.invalidateSettings();
+    _loadAndApplyHints();
+  }
+
   Future<void> _loadAndApplyHints() async {
     final Wes2HintPassOutcome outcome = await _hintRunner.run();
     if (outcome != Wes2HintPassOutcome.applied) return;

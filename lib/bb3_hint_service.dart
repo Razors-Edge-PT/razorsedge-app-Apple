@@ -90,6 +90,7 @@ class BB3HintService {
     /// given, the engine selects the DUP, By Exposure rep target from it.
     int? exposurePosition,
   }) {
+    final formula = PeriodizationModelUtils.formulaFor(exerciseId, exerciseName, uid: uid);
     final int rirIdx = rirSessionIndex ?? sessionIndex;
     // Settings for this specific exercise
     final exSettings = fullExerciseSettings[exerciseId] as Map<String, dynamic>?;
@@ -165,7 +166,7 @@ class BB3HintService {
     final targetE1rm = PeriodizationModelUtils.calculateE1RM(
       baseWeight,
       baseReps,
-      baseRir,
+      baseRir, formula: formula,
     );
 
     if (targetE1rm <= 0) return const BB3SetHint();
@@ -192,7 +193,7 @@ class BB3HintService {
       final double abs = PeriodizationModelUtils.reverseCalculateWeight(
         targetE1RM: targetE1rm,
         reps: reps,
-        rir: rir,
+        rir: rir, formula: formula,
       );
       if (isBw) {
         // For BW exercises the increment grid is defined for the display-added
@@ -232,6 +233,9 @@ class BB3HintService {
                 ? repTarget
                 : (baseRepsRounded > 0 ? baseRepsRounded : 8)));
 
+    if (!formula.supports(userReps ?? effectiveReps, userRir ?? setRir)) {
+      return const BB3SetHint();
+    }
     final double? setRirValue = setRir > 0 ? setRir : null;
     final rirDisplay = setRir > 0
         ? (setRir == setRir.truncate()
@@ -262,8 +266,9 @@ class BB3HintService {
           targetE1RM: targetE1rm,
           weight: userWeight,
           baseWeight: userWeight,
-          rir: effectiveRir,
-        ).round().clamp(1, 45);
+          rir: effectiveRir, formula: formula,
+        ).round();
+        if (impliedReps <= 0) return const BB3SetHint();
         return BB3SetHint(
           weightDisplay: '',
           repsDisplay: impliedReps.toString(),
@@ -319,11 +324,13 @@ class BB3HintService {
   // Returns null when no completed sets are found for that exerciseId.
 
   static Map<String, dynamic>? getTopSet({
+    String? uid,
     required String exerciseId,
     required List<Map<String, dynamic>> completedExercisesForDay,
   }) {
+    final formula = PeriodizationModelUtils.formulaFor(exerciseId, null, uid: uid);
     Map<String, dynamic>? topSet;
-    double topE1rm = -1;
+    double topE1rm = 0;
 
     for (final ex in completedExercisesForDay) {
       final exId = (ex['exerciseId'] ?? ex['id'] ?? '').toString().trim();
@@ -339,7 +346,7 @@ class BB3HintService {
         if (w == null || r == null || w <= 0 || r <= 0) continue;
 
         final rir = (s['rir'] as num?)?.toDouble() ?? 0.0;
-        final e1rm = PeriodizationModelUtils.calculateE1RM(w, r, rir);
+        final e1rm = PeriodizationModelUtils.calculateE1RM(w, r, rir, formula: formula);
         if (e1rm > topE1rm) {
           topE1rm = e1rm;
           topSet = {

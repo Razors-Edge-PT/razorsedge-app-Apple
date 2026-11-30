@@ -25,6 +25,7 @@
 /// display units. Only the E1RM scoring converts, via the caller's
 /// [toAbsolute] hook. Absolute and display kilos are never compared.
 library;
+import 'e1rm.dart';
 
 import 'dart:math' as math;
 
@@ -90,6 +91,7 @@ class Wes2SetNSolver {
   /// [constrainedReps] wins outright; otherwise the inverse at
   /// [absoluteWeight]; otherwise [fallbackReps] (the previous set's reps) or 8.
   static Wes2SetNCentre centre({
+    E1rmFormula formula = E1rmFormula.goodlift,
     int? constrainedReps,
     required double targetE1rm,
     required double? absoluteWeight,
@@ -117,7 +119,7 @@ class Wes2SetNSolver {
       targetE1RM: targetE1rm,
       weight: w,
       baseWeight: w,
-      rir: thisRir,
+      rir: thisRir, formula: formula,
     );
     if (!raw.isFinite || raw <= 0) {
       return Wes2SetNCentre(fallback, Wes2CentreSource.fallback);
@@ -265,6 +267,7 @@ class Wes2SetNSolver {
   ///
   /// Returns null when either candidate list is empty.
   static Wes2SetNChoice? choose({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required double targetE1rm,
     required List<double> weightCandidates,
     required List<int> repCandidates,
@@ -283,7 +286,8 @@ class Wes2SetNSolver {
       final absW = toAbsolute == null ? w : toAbsolute(w);
       for (final r in repCandidates) {
         final e1rm =
-            PeriodizationModelUtils.calculateE1RM(absW, r.toDouble(), thisRir);
+            PeriodizationModelUtils.calculateE1RM(absW, r.toDouble(), thisRir, formula: formula);
+        if (e1rm <= 0) continue;
         final err = (e1rm - targetE1rm).abs();
         final repDist = (r - preferredRep).abs().toDouble();
         final weightDist = (w - previousResolvedDisplayWeight).abs();
@@ -361,6 +365,7 @@ class Wes2SetNSolver {
   /// every lighter one. [toAbsolute] must never turn a lighter weight into a
   /// heavier load.
   static Wes2SetNChoice? chooseExpandingDown({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required double targetE1rm,
     required List<double> weightCandidates,
     required List<int> repCandidates,
@@ -378,7 +383,7 @@ class Wes2SetNSolver {
           thisRir: thisRir,
           preferredRep: preferredRep,
           previousResolvedDisplayWeight: previousResolvedDisplayWeight,
-          toAbsolute: toAbsolute,
+          toAbsolute: toAbsolute, formula: formula,
         );
 
     final Wes2SetNChoice? bounded = search(weightCandidates);
@@ -389,7 +394,7 @@ class Wes2SetNSolver {
     }
 
     double score(double w, int r) => PeriodizationModelUtils.calculateE1RM(
-        toAbsolute == null ? w : toAbsolute(w), r.toDouble(), thisRir);
+        toAbsolute == null ? w : toAbsolute(w), r.toDouble(), thisRir, formula: formula);
     bool keep(double w) => keepCandidate == null || keepCandidate(w);
 
     double cursor = weightCandidates.reduce(math.min);

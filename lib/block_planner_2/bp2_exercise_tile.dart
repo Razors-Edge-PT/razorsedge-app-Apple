@@ -1,6 +1,6 @@
-import '../exercise_formula_field.dart';
 /// One catalogue row of Block Planner 2 and its inline settings panel.
 library;
+import '../exercise_formula_field.dart';
 
 import '../units/weight_unit.dart';
 import 'package:flutter/material.dart';

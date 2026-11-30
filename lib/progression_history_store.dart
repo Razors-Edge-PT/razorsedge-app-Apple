@@ -44,6 +44,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'periodization_model_utils.dart';
+import 'exercise_formula_preferences.dart';
 
 /// One athlete's hydrated workout history.
 class ProgressionHistorySnapshot {
@@ -147,6 +148,7 @@ class ProgressionHistoryStore {
   Future<void> ensureHydrated({required String uid}) {
     if (uid.isEmpty) return Future<void>.value();
 
+    ExerciseFormulaPreferences.shared.watch(uid);
     final existing = _snapshots[uid];
     if (existing != null && existing.authoritative) {
       _publish(existing);
