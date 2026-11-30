@@ -245,6 +245,20 @@ For independent review (specified behaviour, not defects):
   by real use) changed about 7% of group A cases at 40–100 kg and 20% at
   102.5–250 kg on a 2.5 kg grid, and 28% at 40–250 kg on a 1.25 kg grid.
 
+Update, 2026-11-30: personal E1RM formulas (`docs/e1rm/README.md`). S-19 and
+the R-1 decision are unchanged, but Set 2+ now scores with the athlete's
+formula. The examples above keep their numbers with Brzycki, which the parity
+and worked-example tests now choose. With GoodLift, the default:
+
+* the 29 November bench example is still **147.5 × 2 @ 3.0 =
+  165.656**. It misses by 1.238, just outside the tolerance, so it is now the
+  closest valid result (150 misses by 1.570). With a 1.25 kg secondary
+  increment it is 148.75, a miss of 0.166;
+* the R-1 example is **67.5 × 11** (a miss of 0.103), so it no longer needs a
+  much lighter weight. The R-1 rule can still produce one for other sets;
+* the percentages in R-3 were measured on the old curve and have **not** been
+  measured again. R-2 still applies.
+
 ## Open
 
 None. U-1 and U-2 were decided on 2026-09-16 — see S-16 and S-17 above and
