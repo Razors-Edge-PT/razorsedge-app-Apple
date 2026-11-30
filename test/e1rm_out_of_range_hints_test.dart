@@ -260,11 +260,21 @@ void main() {
       );
       addTearDown(() => PeriodizationModelUtils.setBodyweightHistory(
           uid: _uid, entries: const <Map<String, dynamic>>[]));
+      // The plan is out of range, so BB3 has no target.
       _history(_pullId, _pullName, 100, 8, 1);
-      final BB3SetHint hint =
+      BB3SetHint hint =
           _bb3(_pullId, _pullName, _settings(_pullId, '40 x 3'));
       expect(hint.weightKg, isNull);
       expect(hint.repsDisplay, '40');
+
+      // The plan is in range but the history is not, so the engine's own
+      // target is 0 kg.
+      _history(_pullId, _pullName, 100, 40, 1);
+      hint = _bb3(_pullId, _pullName, _settings(_pullId, '12 x 3'));
+      expect(hint.weightKg, isNull);
+      expect(hint.weightDisplay, '');
+      expect(hint.repsDisplay, '12');
+      expect(hint.rirDisplay, '2');
     });
 
     test('a set after one it cannot score gets no made-up numbers', () {
