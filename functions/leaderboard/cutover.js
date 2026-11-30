@@ -381,6 +381,8 @@ async function previewBoard(periodKey, options) {
 /**
  * Switches [periodKey] in one transaction. Returns the plan with `applied`:
  * false when it was blocked, too large, or already settled. Safe to run again.
+ *
+ * `beforeCommit` lets a test make a competing change after the reads.
  */
 async function switchBoard(periodKey, options) {
   assertBoard(periodKey);
@@ -391,6 +393,7 @@ async function switchBoard(periodKey, options) {
     if (plan.blockers.length || plan.writes > MAX_WRITES || isSettled(plan)) {
       return Object.assign(plan, { applied: false });
     }
+    if (typeof opts.beforeCommit === 'function') await opts.beforeCommit();
     writePlan(tx, plan);
     return Object.assign(plan, { applied: true });
   });

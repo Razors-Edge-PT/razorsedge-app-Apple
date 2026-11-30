@@ -115,6 +115,19 @@ function isFormulaRebaseline(stateData, formulaVersion) {
     && stateData.e1rmFormulaVersion !== formulaVersion);
 }
 
+/**
+ * The E1RM praise floor to save when (re)building [stateData]'s analytics: the
+ * date of a formula change, or nothing when the formula is unchanged. Every
+ * rebuild must save it BEFORE or WITH the new e1rmFormulaVersion. Once that
+ * version is saved, the change can no longer be detected, and a PB created
+ * only by the new formula could be praised (see draft.js).
+ */
+function rebaselineFields(stateData, formulaVersion, todayKey) {
+  return isFormulaRebaseline(stateData, formulaVersion)
+    ? { e1rmRebaselinedAtKey: todayKey }
+    : {};
+}
+
 /** enabledBy after removing one coach; used to decide CASE 1 vs CASE 2. */
 function remainingEnabledBy(enabledBy, removedCoachUid) {
   const out = { ...(enabledBy || {}) };
@@ -131,6 +144,7 @@ module.exports = {
   claimDecision,
   ownsRun,
   isFormulaRebaseline,
+  rebaselineFields,
   remainingEnabledBy,
   BOOTSTRAP_FRESH_MS,
 };

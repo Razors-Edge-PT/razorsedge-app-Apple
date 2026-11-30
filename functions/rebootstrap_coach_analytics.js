@@ -21,7 +21,10 @@
  * It mirrors functions/coach/index.js runBootstrap() step for step and reuses
  * the identical pure engine (analytics_store.bulkRebuild), so it cannot drift
  * from what the backend would have produced on its own:
- *   1. claim   – bootstrapStatus='running' with a fresh bootstrapRunId
+ *   1. claim   – bootstrapStatus='running' with a fresh bootstrapRunId and,
+ *                when the E1RM formula changed, e1rmRebaselinedAtKey. Without
+ *                that date, PBs created only by the new formula could be
+ *                praised to clients.
  *   2. scan    – every users/{uid}/workouts/{YYYY-MM-DD} doc, ascending
  *   3. rebuild – delete exerciseDays/exercises/events, then bulkRebuild
  *   4. stamp   – bootstrapStatus='complete' + analyticsVersion + formula
@@ -45,12 +48,16 @@ const crypto = require('crypto');
 const admin = require('firebase-admin');
 
 const { bulkRebuild } = require('./coach/analytics_store');
+const { localDateKey } = require('./coach/coverage');
 const { E1RM_FORMULA_VERSION } = require('./coach/e1rm');
+const { rebaselineFields } = require('./coach/enrollment');
 const { pickBodyweightAsOf, weightEntryOfDoc } = require('./showcase/bodyweight');
 const { makeExerciseTypeResolver } = require('./coach/exercise_types');
 
 // Keep in step with ANALYTICS_VERSION in functions/coach/index.js.
 const ANALYTICS_VERSION = 6;
+// Keep in step with DEFAULT_TZ in functions/coach/index.js.
+const DEFAULT_TZ = 'Pacific/Auckland';
 const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const args = process.argv.slice(2);
@@ -181,6 +188,10 @@ async function rebootstrapAthlete(athleteUid) {
   const staleEvents = deletes.filter((w) => w.path.includes('/events/')).length;
   console.log(`  rebuild: ${streams} streams, ${newEvents} events`);
   console.log(`  obsolete to delete: ${deletes.length} (${staleEvents} events)`);
+  const rebaseline = rebaselineFields(
+    state, E1RM_FORMULA_VERSION, localDateKey(new Date(), DEFAULT_TZ));
+  console.log(`  E1RM praise floor: ${rebaseline.e1rmRebaselinedAtKey
+    ? `${rebaseline.e1rmRebaselinedAtKey} (the formula changed)` : 'unchanged'}`);
 
   // Hard safety rail: never write outside this athlete's analytics subtree.
   const stray = [...writes, ...deletes]
@@ -197,6 +208,7 @@ async function rebootstrapAthlete(athleteUid) {
     bootstrapRunId: runId,
     bootstrapAtMs: Date.now(),
     dirtyDates: [],
+    ...rebaseline,
   }, { merge: true });
 
   await commitAll(deletes);

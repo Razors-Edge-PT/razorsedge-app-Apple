@@ -121,3 +121,38 @@ test('rebaseline: only an actual formula-version change counts', () => {
   assert.equal(en.isFormulaRebaseline(null, E1RM_FORMULA_VERSION), false);      // first-ever bootstrap
   assert.equal(en.isFormulaRebaseline({}, E1RM_FORMULA_VERSION), false);        // schema-only rebuild
 });
+
+// ── E1RM praise floor ───────────────────────────────────────────────────────
+
+test('the praise floor is saved only when a known formula changes', () => {
+  const today = '2026-12-02';
+  assert.deepEqual(
+    en.rebaselineFields({ e1rmFormulaVersion: 1 }, 2, today),
+    { e1rmRebaselinedAtKey: today },
+  );
+  assert.deepEqual(en.rebaselineFields({ e1rmFormulaVersion: 2 }, 2, today), {});
+  assert.deepEqual(en.rebaselineFields({}, 2, today), {}, 'a first bootstrap');
+  assert.deepEqual(en.rebaselineFields(null, 2, today), {});
+});
+
+test('the server and the script save the floor with the same function, before the version', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
+
+  const server = read('coach/index.js');
+  assert.match(server, /enrollment\.rebaselineFields\(state, E1RM_FORMULA_VERSION, todayKeyIn\(DEFAULT_TZ\)\)/);
+
+  // The script used to save the new version without the floor. The next report
+  // then saw nothing to rebuild and had no floor.
+  const script = read('rebootstrap_coach_analytics.js');
+  const floor = script.indexOf('...rebaseline,');
+  const version = script.indexOf('e1rmFormulaVersion: E1RM_FORMULA_VERSION');
+  assert.ok(floor > 0 && version > floor, 'the floor is written first');
+  assert.match(script, /rebaselineFields\(\s*state, E1RM_FORMULA_VERSION/);
+
+  const zone = (src) => /const DEFAULT_TZ = '([^']+)'/.exec(src)[1];
+  const analytics = (src) => /const ANALYTICS_VERSION = (\d+)/.exec(src)[1];
+  assert.equal(zone(script), zone(server));
+  assert.equal(analytics(script), analytics(server));
+});

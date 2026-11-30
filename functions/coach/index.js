@@ -499,10 +499,8 @@ async function claimBootstrap(athleteUid, { maintenanceWasOff }) {
       bootstrapAt: admin.firestore.FieldValue.serverTimestamp(),
       bootstrapAtMs: Date.now(),
       dirtyDates: [],
+      ...enrollment.rebaselineFields(state, E1RM_FORMULA_VERSION, todayKeyIn(DEFAULT_TZ)),
     };
-    if (enrollment.isFormulaRebaseline(state, E1RM_FORMULA_VERSION)) {
-      claim.e1rmRebaselinedAtKey = todayKeyIn(DEFAULT_TZ);
-    }
     tx.set(stateRef, claim, { merge: true });
     return runId;
   });

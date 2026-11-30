@@ -470,6 +470,95 @@ test('training saved during the switch is never lost, with no settling pass', as
   }
 });
 
+// The test above depends on timing. These two force each order that could lose
+// a day's training, so neither can pass by luck.
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Saves a workout's profile data, but not its day score yet. */
+async function logWithoutScoring(uid, dateKey, data) {
+  await db().collection('users').doc(uid).collection('workouts').doc(dateKey).set(data);
+  const v2 = await showcase.applyWorkoutDayV2Transactionally(uid, dateKey, data);
+  assert.notEqual(v2.path, 'queued', 'no rebuild is involved');
+}
+
+test('an update that found the board held, then commits after the switch, is not lost', async () => {
+  await reset();
+  await athlete('amy', 100);
+  await makeOld([LIVE]);
+  await logWithoutScoring('amy', `${LIVE}-02`, workout([SQUAT, 210, 5]));
+  const { applyRequest } = require('../leaderboard/store');
+
+  let attempts = 0;
+  let decided;
+  let release;
+  const hasDecided = new Promise((r) => { decided = r; });
+  const released = new Promise((r) => { release = r; });
+  const update = retrying(() => db().runTransaction(async (tx) => {
+    attempts += 1;
+    const store = lb.leaderboardStore('amy', showcase.transactionReader(tx));
+    await applyRequest(store, { dateKeys: [`${LIVE}-02`] });
+    if (attempts === 1) {
+      decided(); // it saw a held board and dropped its entry
+      await released;
+    }
+    await store.flush();
+  }));
+  await hasDecided;
+  const switching = retrying(() => cutover.switchBoard(LIVE));
+  await Promise.race([switching, sleep(2000)]);
+  release();
+  const [, plan] = await Promise.all([update, switching]);
+
+  assert.equal(plan.applied, true);
+  assert.deepEqual(await formulasOn(LIVE), [NEW()]);
+  assert.ok((await lb.daysCol('amy').doc(`${LIVE}-02`).get()).exists, 'the day was saved');
+  assert.equal(await total(LIVE, 'amy'), await dayTotal('amy', LIVE), 'and it counts');
+});
+
+test('training saved after the switch has read it, but before it commits, is not lost', async () => {
+  await reset();
+  await athlete('amy', 100);
+  await makeOld([LIVE]);
+  await logWithoutScoring('amy', `${LIVE}-02`, workout([SQUAT, 210, 5]));
+
+  let update = null;
+  const plan = await retrying(() => cutover.switchBoard(LIVE, {
+    beforeCommit: async () => {
+      if (update) return;
+      update = retrying(() => lb.applyForWorkout('amy', `${LIVE}-02`));
+      update.catch(() => {}); // reported by the await below
+      await Promise.race([update, sleep(2000)]);
+    },
+  }));
+  await update;
+
+  assert.equal(plan.applied, true);
+  assert.deepEqual(await formulasOn(LIVE), [NEW()]);
+  assert.ok((await lb.daysCol('amy').doc(`${LIVE}-02`).get()).exists, 'the day was saved');
+  assert.equal(await total(LIVE, 'amy'), await dayTotal('amy', LIVE), 'and it counts');
+});
+
+test('setEntry itself still removes a hidden or excluded athlete from a held board', async () => {
+  await reset();
+  await athlete('amy', 100);
+  await makeOld([LIVE]);
+  const { EXCLUDED_LEADERBOARD_UIDS } = require('../leaderboard/eligibility');
+  const excluded = EXCLUDED_LEADERBOARD_UIDS[0];
+  await lb.entryRef(LIVE, excluded).set({ uid: excluded, totalPointsUnits: 9, formulaVersion: OLD });
+  await db().collection('users').doc('amy').update({ leaderboardVisible: false });
+
+  // The reducers return no entry for either, so this is the second safeguard.
+  for (const uid of ['amy', excluded]) {
+    assert.equal((await lb.entryRef(LIVE, uid).get()).exists, true);
+    const store = lb.leaderboardStore(uid, showcase.plainReader());
+    await store.getLeaderboardVisible();
+    await store.setEntry(LIVE, { uid, totalPointsUnits: 1, formulaVersion: NEW() });
+    await store.flush();
+    assert.equal((await lb.entryRef(LIVE, uid).get()).exists, false, uid);
+  }
+});
+
 test('someone who joins during the switch is added by the settling pass', async () => {
   await reset();
   await athlete('amy', 100);
