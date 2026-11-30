@@ -1,3 +1,5 @@
+import 'e1rm.dart';
+import 'exercise_formula_preferences.dart';
 import 'units/exercise_unit_registry.dart';
 import 'units/weight_unit.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -31,12 +33,17 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
       .unitsFor(FirebaseAuth.instance.currentUser?.uid ?? '')
       .unitFor((ex['exerciseId'] ?? ex['id'])?.toString());
 
+  E1rmFormula _formulaOf(Map<String, dynamic> ex) => PeriodizationModelUtils.formulaFor(
+      (ex['exerciseId'] ?? ex['id'])?.toString(), ex['name']?.toString(),
+      uid: FirebaseAuth.instance.currentUser?.uid);
+
   late List<Map<String, dynamic>> editableExercises;
   bool isEditable = false;
   final Set<int> _expandedCards = {};
 
   @override
   void dispose() {
+    ExerciseFormulaPreferences.shared.removeListener(_onUnitsChanged);
     ExerciseUnitRegistry.shared.removeListener(_onUnitsChanged);
     super.dispose();
   }
@@ -49,6 +56,8 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
   void initState() {
     super.initState();
     // Loads are shown in each exercise's unit; rebuild when a unit arrives.
+    ExerciseFormulaPreferences.shared.watch(FirebaseAuth.instance.currentUser?.uid);
+    ExerciseFormulaPreferences.shared.addListener(_onUnitsChanged);
     ExerciseUnitRegistry.shared.addListener(_onUnitsChanged);
     editableExercises = (widget.exercises ?? []).map((e) => Map<String, dynamic>.from(e)).toList();
     loadAllWorkoutsForDay();
@@ -182,13 +191,13 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
         final oldE1RM = PeriodizationModelUtils.calculateE1RM(
           old['weight'],
           old['reps']?.toDouble(),
-          old['rir'],
+          old['rir'], formula: _formulaOf(old),
         );
 
         final newE1RM = PeriodizationModelUtils.calculateE1RM(
           newEx['weight'],
           newEx['reps']?.toDouble(),
-          newEx['rir'],
+          newEx['rir'], formula: _formulaOf(newEx),
         );
 
         if (newE1RM > oldE1RM) {
@@ -227,17 +236,20 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
 
           final isExpanded = _expandedCards.contains(i);
           final sets = List<Map<String, dynamic>>.from(ex['sets'] ?? []);
-          final topSet = sets.isNotEmpty
-              ? sets.reduce((a, b) {
+          final formula = _formulaOf(ex);
+          final eligible = sets.where((s) => formula.estimate(
+              s['weight'] ?? 0, s['reps'] ?? 0, s['rir'] ?? 0) != null);
+          final topSet = eligible.isNotEmpty
+              ? eligible.reduce((a, b) {
             final e1A = PeriodizationModelUtils.calculateE1RM(
               (a['weight'] ?? 0).toDouble(),
               (a['reps'] ?? 0).toDouble(),
-              (a['rir'] ?? 0).toDouble(),
+              (a['rir'] ?? 0).toDouble(), formula: formula,
             );
             final e1B = PeriodizationModelUtils.calculateE1RM(
               (b['weight'] ?? 0).toDouble(),
               (b['reps'] ?? 0).toDouble(),
-              (b['rir'] ?? 0).toDouble(),
+              (b['rir'] ?? 0).toDouble(), formula: formula,
             );
             return e1A >= e1B ? a : b;
           })
@@ -285,7 +297,7 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
                         final weight = (set['weight'] ?? 0).toDouble();
                         final reps = (set['reps'] ?? 0).toDouble();
                         final rir = (set['rir'] ?? 0).toDouble();
-                        final e1rm = PeriodizationModelUtils.calculateE1RM(weight, reps, rir);
+                        final e1rm = formula.estimate(weight, reps, rir);
 
                         return Padding(
                           padding: const EdgeInsets.symmetric(vertical: 2),
@@ -295,7 +307,7 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
                               Text(formatWeightKg(weight, _unitOf(ex))),
                               Text('${reps.toStringAsFixed(0)}'),
                               Text('${rir.toStringAsFixed(1)}'),
-                              Text(formatWeightKg(e1rm, _unitOf(ex),
+                              Text(e1rm == null ? '—' : formatWeightKg(e1rm, _unitOf(ex),
                                   withSuffix: false)),
                             ],
                           ),

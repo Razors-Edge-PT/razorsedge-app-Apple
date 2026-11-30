@@ -76,6 +76,7 @@ class _TopSetWorkoutTileState extends State<TopSetWorkoutTile> {
 }
 
 class TopSetsScreen extends StatefulWidget {
+  final FirebaseFirestore? firestore;
   final String exerciseName;
   final String? exerciseId;
   final String? exerciseType;
@@ -85,6 +86,7 @@ class TopSetsScreen extends StatefulWidget {
 
   const TopSetsScreen({
     super.key,
+    this.firestore,
     required this.exerciseName,
     this.exerciseId,
     this.exerciseType,
@@ -100,7 +102,7 @@ class TopSetsScreen extends StatefulWidget {
 
 class _TopSetsScreenState extends State<TopSetsScreen> {
 
-  bool _isLoading = true;
+  FirebaseFirestore get _db => widget.firestore ?? FirebaseFirestore.instance;
 
   final int _pageSize = 50;
   final ScrollController _scrollController = ScrollController();
@@ -152,13 +154,13 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
     _scrollController.addListener(_onScroll);
     final uid = userId;
     _primeBwHistory(uid).then((_) {
-      if (mounted) setState(() {});
+      if (mounted) _sortWorkouts();
     });
   }
 
   Future<void> _primeBwHistory(String uid) async {
     try {
-      final snap = await FirebaseFirestore.instance
+      final snap = await _db
           .collection('users')
           .doc(uid)
           .collection('weights')
@@ -207,7 +209,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
 
 
     try {
-      final snap = await FirebaseFirestore.instance
+      final snap = await _db
           .collection('users')
           .doc(userId) // 👈 selected user, not logged-in
           .collection('workouts')
@@ -215,6 +217,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
           .limit(_pageSize)
           .get();
 
+      if (!mounted) return;
       final docs = snap.docs;
       setState(() {
         _workouts = docs.map((d) => Workout.fromFirestore(d)).toList();
@@ -223,8 +226,10 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
         _isInitialLoading = false;
       });
 
+      _sortWorkouts();
       print('📊 [TopSets] (uid=$userId) Loaded initial ${_workouts.length} workouts.');
     } catch (e) {
+      if (!mounted) return;
       print('❌ [TopSets] Error loading initial workouts for uid=$userId: $e');
       setState(() => _isInitialLoading = false);
     }
@@ -237,7 +242,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
     setState(() => _isLoadingMore = true);
 
     try {
-      final snap = await FirebaseFirestore.instance
+      final snap = await _db
           .collection('users')
           .doc(userId) // 👈 selected user, not logged-in
           .collection('workouts')
@@ -246,6 +251,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
           .limit(_pageSize)
           .get();
 
+      if (!mounted) return;
       final docs = snap.docs;
       setState(() {
         _workouts.addAll(docs.map((d) => Workout.fromFirestore(d)));
@@ -254,8 +260,10 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
         _isLoadingMore = false;
       });
 
+      _sortWorkouts();
       print('📊 [TopSets] (uid=$userId) Loaded +${docs.length} more. Total=${_workouts.length}');
     } catch (e) {
+      if (!mounted) return;
       print('❌ [TopSets] Error loading more workouts for uid=$userId: $e');
       setState(() => _isLoadingMore = false);
     }
@@ -276,6 +284,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
             for (final ex in w.exercises) {
               if (!_matchesExercise(ex)) continue;
               for (final s in ex.sets) {
+                if (_selectedRepTarget != null && s.reps != _selectedRepTarget) continue;
                 if (!_formula.supports(s.reps ?? 0, s.rir ?? 0)) continue;
                 final metrics = topSetBodyweightMetrics(s, bw, formula: _formula);
                 if (best == null || bodyweightTopSetBeats(metrics, best)) {
@@ -298,6 +307,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
           double topE1rm(Workout w) => w.exercises
               .where(_matchesExercise)
               .expand((e) => e.sets)
+              .where((s) => _selectedRepTarget == null || s.reps == _selectedRepTarget)
               .map((s) => calculateE1RM(s.weight ?? 0, (s.reps ?? 0).toDouble(), s.rir ?? 0))
               .fold(0.0, (p, c) => c > p ? c : p);
           _workouts.sort((a, b) => topE1rm(b).compareTo(topE1rm(a)));
@@ -349,6 +359,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
               if (manualInput != null && manualInput > 0) {
                 setState(() {
                   _selectedRepTarget = manualInput;
+                  _sortWorkouts();
                 });
               }
             },
@@ -358,6 +369,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
               onPressed: () {
                 setState(() {
                   _selectedRepTarget = null;
+                  _sortWorkouts();
                 });
                 Navigator.pop(context);
               },
@@ -411,11 +423,16 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(12.0), // Rounded edges for the dropdown
                   ),
-                  onSelected: (String value) {
-                    setState(() {
-                      _sortOption = value;
-                      _sortWorkouts();
-                    });
+                  onSelected: (String value) async {
+                    _sortOption = value;
+                    _sortWorkouts();
+                    // A lifetime ordering needs every page, even if no row on
+                    // the first page matches the exercise.
+                    while (mounted && _sortOption == 'e1rm' && _hasMore && !_isLoadingMore) {
+                      final before = _lastDoc;
+                      await _loadMoreWorkouts();
+                      if (before == _lastDoc) break;
+                    }
                   },
                   itemBuilder: (BuildContext context) => [
                     const PopupMenuItem(value: 'date', child: Text('Sort by Date')),

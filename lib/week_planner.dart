@@ -1423,6 +1423,7 @@ class _WeekPlannerState extends State<WeekPlanner> {
                       10.0
                   : null),
           rir ?? (rirController.text.isEmpty ? 0.5 : null),
+          formula: PeriodizationModelUtils.formulaFor(exerciseId, exerciseName),
         );
 
         return Container(
@@ -1600,20 +1601,22 @@ class _WeekPlannerState extends State<WeekPlanner> {
 
   Widget _buildReadOnlyRow(Map<String, dynamic> savedExercise, {Key? key}) {
     final name = savedExercise['name'] ?? 'Unnamed';
+    final formula = PeriodizationModelUtils.formulaFor((savedExercise['exerciseId'] ?? savedExercise['id'])?.toString(), name);
     final circuitIndex = savedExercise['circuitIndex'] ?? 0;
     final sets = List<Map<String, dynamic>>.from(savedExercise['sets'] ?? []);
 
-    final topSet = sets.isNotEmpty
-        ? sets.reduce((a, b) {
+    final eligible = sets.where((s) => formula.estimate((s['weight'] ?? 0) as num, (s['reps'] ?? 0) as num, (s['rir'] ?? 0) as num) != null);
+    final topSet = eligible.isNotEmpty
+        ? eligible.reduce((a, b) {
             final e1A = PeriodizationModelUtils.calculateE1RM(
               (a['weight'] ?? 0).toDouble(),
               (a['reps'] ?? 0).toDouble(),
-              (a['rir'] ?? 0).toDouble(),
+              (a['rir'] ?? 0).toDouble(), formula: formula,
             );
             final e1B = PeriodizationModelUtils.calculateE1RM(
               (b['weight'] ?? 0).toDouble(),
               (b['reps'] ?? 0).toDouble(),
-              (b['rir'] ?? 0).toDouble(),
+              (b['rir'] ?? 0).toDouble(), formula: formula,
             );
             return e1A >= e1B ? a : b;
           })
@@ -1622,7 +1625,7 @@ class _WeekPlannerState extends State<WeekPlanner> {
     final weight = (topSet?['weight'] ?? 0).toDouble();
     final reps = (topSet?['reps'] ?? 0).toDouble();
     final rir = (topSet?['rir'] ?? 0).toDouble();
-    final e1rm = PeriodizationModelUtils.calculateE1RM(weight, reps, rir);
+    final e1rm = PeriodizationModelUtils.calculateE1RM(weight, reps, rir, formula: formula);
 
     return Container(
       key: key, // ✅ attach the key here

@@ -325,6 +325,8 @@ class Wes2HintServiceImpl implements Wes2HintService {
     final repsForWeight = constrainedReps ?? (planReps > 0 ? planReps : 8);
     final rirForWeight = constrainedRir ?? (planRir > 0 ? planRir : 2.0);
 
+    if (!formula.supports(repsForWeight, rirForWeight)) return set;
+
     // BB3-implied target E1RM: weight+reps locked (plus RIR when also locked).
     // Bodyweight-aware; used as priority target over history when BB3 has
     // prescribed this set. Placed after rirForWeight so fallbackRir is available.
@@ -692,9 +694,9 @@ class Wes2HintServiceImpl implements Wes2HintService {
         weight: constrainedWeight,
         baseWeight: constrainedWeight,
         rir: rirForWeight, formula: formula,
-      ).clamp(1.0, 100.0);
-      final freeR = freeD.round().clamp(1, 100);
-      if ((freeR - set.reps.hintValue!).abs() >= 1) {
+      );
+      final freeR = freeD.round();
+      if (freeR > 0 && (freeR - set.reps.hintValue!).abs() >= 1) {
         repsCue = true;
       }
     }
@@ -912,6 +914,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
 
     final cwt = _constraintWeight(set);
     final creps = _constraintReps(set);
+    if (creps != null && !formula.supports(creps, thisRir)) return set;
     if (Wes2HintTrace.enabled) {
       Wes2HintTrace.log(
           'setN',
@@ -1125,8 +1128,8 @@ class Wes2HintServiceImpl implements Wes2HintService {
           weight: prevWeightAbs,
           baseWeight: prevWeightAbs,
           rir: thisRir, formula: formula,
-        ).clamp(1.0, 100.0);
-        final freeRepInt = freeD.round().clamp(1, 100);
+        );
+        final freeRepInt = freeD.round();
         final rawFreeW = PeriodizationModelUtils.reverseCalculateWeight(
           targetE1RM: targetE1rm,
           reps: freeRepInt,
@@ -1159,8 +1162,8 @@ class Wes2HintServiceImpl implements Wes2HintService {
           weight: anchorWAbs,
           baseWeight: anchorWAbs,
           rir: thisRir, formula: formula,
-        ).clamp(1.0, 100.0).round().clamp(1, 100);
-        if ((freeRepForCue - set.reps.hintValue!).abs() >= 1) {
+        ).round();
+        if (freeRepForCue > 0 && (freeRepForCue - set.reps.hintValue!).abs() >= 1) {
           repsCue = true;
         }
       }
@@ -1226,10 +1229,9 @@ class Wes2HintServiceImpl implements Wes2HintService {
     // The real neighbours of the snapped weight — one valid step below, the
     // snapped weight itself, one valid step above — never a synthesised
     // `nearest ± step`, which can miss the grid when spacing is non-uniform.
-    final nearest = grid.snap(rawWeight);
     final candidates = grid.neighborhood(rawWeight);
 
-    double bestW = nearest;
+    double? bestW;
     double bestDiff = double.infinity;
     for (final w in candidates) {
       final e1rm =

@@ -1770,7 +1770,7 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
     String e1rmLabel = '';
     if (dispW != null && dispW > 0 && dispRRaw != null && dispRRaw > 0) {
       final e1rm =
-          PeriodizationModelUtils.calculateE1RM(dispW, dispRRaw, dispRir);
+          PeriodizationModelUtils.calculateE1RM(dispW, dispRRaw, dispRir, formula: PeriodizationModelUtils.formulaFor(exId, ex.name, uid: widget.uid));
       if (e1rm > 0) e1rmLabel = _fmtNum(_unitFor(exId).fromKg(e1rm));
     }
 
@@ -1944,7 +1944,7 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
     final double dispRir = (completedSet['rir'] as num?)?.toDouble() ?? 0.0;
     String e1rmLabel = '';
     if (dispW != null && dispW > 0 && dispR != null && dispR > 0) {
-      final e1rm = PeriodizationModelUtils.calculateE1RM(dispW, dispR, dispRir);
+      final e1rm = PeriodizationModelUtils.calculateE1RM(dispW, dispR, dispRir, formula: PeriodizationModelUtils.formulaFor(exId, ex.name, uid: widget.uid));
       if (e1rm > 0) e1rmLabel = _fmtNum(_unitFor(exId).fromKg(e1rm));
     }
     final String velValue =

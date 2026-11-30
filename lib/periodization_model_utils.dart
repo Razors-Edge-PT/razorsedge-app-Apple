@@ -774,7 +774,9 @@ class PeriodizationModelUtils {
       }
       // E) Fallback
       else if (maxWeightByReps != null) {
-        final double fallback = (maxWeightByReps['weight'] as num?)?.toDouble() ?? 0.0;
+        final double fallback = calculateE1RM(
+            _histNum(maxWeightByReps['weight']), _histNum(maxWeightByReps['reps']),
+            _histNum(maxWeightByReps['rir']), formula: formulaFor(exerciseId, exerciseName));
         result = {
           'baseE1RM': fallback > 0 ? fallback : null,
           'baseSource': fallback > 0 ? 'maxWeightByReps' : 'no_history',
@@ -3116,8 +3118,6 @@ class PeriodizationModelUtils {
     if (e1rms == null || e1rms.isEmpty) return 20.0;
 
     final avgE1RM = getAverageE1RM(exerciseName);
-    final effectiveReps = reps + rir;
-
     final estimate = formulaFor(null, exerciseName).weightFor(avgE1RM, reps, rir);
     if (estimate == null) return 0;
     double suggestedWeight = estimate;
@@ -3152,8 +3152,6 @@ class PeriodizationModelUtils {
     required double reps,
     required double rir,
   }) {
-    double effectiveReps = reps + rir;
-
     final estimate = formula.weightFor(set2E1RM, reps, rir);
     if (estimate == null) return 0;
     double suggestedWeight = estimate;
@@ -3201,8 +3199,6 @@ class PeriodizationModelUtils {
     required double reps,
     required double rir,
   }) {
-    double effectiveReps = reps + rir;
-
     final estimate = formula.weightFor(set3E1RM, reps, rir);
     if (estimate == null) return 0;
     double suggestedWeight = estimate;
@@ -4392,8 +4388,6 @@ class PeriodizationModelUtils {
     int reps = int.tryParse(repsController.text) ??
         upcomingRepTargetSequence(exerciseName, plannedIndex + 1).last;
     double rir = double.tryParse(rirController.text) ?? 0.5;
-    double effectiveReps = reps + rir;
-
     final estimate = formulaFor(null, exerciseName).weightFor(avgE1RM, reps, rir);
     if (estimate == null) return 0;
     double suggestedWeight = estimate;
@@ -4453,10 +4447,8 @@ class PeriodizationModelUtils {
           plannedIndex: plannedIndex,
         );
     double rir = double.tryParse(rirController.text) ?? 0.5; // Default RIR if none entered
-    double effectiveReps = reps + rir;
-
     final estimate = formulaFor(null, exerciseName).weightFor(avgE1RM, reps, rir);
-    if (estimate == null) return ;
+    if (estimate == null) return;
     double suggestedWeight = estimate;
 
     // ✅ Prevent negative or unrealistic weight

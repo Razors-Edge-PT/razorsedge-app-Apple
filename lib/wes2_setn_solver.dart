@@ -398,9 +398,10 @@ class Wes2SetNSolver {
     bool keep(double w) => keepCandidate == null || keepCandidate(w);
 
     double cursor = weightCandidates.reduce(math.min);
-    int lowestRep = repCandidates.first;
-    int highestRep = repCandidates.first;
-    for (final r in repCandidates) {
+    final supportedReps = repCandidates.where((r) => formula.supports(r, thisRir));
+    int lowestRep = supportedReps.first;
+    int highestRep = lowestRep;
+    for (final r in supportedReps) {
       if (score(cursor, r) < score(cursor, lowestRep)) lowestRep = r;
       if (score(cursor, r) > score(cursor, highestRep)) highestRep = r;
     }

@@ -226,7 +226,7 @@ class ProgressionEngine {
     final seed = _seedHintsByKey[seedKey];
 
 
-    if (seed != null && seed['e1rmFormulaKey'] == formulaKey) {
+    if (seed != null && (seed['completed'] == true || seed['e1rmFormulaKey'] == formulaKey)) {
       final exName = _selectedExercisesWithCircuits[exerciseIndex]['name']?.toString() ?? '';
       final exId = PeriodizationModelUtils.nameToId[exName] ?? exName;
       final isBw = PeriodizationModelUtils.isBodyweightExercise(
@@ -784,19 +784,8 @@ class ProgressionEngine {
             ? (overrides['rir'] as num).toDouble()
             : (progressed['rir'] as num).toDouble();
 
-        // Invert calculateE1RM by a tiny bisection (monotonic in weight)
-        double _low = 0.0;
-        double _high = ((progressed['weight'] as num?)?.toDouble() ?? 20.0) * 3.0;
-        for (int it = 0; it < 24; it++) {
-          final mid = (_low + _high) / 2.0;
-          final e = PeriodizationModelUtils.calculateE1RM(mid, _repsFor, _rirFor, formula: formula);
-          if (e < _baselineE1rm) {
-            _low = mid;
-          } else {
-            _high = mid;
-          }
-        }
-        double _solvedAbs = (_low + _high) / 2.0;
+        final _solvedAbs = formula.weightFor(_baselineE1rm, _repsFor, _rirFor);
+        if (_solvedAbs == null) return <String, dynamic>{};
 
         // Snap exactly like the base path
         if (_isBwEx) {
@@ -856,6 +845,7 @@ class ProgressionEngine {
 
         for (int r = 1; r <= 30; r++) {
           final e = PeriodizationModelUtils.calculateE1RM(_wAbs, r.toDouble(), _rirHold, formula: formula);
+          if (e <= 0) continue;
           final gap = (e - _baselineE1rm).abs();
           if (gap < bestGap) {
             bestGap = gap;
@@ -863,6 +853,7 @@ class ProgressionEngine {
           }
         }
 
+        if (!bestGap.isFinite) return <String, dynamic>{};
         progressed['reps'] = bestReps.toDouble();
         progressed['weight'] = _wAbs; // honor the user-specified weight
 
