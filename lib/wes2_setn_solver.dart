@@ -25,10 +25,10 @@
 /// display units. Only the E1RM scoring converts, via the caller's
 /// [toAbsolute] hook. Absolute and display kilos are never compared.
 library;
-import 'e1rm.dart';
 
 import 'dart:math' as math;
 
+import 'e1rm.dart';
 import 'increment_grid.dart';
 import 'periodization_model_utils.dart';
 
@@ -265,7 +265,8 @@ class Wes2SetNSolver {
   /// deterministic. Step 3 keeps the lower rep count, matching the tie-break the
   /// previous WES rep selector used.
   ///
-  /// Returns null when either candidate list is empty.
+  /// Returns null when either candidate list is empty, or when [formula]
+  /// supports none of the reps.
   static Wes2SetNChoice? choose({
     E1rmFormula formula = E1rmFormula.goodlift,
     required double targetE1rm,
@@ -349,8 +350,8 @@ class Wes2SetNSolver {
   ///
   /// E1RM is load × f(reps + RIR), so for any one rep count a lighter weight
   /// always scores lower, and the same reps score highest and lowest at every
-  /// weight. Those two reps are found by scoring, not from the rep order: f
-  /// drops sharply where the formula changes at 25 total reps.
+  /// weight. Those two reps are found by scoring, not from the rep order, and
+  /// only among reps [formula] supports (Brzycki stops below 37 total reps).
   ///
   ///  * Once the highest-scoring rep is at or below the target, every lighter
   ///    weight is further from it, so the search stops.
@@ -398,7 +399,9 @@ class Wes2SetNSolver {
     bool keep(double w) => keepCandidate == null || keepCandidate(w);
 
     double cursor = weightCandidates.reduce(math.min);
-    final supportedReps = repCandidates.where((r) => formula.supports(r, thisRir));
+    // Never empty: the bounded search above found a supported rep.
+    final List<int> supportedReps =
+        repCandidates.where((r) => formula.supports(r, thisRir)).toList();
     int lowestRep = supportedReps.first;
     int highestRep = lowestRep;
     for (final r in supportedReps) {

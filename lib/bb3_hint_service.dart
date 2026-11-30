@@ -189,12 +189,15 @@ class BB3HintService {
     double _snapToGrid(double target) => _localGrid.snap(target);
 
     // ── Shared helper: the snapped weight hint (kg, display-added for BW) ──
-    double wKgHint(int reps, double rir) {
+    // Null when the athlete's formula does not cover these reps. The planned
+    // reps and RIR are still hinted; only the weight cannot be worked out.
+    double? wKgHint(int reps, double rir) {
       final double abs = PeriodizationModelUtils.reverseCalculateWeight(
         targetE1RM: targetE1rm,
         reps: reps,
         rir: rir, formula: formula,
       );
+      if (abs <= 0) return null;
       if (isBw) {
         // For BW exercises the increment grid is defined for the display-added
         // load (weight above bodyweight), not the absolute load.  Convert to
@@ -233,9 +236,6 @@ class BB3HintService {
                 ? repTarget
                 : (baseRepsRounded > 0 ? baseRepsRounded : 8)));
 
-    if (!formula.supports(userReps ?? effectiveReps, userRir ?? setRir)) {
-      return const BB3SetHint();
-    }
     final double? setRirValue = setRir > 0 ? setRir : null;
     final rirDisplay = setRir > 0
         ? (setRir == setRir.truncate()
@@ -268,10 +268,9 @@ class BB3HintService {
           baseWeight: userWeight,
           rir: effectiveRir, formula: formula,
         ).round();
-        if (impliedReps <= 0) return const BB3SetHint();
         return BB3SetHint(
           weightDisplay: '',
-          repsDisplay: impliedReps.toString(),
+          repsDisplay: impliedReps > 0 ? impliedReps.toString() : '',
           rirDisplay: rirHintStr,
           rirValue: userRir != null ? null : setRirValue,
         );
@@ -279,9 +278,9 @@ class BB3HintService {
 
       if (userReps != null) {
         // Reps override: recompute weight hint to stay at targetE1rm.
-        final double w = wKgHint(userReps, effectiveRir);
+        final double? w = wKgHint(userReps, effectiveRir);
         return BB3SetHint(
-          weightDisplay: _formatWeight(w),
+          weightDisplay: w == null ? '' : _formatWeight(w),
           weightKg: w,
           repsDisplay: '',
           rirDisplay: rirHintStr,
@@ -294,9 +293,9 @@ class BB3HintService {
           (repTarget > 0
               ? repTarget
               : (baseReps > 0 && baseReps <= 45 ? baseReps.round() : 8));
-      final double w = wKgHint(effectiveRepsRirOnly, userRir!);
+      final double? w = wKgHint(effectiveRepsRirOnly, userRir!);
       return BB3SetHint(
-        weightDisplay: _formatWeight(w),
+        weightDisplay: w == null ? '' : _formatWeight(w),
         weightKg: w,
         repsDisplay:
             effectiveRepsRirOnly > 0 ? effectiveRepsRirOnly.toString() : '',
@@ -305,9 +304,9 @@ class BB3HintService {
     }
 
     // ── Baseline hints (no overrides) ──────────────────────────────────────
-    final double w = wKgHint(effectiveReps, setRir);
+    final double? w = wKgHint(effectiveReps, setRir);
     return BB3SetHint(
-      weightDisplay: _formatWeight(w),
+      weightDisplay: w == null ? '' : _formatWeight(w),
       weightKg: w,
       repsDisplay: effectiveReps > 0 ? effectiveReps.toString() : '',
       rirDisplay: rirDisplay,

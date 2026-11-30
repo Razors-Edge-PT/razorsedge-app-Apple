@@ -593,6 +593,10 @@ class ProgressionEngine {
       final DateTime _asOfDate = _selectedDate ?? DateTime.now();
 
       final target = (progressed['weight'] as num).toDouble();
+    // No suggestion (the formula cannot score this history or this plan). Stop
+    // before the bodyweight conversion, which would turn 0 kg into bodyweight
+    // plus nothing and present it as a real suggestion.
+    if (target <= 0) return <String, dynamic>{};
     // Baseline e1RM from the pre-override plan calc (keep this constant for reps/RIR overrides)
     final double _baselineE1rm =
     (progressed['__debug_e1rm'] is num)

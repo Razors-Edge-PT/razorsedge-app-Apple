@@ -44,6 +44,22 @@ test('GoodLift matches the shared independent fixture at every rep', () => {
   }
 });
 
+test('GoodLift gives exactly the doubles the app gives', () => {
+  // test/e1rm_formula_test.dart checks the same file. Bit for bit, not close:
+  // a score must not depend on which side calculated it or on the Node version.
+  const { cases } = require('./fixtures/e1rm_parity_vectors.json');
+  assert.strictEqual(cases.length, 304);
+  for (const [weight, reps, expected] of cases) {
+    assert.strictEqual(showcaseE1rm(weight, reps), expected, weight + ' x ' + reps);
+  }
+});
+
+test('above 100 reps the curve continues, so one more rep never scores less', () => {
+  assert.ok(showcaseE1rm(100, 101) > showcaseE1rm(100, 100));
+  assert.ok(showcaseE1rm(100, 1e6) < 300);
+  assert.ok(Number.isFinite(showcaseE1rm(100, 1e300)));
+});
+
 test('E1RM rejects invalid input', () => {
   assert.strictEqual(showcaseE1rm(0, 5), 0);
   assert.strictEqual(showcaseE1rm(100, 0), 0);

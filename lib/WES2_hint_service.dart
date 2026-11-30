@@ -325,8 +325,6 @@ class Wes2HintServiceImpl implements Wes2HintService {
     final repsForWeight = constrainedReps ?? (planReps > 0 ? planReps : 8);
     final rirForWeight = constrainedRir ?? (planRir > 0 ? planRir : 2.0);
 
-    if (!formula.supports(repsForWeight, rirForWeight)) return set;
-
     // BB3-implied target E1RM: weight+reps locked (plus RIR when also locked).
     // Bodyweight-aware; used as priority target over history when BB3 has
     // prescribed this set. Placed after rirForWeight so fallbackRir is available.
@@ -914,7 +912,6 @@ class Wes2HintServiceImpl implements Wes2HintService {
 
     final cwt = _constraintWeight(set);
     final creps = _constraintReps(set);
-    if (creps != null && !formula.supports(creps, thisRir)) return set;
     if (Wes2HintTrace.enabled) {
       Wes2HintTrace.log(
           'setN',

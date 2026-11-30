@@ -1,6 +1,7 @@
 import '../e1rm.dart';
 import '../units/weight_unit.dart';
 import 'dart:async';
+import 'dart:math' as math;
 import 'WES2_tap_target.dart';
 import 'wes2_set_timer_hub.dart';
 
@@ -517,7 +518,8 @@ class _Wes2SetRowState extends State<Wes2SetRow> {
       uid: widget.uid!,
       asOf: widget.selectedDate,
     );
-    final repEquivalent = seconds / 5.0;
+    // Under 5 seconds is less than one rep; no curve goes below one.
+    final repEquivalent = math.max(1.0, seconds / 5.0);
     final absoluteLoad = bw + addedKg;
     final absoluteTimedE1rm = PeriodizationModelUtils.calculateE1RM(
       absoluteLoad,

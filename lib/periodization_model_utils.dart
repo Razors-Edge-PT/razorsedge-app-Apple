@@ -120,6 +120,10 @@ class PeriodizationModelUtils {
   /// performed with at least one usable set (DUP exposure counting).
   static final Map<String, Set<String>> _exposureDatesByKey = {};
 
+  /// Bucket key → days (yyyy-MM-dd) with performed sets, but none the
+  /// athlete's formula can score. See [hasUnscorableHistory].
+  static final Map<String, Set<String>> _unscorableDatesByKey = {};
+
   /// Memoised as-of slices: "<bucketKey>|<yyyy-MM-dd>" → filtered samples.
   static final Map<String, List<Map<String, dynamic>>> _asOfSliceCache = {};
 
@@ -279,6 +283,7 @@ class PeriodizationModelUtils {
     _canonNameToKey.clear();
     _usedCombosByKey.clear();
     _exposureDatesByKey.clear();
+    _unscorableDatesByKey.clear();
     _asOfSliceCache.clear();
     _asOfComboCache.clear();
 
@@ -349,6 +354,7 @@ class PeriodizationModelUtils {
 
         // ── Top set for this exercise/day (highest e1RM) ──
         Map<String, dynamic>? best;
+        bool outOfRange = false;
         // Exposure validity mirrors the historical DUP matcher exactly:
         // a set counts when the raw `weight` and `reps` fields are both
         // non-empty (a logged 0 kg bodyweight set still counts as performed).
@@ -371,7 +377,10 @@ class PeriodizationModelUtils {
               weightKg: wRawKg, reps: r, isBodyweight: isBwEx)) {
             continue;
           }
-          if (!formula.supports(r, rir)) continue;
+          if (!formula.supports(r, rir)) {
+            outOfRange = true;
+            continue;
+          }
           double wKg = wRawKg!;
           if (isBwEx) {
             final double? total = totalLoadKg(
@@ -423,6 +432,13 @@ class PeriodizationModelUtils {
               )) {
             dayMap[ymd] = best;
           }
+        }
+
+        if (best == null && outOfRange) {
+          _unscorableDatesByKey
+              .putIfAbsent(exId.isNotEmpty ? exId : canonicalExerciseKey(exName),
+                  () => <String>{})
+              .add(ymd);
         }
 
         // Used combos are NOT built here. They are derived below from the
@@ -581,6 +597,25 @@ class PeriodizationModelUtils {
     return out;
   }
 
+  /// True when this exercise was performed before [asOfDate] with sets the
+  /// athlete's formula cannot score, such as Brzycki at 37 or more effective
+  /// reps. That is not "no history": a generic starting weight must not
+  /// replace what the athlete really lifts.
+  static bool hasUnscorableHistory({
+    required String exerciseId,
+    required String exerciseName,
+    DateTime? asOfDate,
+  }) {
+    _ensureHistoryIndex();
+    final Set<String> days = <String>{
+      ...?_unscorableDatesByKey[exerciseId.trim()],
+      ...?_unscorableDatesByKey[canonicalExerciseKey(exerciseName)],
+    };
+    if (asOfDate == null) return days.isNotEmpty;
+    final String cutoff = _ymdKey(asOfDate);
+    return days.any((String d) => d.compareTo(cutoff) < 0);
+  }
+
   /// yyyy-MM-dd dates on which this exercise identity was performed.
   /// Union of the exerciseId bucket and the canonical-name bucket, which
   /// reproduces the legacy id-OR-name-OR-mapped-id exposure matcher.
@@ -624,9 +659,13 @@ class PeriodizationModelUtils {
     required double targetE1RM, required double weight, required double baseWeight,
     double rir = 0, double? minReps, E1rmFormula formula = E1rmFormula.goodlift,
   }) {
-    final inverse = formula.repsFor(targetE1RM, weight, rir);
-    if (inverse == null) return 0;
-    var reps = inverse;
+    // A suggestion, not an exact inverse: a target below one rep is 1, and one
+    // out of reach is the most reps allowed. 0 means nothing can be suggested.
+    final int? most = formula.maxReps(rir, 45);
+    final double? bounded =
+        formula.prescribeReps(targetE1RM, weight, rir, 45);
+    if (most == null || bounded == null) return 0;
+    double reps = bounded;
 
     if (minReps != null && weight < baseWeight && reps < minReps) {
       print(
@@ -636,7 +675,7 @@ class PeriodizationModelUtils {
       reps = minReps;
     }
 
-    return reps.clamp(1.0, 45.0);
+    return reps.clamp(1.0, most.toDouble());
   }
 
 
@@ -1772,6 +1811,13 @@ class PeriodizationModelUtils {
     final double? baseE1RM = info['baseE1RM'] as double?;
 
     if (baseE1RM == null || baseE1RM <= 0) {
+      if (hasUnscorableHistory(
+        exerciseId: exerciseId ?? nameToId[exerciseName] ?? exerciseName,
+        exerciseName: exerciseName,
+        asOfDate: asOfDate,
+      )) {
+        return 0; // no suggestion
+      }
       final fallback = _defaultWeightForExercise(exerciseName);
       print('🔻 [PMU] No history for "$exerciseName" '
           '— default weight = $fallback (type=${_getExerciseTypeForName(exerciseName)})');
@@ -1786,6 +1832,8 @@ class PeriodizationModelUtils {
       reps: reps,
       rir: rir,
     );
+    // The formula does not cover this plan, so there is nothing to snap.
+    if (suggestedWeight <= 0) return 0;
 
     // 3) Snap to valid increment for this exercise. Prefer the grid the caller
     //    already built from exerciseId-keyed settings; the name-keyed lookup
@@ -3004,9 +3052,7 @@ class PeriodizationModelUtils {
       return 1.0;
     }
 
-    final inverse = formula.repsFor(set2E1RM, weight, rir);
-    if (inverse == null) return 0;
-    double finalReps = inverse;
+    double finalReps = formula.prescribeReps(set2E1RM, weight, rir, 200) ?? 1;
     final decimalPart = finalReps - finalReps.floor();
 
     finalReps = (decimalPart >= 0.652)
@@ -3066,9 +3112,7 @@ class PeriodizationModelUtils {
       return 1.0;
     }
 
-    final inverse = formula.repsFor(set3E1RM, weight, rir);
-    if (inverse == null) return 0;
-    double finalReps = inverse;
+    double finalReps = formula.prescribeReps(set3E1RM, weight, rir, 200) ?? 1;
     final decimalPart = finalReps - finalReps.floor();
 
     finalReps = (decimalPart >= 0.652)
@@ -4353,9 +4397,9 @@ class PeriodizationModelUtils {
       }
 
       final rir = double.tryParse(rirText) ?? 0.5;
-      final inverse = formulaFor(null, exerciseName).repsFor(avgE1RM, weight, rir);
-      if (inverse == null) return 0;
-      double finalReps = inverse.clamp(1.0, 200.0);
+      double finalReps = formulaFor(null, exerciseName)
+              .prescribeReps(avgE1RM, weight, rir, 200) ??
+          1;
 
       // ✅ Round reps intelligently
       finalReps = (finalReps - finalReps.floor() >= 0.652)
