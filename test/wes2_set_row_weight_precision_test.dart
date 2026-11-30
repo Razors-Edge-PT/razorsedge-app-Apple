@@ -161,10 +161,11 @@ void main() {
     });
 
     testWidgets('E1RM still renders with one decimal ("144.0")', (tester) async {
-      // weight 100 × reps 10 @ RIR 2 → Brzycki E1RM = 100 * 36 / 25 = 144.0.
+      // 104 × 10 @ RIR 2 is 12 effective reps: GoodLift E1RM = 143.998, which
+      // rounds to a whole number, so a dropped decimal would show.
       await tester.pumpWidget(_harness(const Wes2SetState(
         setIndex: 0,
-        weight: Wes2FieldState<double>(actualValue: 100.0, origin: FieldOrigin.typed),
+        weight: Wes2FieldState<double>(actualValue: 104.0, origin: FieldOrigin.typed),
         reps: Wes2FieldState<int>(actualValue: 10, origin: FieldOrigin.typed),
         rir: Wes2FieldState<double>(actualValue: 2.0, origin: FieldOrigin.typed),
       )));

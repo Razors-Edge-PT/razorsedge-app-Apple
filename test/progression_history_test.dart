@@ -1,7 +1,10 @@
 import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:localtest222/e1rm.dart';
 import 'package:localtest222/periodization_model_utils.dart';
 import 'package:localtest222/progression_engine.dart';
+
+import 'support/fixed_formula.dart';
 
 /// Regression tests for the progression-history architecture.
 ///
@@ -208,7 +211,7 @@ void main() {
       );
     });
 
-    test('is not classified as no_history, and uses the last-4 average', () {
+    void baseIsLast4(double expected, double within, String why) {
       final routed = PeriodizationModelUtils.resolveTopSetHistory(
         exerciseId: kSpId,
         exerciseName: kSpName,
@@ -227,8 +230,20 @@ void main() {
       expect(info['baseSource'], isNot('no_history'));
       expect(info['baseSource'], 'last4_avg');
       expect(info['nUsed'], 4);
-      expect(info['baseE1RM'] as double, closeTo(49.7, 1.0),
-          reason: 'the four newest sessions average ~49-50 kg E1RM');
+      expect(info['baseE1RM'] as double, closeTo(expected, within),
+          reason: why);
+    }
+
+    group('Brzycki', () {
+      useFormulaForTests(E1rmFormula.brzycki);
+      test('is not classified as no_history, and uses the last-4 average', () {
+        baseIsLast4(
+            49.7, 1.0, 'the four newest sessions average ~49-50 kg E1RM');
+      });
+    });
+
+    test('GoodLift: the same four sessions, rescored', () {
+      baseIsLast4(47.896054, 1e-5, 'a separate 60-digit calculation');
     });
 
     test('week 1 Smart Progression returns a mid/high-30s working weight', () {
@@ -279,19 +294,27 @@ void main() {
       );
     });
 
-    test('selected base E1RM stays in the 240-260 region', () {
-      final info = PeriodizationModelUtils.computeBaseE1RMFromHistory(
-        exerciseName: kLatName,
-        repTarget: 15,
-        plannedRIR: 1.5,
-        topSetHistory: PeriodizationModelUtils.resolveTopSetHistory(
-          exerciseId: kLatId,
+    double base() => PeriodizationModelUtils.computeBaseE1RMFromHistory(
           exerciseName: kLatName,
+          repTarget: 15,
+          plannedRIR: 1.5,
+          topSetHistory: PeriodizationModelUtils.resolveTopSetHistory(
+            exerciseId: kLatId,
+            exerciseName: kLatName,
+            asOfDate: kToday,
+          ),
           asOfDate: kToday,
-        ),
-        asOfDate: kToday,
-      );
-      expect(info['baseE1RM'] as double, inInclusiveRange(240.0, 260.0));
+        )['baseE1RM'] as double;
+
+    group('Brzycki', () {
+      useFormulaForTests(E1rmFormula.brzycki);
+      test('selected base E1RM stays in the 240-260 region', () {
+        expect(base(), inInclusiveRange(240.0, 260.0));
+      });
+    });
+
+    test('GoodLift: the 17 August session (185 x 8 @ 1.5), rescored', () {
+      expect(base(), closeTo(237.961943, 1e-5));
     });
 
     test('15 reps @ 1.5 RIR cannot produce ~67.5 kg / ~118 E1RM', () {

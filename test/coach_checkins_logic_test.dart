@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:localtest222/coach_checkins_logic.dart';
-import 'package:localtest222/periodization_model_utils.dart';
+import 'package:localtest222/e1rm.dart';
+import 'package:localtest222/profile/core/e1rm_spec.dart';
 
 void main() {
   // Calendar reference (2026): Aug 3 Mon, Aug 6 Thu, Aug 10 Mon, Aug 13 Thu.
@@ -451,21 +454,36 @@ void main() {
     });
   });
 
-  group('E1RM parity pin (Dart PMU ↔ functions/coach/e1rm.js)', () {
-    // These constants are asserted identically by the backend test suite
-    // (functions/test/coach_pb_engine.test.js). If either side's formula
-    // changes without the other, one of the two suites fails.
-    test('Brzycki region matches backend constants (rir = 0)', () {
-      expect(PeriodizationModelUtils.calculateE1RM(100, 5, 0), closeTo(112.5, 1e-9));
-      expect(PeriodizationModelUtils.calculateE1RM(100, 1, 0), closeTo(100, 1e-9));
-      expect(PeriodizationModelUtils.calculateE1RM(100, 10, 0),
-          closeTo(100 * 36 / 27, 1e-9));
-      expect(PeriodizationModelUtils.calculateE1RM(100, 25, 0), closeTo(300, 1e-9));
+  group('E1RM parity pin (Dart ↔ functions/coach/e1rm.js)', () {
+    // Coach check-ins use the official curve: completed reps, never RIR. The
+    // backend suite checks the same values (functions/test/
+    // coach_pb_engine.test.js), and e1rm_formula_test.dart checks 304 exact
+    // server results. These come from 60-digit arithmetic.
+    test('the official curve matches the backend, across the old switch at 25',
+        () {
+      const Map<int, double> at100 = <int, double>{
+        1: 100,
+        5: 112.308989417,
+        10: 130.562329697,
+        25: 189.180581245,
+        26: 192.650343427,
+      };
+      at100.forEach((int reps, double expected) {
+        expect(officialE1rm(100, reps), closeTo(expected, 1e-7),
+            reason: '$reps reps');
+      });
     });
 
-    test('Epley region matches backend constants (rir = 0)', () {
-      expect(PeriodizationModelUtils.calculateE1RM(100, 26, 0),
-          closeTo(186.58, 1e-9));
+    test('the server reuses its official curve instead of keeping a copy', () {
+      final String js = File('functions/coach/e1rm.js').readAsStringSync();
+      expect(js, contains("require('../showcase/e1rm_spec')"));
+      expect(js, contains('coachE1rm: showcaseE1rm'));
+      expect(js, isNot(contains('Math.')),
+          reason: 'a second implementation could drift');
+      expect(
+          File('functions/showcase/e1rm_spec.js').readAsStringSync(),
+          contains('SHOWCASE_FORMULA_VERSION = $kE1rmFormulaVersion;'),
+          reason: 'one curve, one version, on both sides');
     });
   });
 }

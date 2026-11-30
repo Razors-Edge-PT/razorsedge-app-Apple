@@ -2,10 +2,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:localtest222/WES2_controller.dart';
 import 'package:localtest222/WES2_hint_service.dart';
 import 'package:localtest222/WES2_models.dart';
+import 'package:localtest222/e1rm.dart';
 import 'package:localtest222/wes2_setn_solver.dart';
 import 'package:localtest222/increment_grid.dart';
 import 'package:localtest222/periodization_model_utils.dart';
 
+import 'support/fixed_formula.dart';
 import 'support/wes2_tolerance_reference.dart';
 
 /// End-to-end cover for the WES2 Set 2+ bounded candidate cascade.
@@ -16,6 +18,11 @@ import 'support/wes2_tolerance_reference.dart';
 /// the cascade stays sequential (Set 3 from Set 2, not from Set 1), that
 /// constraints and BB3 locks stay authoritative, and that the whole thing is
 /// blind to which progression model produced Set 1.
+///
+/// Every test runs twice. Brzycki is the curve in use up to 25 total reps
+/// before GoodLift, so its run keeps every original number. GoodLift is the
+/// default; its numbers come from a separate 60-digit reference that also
+/// reproduces the Brzycki ones.
 
 const String _exId = 'ex_press';
 const String _exName = 'Seated Shoulder Dumbbell Press';
@@ -33,8 +40,15 @@ final DateTime _blockStart = DateTime(2026, 1, 5);
 final DateTime _blockEnd = DateTime(2026, 4, 1);
 final DateTime _day = DateTime(2026, 1, 12); // week 2, session 1
 
+/// The formula of the current run, also chosen as the athlete's own.
+E1rmFormula _curve = E1rmFormula.goodlift;
+
+T _by<T>({required T brzycki, required T goodlift}) =>
+    _curve == E1rmFormula.brzycki ? brzycki : goodlift;
+
 double _e1rm(double w, num r, double rir) =>
-    PeriodizationModelUtils.calculateE1RM(w, r.toDouble(), rir);
+    PeriodizationModelUtils.calculateE1RM(w, r.toDouble(), rir,
+        formula: _curve);
 
 /// Reference copy of the WES drop rule for the default group C, used to derive
 /// the expected target E1RM independently of the service.
@@ -221,6 +235,19 @@ double _resolvedW(Wes2SetState s) => s.weight.actualValue ?? s.weight.hintValue!
 int _resolvedR(Wes2SetState s) => s.reps.actualValue ?? s.reps.hintValue!;
 
 void main() {
+  for (final E1rmFormula f in const <E1rmFormula>[
+    E1rmFormula.brzycki,
+    E1rmFormula.goodlift,
+  ]) {
+    group('${f.label}:', () {
+      useFormulaForTests(f);
+      setUp(() => _curve = f);
+      _cascadeTests();
+    });
+  }
+}
+
+void _cascadeTests() {
   setUp(() {
     PeriodizationModelUtils.savedWorkoutsList = [];
     PeriodizationModelUtils.topSetsByExercise.clear();
@@ -281,8 +308,11 @@ void main() {
     void type(int i, Wes2FieldKey k, String v) => controller.updateSetField(
         exerciseId: _exId, setIndex: i, fieldKey: k, rawText: v);
 
-    test('baseline is a no-BB3 37.5 kg day', () {
-      expect(baseline.sets[0].weight.hintValue, 37.5);
+    test('baseline is a no-BB3 day at the weight history implies', () {
+      // 35 x 8 @ 2 implies 36.30 kg for 7 @ 2 with Brzycki and 36.06 with
+      // GoodLift: either side of 36.25, halfway between 35 and 37.5.
+      expect(baseline.sets[0].weight.hintValue,
+          _by(brzycki: 37.5, goodlift: 35.0));
       expect(baseline.sets[0].reps.hintValue, 7);
       expect(baseline.sets[0].rir.hintValue, 2.0);
       for (final s in baseline.sets) {
@@ -312,6 +342,7 @@ void main() {
         prevDisplayWeight: 37.5,
         prevActualRir: 1.0,
         preferredRep: Wes2SetNSolver.centre(
+          formula: _curve,
           targetE1rm: target,
           absoluteWeight: 37.5,
           thisRir: 2.0,
@@ -472,6 +503,7 @@ void main() {
         // not the planned rep target: after a Set 1 of 20x20@0 the old plan
         // centre could not reach the target at all.
         preferredRep: Wes2SetNSolver.centre(
+          formula: _curve,
           targetE1rm: target,
           absoluteWeight: IncrementGrid(primary: 2.5)
               .previousOrSame(resolvedW),
@@ -1026,8 +1058,10 @@ void main() {
     test('29 Nov bench press: Set 4 suggests 147.5 x 2 @ 3.0, not 165', () {
       open();
       typeSession();
-      expect(_e1rm(150, 1, 4), closeTo(168.75, 0.01));
-      expect(_e1rm(160, 1, 2), closeTo(169.41, 0.01));
+      expect(_e1rm(150, 1, 4),
+          closeTo(_by(brzycki: 168.75, goodlift: 168.4635), 0.01));
+      expect(_e1rm(160, 1, 2),
+          closeTo(_by(brzycki: 169.41, goodlift: 169.3773), 0.01));
       expect(_e1rm(170, 1, 0.5), closeTo(172.39, 0.01));
       final double target = targetAfter(setAt(2));
       expect(target, closeTo(166.894, 0.001));
@@ -1038,7 +1072,15 @@ void main() {
       expect(s4.weight.hintValue, 147.5);
       expect(s4.reps.actualValue, 2);
       expect(s4.rir.actualValue, 3.0);
-      expect(_e1rm(147.5, 2, 3), closeTo(165.9375, 1e-9));
+      final double e = _e1rm(147.5, 2, 3);
+      expect(e,
+          closeTo(_by(brzycki: 165.9375, goodlift: 165.65575939), 1e-8));
+      // Brzycki: 0.957 off, inside the tolerance. GoodLift: 1.238 off, just
+      // outside, and still the closest weight there is (150 is 1.570 off).
+      expect(Wes2SetNSolver.isWithinTolerance((e - target).abs()),
+          _by(brzycki: true, goodlift: false));
+      expect((_e1rm(150, 2, 3) - target).abs(),
+          greaterThan((e - target).abs()));
 
       // What the bounded search alone still gives: the reported 165 kg.
       expect(
@@ -1088,17 +1130,21 @@ void main() {
       final Wes2SetState s4 = setAt(3);
       final Wes2SetState s5 = setAt(4);
       final double target = targetAfter(s4);
-      expect(target, closeTo(165.9375, 1e-9), reason: 'RIR 3 means no drop');
+      expect(target,
+          closeTo(_by(brzycki: 165.9375, goodlift: 165.65575939), 1e-8),
+          reason: 'RIR 3 means no drop');
 
       final IncrementGrid grid = IncrementGrid(primary: 2.5);
       final double rir = s5.rir.hintValue ?? 0.0;
       final int centre = Wes2SetNSolver.centre(
+        formula: _curve,
         targetE1rm: target,
         absoluteWeight: 147.5,
         thisRir: rir,
         fallbackReps: 2,
       ).rep;
       final ToleranceReference ref = toleranceReference(
+        formula: _curve,
         target: target,
         bounded: Wes2SetNSolver.weightCandidates(
           previousResolvedDisplayWeight: 147.5,
@@ -1144,7 +1190,8 @@ void main() {
       type(3, Wes2FieldKey.weight, '165');
       expect(setAt(3).weight.actualValue, 165.0);
       expect(_resolvedW(setAt(3)), 165.0);
-      expect(targetAfter(setAt(3)), closeTo(185.625, 1e-9),
+      expect(targetAfter(setAt(3)),
+          closeTo(_by(brzycki: 185.625, goodlift: 185.309832538), 1e-8),
           reason: 'Set 5 follows the entered weight');
 
       // Reps free: only reps move, though the best still misses by 13 kg.
@@ -1212,12 +1259,14 @@ void main() {
             _set(0, w: 170, r: 1, rir: rir),
             _set(1, r: 5, rir: 3),
           ]).sets[1].weight.hintValue!;
-      // Target 182.15: 147.5 scores 183.10, a miss of 0.96.
+      // Brzycki: 147.5 scores 183.10 and misses by 0.96, 0.42 and 0.13.
+      // GoodLift: 147.5 scores 181.35 and 150 scores 184.43.
+      //   2.4: target 182.08, 147.5 is in tolerance (0.73).
+      //   2.5: target 182.61, neither is; 147.5 is closer (1.26 to 1.81).
+      //   2.6: target 183.15, neither is; 150 is closer (1.28 to 1.80).
       expect(down(2.4), 147.5);
-      // Target 182.69: 147.5 misses by 0.42.
       expect(down(2.5), 147.5);
-      // Target 183.23: 147.5 misses by 0.13.
-      expect(down(2.6), 147.5);
+      expect(down(2.6), _by(brzycki: 147.5, goodlift: 150.0));
 
       // One rep @ 0 needs more than 170: the upward rule is unchanged.
       double up(double rir) => run([
@@ -1249,8 +1298,9 @@ void main() {
             id: _bwId,
             name: _bwName,
           ).sets[1].weight.hintValue!;
-      // Group C: (80 + 40) - 1 = 119. 8 reps @ 2 scores total × 4/3, and
-      // +10 gives 120.0. Bounded alone stopped at +35 (153.3).
+      // Group C: (80 + 40) - 1 = 119. With Brzycki, 8 reps @ 2 scores total
+      // × 4/3, and +10 gives 120.0; bounded alone stopped at +35 (153.3). With
+      // GoodLift, +10 gives 117.51: 1.49 off, but +12.5 is 1.77 off.
       expect(s2(40), 10.0);
       // (80 + 10) - 1 = 89 needs less than bodyweight: +0 is the closest.
       expect(s2(10), 0.0);

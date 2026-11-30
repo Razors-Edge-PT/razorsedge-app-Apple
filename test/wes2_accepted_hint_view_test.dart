@@ -12,8 +12,11 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:localtest222/WES2_hint_service.dart';
 import 'package:localtest222/WES2_models.dart';
+import 'package:localtest222/e1rm.dart';
 import 'package:localtest222/periodization_model_utils.dart';
 import 'package:localtest222/wes2_cascade_resolver.dart';
+
+import 'support/fixed_formula.dart';
 
 const _exId = 'ex_press';
 const _exName = 'Seated Shoulder Dumbbell Press';
@@ -124,7 +127,9 @@ void main() {
   // ───────────────────────────────────────────────────────────────────────────
   // H-VIEW-40x10 — the reported counterexample, in both entry orders.
   // ───────────────────────────────────────────────────────────────────────────
+  // The worked numbers are Brzycki's. GoodLift, the default, has its own group.
   group('H-VIEW-40x10 — accepting the displayed hint leaves the set alone', () {
+    useFormulaForTests(E1rmFormula.brzycki);
     final Wes2HintServiceImpl svc = _service(_settings());
 
     test('free Set 2 for a 40x10@2 predecessor is 35x13@2', () {
@@ -167,6 +172,35 @@ void main() {
       expect(_shown(accepted.sets[1]), '40.0x10@2.0');
       expect(accepted.sets[2].weight.hintValue, 35.0);
       expect(accepted.sets[2].reps.hintValue, 13);
+    });
+  });
+
+  group('H-VIEW-40x10 with GoodLift — the same rule, its own numbers', () {
+    useFormulaForTests(E1rmFormula.goodlift);
+    final Wes2HintServiceImpl svc = _service(_settings());
+
+    test('accepting the displayed hint changes nothing, in either order', () {
+      final free =
+          _resolve(svc, [_set(0, w: 40, r: 10, rir: 2), _set(1), _set(2)]);
+      expect(_shown(free.sets[1]), '37.5x12@2.0');
+
+      // At 40 kg the target, 54.584, implies 9 reps rather than 10.
+      final afterWeight = _resolve(
+          svc, [_set(0, w: 40, r: 10, rir: 2), _set(1, w: 40), _set(2)]);
+      expect(afterWeight.sets[1].reps.hintValue, 9);
+      expect(afterWeight.sets[1].rir.hintValue, 2.0);
+
+      final accepted = _resolve(
+          svc, [_set(0, w: 40, r: 10, rir: 2), _set(1, w: 40, r: 9), _set(2)]);
+      expect(_shown(accepted.sets[1]), '40.0x9@2.0',
+          reason: 'accepting a hint must not re-solve the set');
+      expect(_shown(accepted.sets[2]), _shown(afterWeight.sets[2]),
+          reason: 'or move the set after it');
+
+      final both = _resolve(
+          svc, [_set(0, w: 40, r: 10, rir: 2), _set(1, w: 37.5, r: 12), _set(2)]);
+      expect(_shown(both.sets[1]), '37.5x12@2.0');
+      expect(_shown(both.sets[2]), _shown(free.sets[2]));
     });
   });
 

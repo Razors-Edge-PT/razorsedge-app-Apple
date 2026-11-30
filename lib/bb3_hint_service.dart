@@ -161,15 +161,32 @@ class BB3HintService {
     final baseReps = (engineResult['reps'] as num?)?.toDouble() ?? 0.0;
     final baseRir = (engineResult['rir'] as num?)?.toDouble() ?? 1.0;
 
-    if (baseWeight <= 0 || baseReps <= 0) return const BB3SetHint();
+    final double? setRirValue = setRir > 0 ? setRir : null;
+    final rirDisplay = setRir > 0
+        ? (setRir == setRir.truncate()
+            ? setRir.toInt().toString()
+            : setRir.toStringAsFixed(1))
+        : '';
 
-    final targetE1rm = PeriodizationModelUtils.calculateE1RM(
-      baseWeight,
-      baseReps,
-      baseRir, formula: formula,
-    );
+    final targetE1rm = baseWeight > 0 && baseReps > 0
+        ? PeriodizationModelUtils.calculateE1RM(
+            baseWeight,
+            baseReps,
+            baseRir, formula: formula,
+          )
+        : 0.0;
 
-    if (targetE1rm <= 0) return const BB3SetHint();
+    // No target to solve for: the athlete's formula cannot score this history
+    // or this plan. The plan itself still stands, so its reps and RIR are
+    // hinted; only the solved values are left out.
+    if (targetE1rm <= 0) {
+      final int planned = dupSigRep ?? repTarget;
+      return BB3SetHint(
+        repsDisplay: userReps == null && planned > 0 ? planned.toString() : '',
+        rirDisplay: userRir == null ? rirDisplay : '',
+        rirValue: userRir == null ? setRirValue : null,
+      );
+    }
 
     final isBw = PeriodizationModelUtils.isBodyweightExercise(
         id: exerciseId, name: exerciseName, type: exerciseType);
@@ -235,13 +252,6 @@ class BB3HintService {
             : (repTarget > 0
                 ? repTarget
                 : (baseRepsRounded > 0 ? baseRepsRounded : 8)));
-
-    final double? setRirValue = setRir > 0 ? setRir : null;
-    final rirDisplay = setRir > 0
-        ? (setRir == setRir.truncate()
-            ? setRir.toInt().toString()
-            : setRir.toStringAsFixed(1))
-        : '';
 
     // ── Override-aware hint recomputation ──────────────────────────────────
     // When the user has typed a value in one field, suppress that field's hint
