@@ -336,9 +336,9 @@ class _Wes2ScreenState extends State<Wes2Screen> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    ExerciseFormulaPreferences.shared.addListener(_onFormulaChanged);
     // Each exercise's kg/lb display unit (block setting → published choice);
     // a unit saved from the cog or elsewhere re-renders the rows at once.
-    ExerciseFormulaPreferences.shared.addListener(_onFormulaChanged);
     ExerciseUnitRegistry.shared.addListener(_onUnitsChanged);
     WidgetsBinding.instance.addObserver(this);
     final raw = widget.initialDate ?? DateTime.now();
@@ -844,17 +844,23 @@ class _Wes2ScreenState extends State<Wes2Screen> with WidgetsBindingObserver {
     }
   }
 
+  /// A formula was chosen here, in Block Planner 2 or on another device. The
+  /// rows' E1RMs change at once. Dropping the pass in flight means no hint
+  /// worked out with the old formula can land after the new ones. Entered
+  /// values never change.
+  void _onFormulaChanged() {
+    if (!mounted) return;
+    setState(() {});
+    _hintRunner.invalidateSettings();
+    // ignore: discarded_futures
+    _loadAndApplyHints();
+  }
+
   /// Runs one hint pass through [Wes2HintLoadRunner].
   ///
   /// Everything the pass needs to guard against — a date change, an athlete
   /// switch, a reload, a settings save landing mid-flight — lives in the
   /// runner, which applies its result only while it is still the current pass.
-  void _onFormulaChanged() {
-    if (!mounted) return;
-    _hintRunner.invalidateSettings();
-    _loadAndApplyHints();
-  }
-
   Future<void> _loadAndApplyHints() async {
     final Wes2HintPassOutcome outcome = await _hintRunner.run();
     if (outcome != Wes2HintPassOutcome.applied) return;

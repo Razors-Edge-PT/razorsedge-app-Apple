@@ -1086,13 +1086,18 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
     }
   }
 
+  /// The temporary formula for this screen. It lives in this State only and
+  /// is never saved. It is dropped when the screen closes, another exercise is
+  /// picked or the athlete changes (a new State), and the saved formula is
+  /// used again.
+  E1rmFormula? _analysisFormula;
+  E1rmFormula get _formula => _analysisFormula ??
+      PeriodizationModelUtils.formulaFor(_activeExerciseId, _activeExerciseName, uid: userId);
+
   /// The currently displayed exercise. Starts as [ExerciseDetailsScreen]'s
   /// constructor values (BB3/WES2/workout-history preselect it); Home leaves
   /// both null and the picker below fills them in — restored from this
   /// athlete's last selection when one exists, or chosen from the dropdown.
-  E1rmFormula? _analysisFormula;
-  E1rmFormula get _formula => _analysisFormula ??
-      PeriodizationModelUtils.formulaFor(_activeExerciseId, _activeExerciseName, uid: userId);
   String? _activeExerciseId;
 
   /// The exercise's display unit (the athlete's exerciseSettings.weightUnit).

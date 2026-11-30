@@ -112,6 +112,9 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
   bool _isInitialLoading = true;
   bool _isLoadingMore = false;
   bool _hasMore = true;
+
+  /// The temporary formula for this screen. It lives in this State only, so
+  /// closing the screen drops it and reopening starts from the saved formula.
   E1rmFormula? _analysisFormula;
   E1rmFormula get _formula => _analysisFormula ??
       PeriodizationModelUtils.formulaFor(widget.exerciseId, widget.exerciseName, uid: userId);
@@ -227,6 +230,9 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
       });
 
       _sortWorkouts();
+      // The sort may have been chosen while the first page was loading.
+      // ignore: discarded_futures
+      _loadEveryPageForE1rmSort();
       print('📊 [TopSets] (uid=$userId) Loaded initial ${_workouts.length} workouts.');
     } catch (e) {
       if (!mounted) return;
@@ -236,8 +242,25 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
   }
 
 
-  Future<void> _loadMoreWorkouts() async {
-    if (!_hasMore || _isLoadingMore || _lastDoc == null) return;
+  Future<void>? _pageLoad;
+
+  /// Loads the next page, or joins the load already running.
+  Future<void> _loadMoreWorkouts() =>
+      _pageLoad ??= _loadNextPage().whenComplete(() => _pageLoad = null);
+
+  /// "Sort by Top E1RM" ranks every workout, so it needs every page, even when
+  /// none of the first ones include this exercise. Stops if the sort changes,
+  /// a page fails or the screen closes.
+  Future<void> _loadEveryPageForE1rmSort() async {
+    while (mounted && _sortOption == 'e1rm' && _hasMore && _lastDoc != null) {
+      final DocumentSnapshot? before = _lastDoc;
+      await _loadMoreWorkouts();
+      if (identical(before, _lastDoc)) break;
+    }
+  }
+
+  Future<void> _loadNextPage() async {
+    if (!_hasMore || _lastDoc == null) return;
 
     setState(() => _isLoadingMore = true);
 
@@ -423,16 +446,11 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(12.0), // Rounded edges for the dropdown
                   ),
-                  onSelected: (String value) async {
+                  onSelected: (String value) {
                     _sortOption = value;
                     _sortWorkouts();
-                    // A lifetime ordering needs every page, even if no row on
-                    // the first page matches the exercise.
-                    while (mounted && _sortOption == 'e1rm' && _hasMore && !_isLoadingMore) {
-                      final before = _lastDoc;
-                      await _loadMoreWorkouts();
-                      if (before == _lastDoc) break;
-                    }
+                    // ignore: discarded_futures
+                    _loadEveryPageForE1rmSort();
                   },
                   itemBuilder: (BuildContext context) => [
                     const PopupMenuItem(value: 'date', child: Text('Sort by Date')),

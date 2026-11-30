@@ -138,7 +138,9 @@ class ProgressionHistoryStore {
       '${d.day.toString().padLeft(2, '0')}';
 
   /// Guarantees that [uid]'s history is loaded and published to
-  /// PeriodizationModelUtils before progression hints are computed.
+  /// PeriodizationModelUtils before progression hints are computed. It also
+  /// waits briefly for the athlete's saved E1RM formulas, so the first hints
+  /// already use them (see [ExerciseFormulaPreferences.ready]).
   ///
   /// * No snapshot yet → awaits ONE authoritative hydration (deduplicated, so a
   ///   Warmup pass and a WES2 pass share the same network operation).
@@ -148,7 +150,7 @@ class ProgressionHistoryStore {
   Future<void> ensureHydrated({required String uid}) {
     if (uid.isEmpty) return Future<void>.value();
 
-    ExerciseFormulaPreferences.shared.watch(uid);
+    final Future<void> formulas = ExerciseFormulaPreferences.shared.ready(uid);
     final existing = _snapshots[uid];
     if (existing != null && existing.authoritative) {
       _publish(existing);
@@ -157,7 +159,7 @@ class ProgressionHistoryStore {
         // ignore: discarded_futures
         _startRefresh(uid);
       }
-      return Future<void>.value();
+      return formulas;
     }
 
     final inFlight = _inFlight[uid];
@@ -208,8 +210,12 @@ class ProgressionHistoryStore {
         dirty != null &&
         dirty.isNotEmpty;
 
+    // Part of the one shared future, so every caller that joins it also waits
+    // for the formulas. This never fails, and its wait is limited.
+    final Future<void> formulas = ExerciseFormulaPreferences.shared.ready(uid);
     final future =
         (dayPatchOnly ? _patchDays(uid, existing) : _fullHydrate(uid))
+            .then((_) => formulas)
             .whenComplete(() {
       _inFlight.remove(uid);
     });
