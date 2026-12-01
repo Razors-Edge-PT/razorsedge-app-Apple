@@ -44,10 +44,17 @@ const LATER = nextPeriodKey(NEXT);
  * into what the last release left behind.
  */
 async function reset() {
-  const res = await fetch(
+  const clear = () => fetch(
     `http://${process.env.FIRESTORE_EMULATOR_HOST}/emulator/v1/projects/${PROJECT}/databases/(default)/documents`,
     { method: 'DELETE' },
   );
+  let res = await clear();
+  // 409: something still holds a lock, such as a transaction in a process that
+  // has just exited. The emulator releases it. Any other error is real.
+  for (let attempt = 1; res.status === 409 && attempt < 60; attempt += 1) {
+    await new Promise((r) => setTimeout(r, 1000));
+    res = await clear();
+  }
   assert.equal(res.status, 200, 'emulator data cleared');
   await activateScoring();
 }
