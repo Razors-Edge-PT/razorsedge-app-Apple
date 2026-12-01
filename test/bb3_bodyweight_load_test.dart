@@ -14,6 +14,7 @@ import 'package:localtest222/periodization_model_utils.dart';
 import 'package:localtest222/units/exercise_unit_registry.dart';
 
 import 'support/fixed_formula.dart';
+import 'support/set_e1rm_cases.dart';
 
 const String _uid = 'athlete';
 const String _pullId = 'RFyjAjezFs8Rf7CQoaXz'; // Pull-Up (bodyweight)
@@ -348,6 +349,189 @@ void main() {
             _wes2Set(1, 5, 5),
           ]),
           1);
+    });
+  });
+
+  // CR07: the E1RM must come from the same load as the choice of best set.
+  group('the E1RM cell', () {
+    useFormulaForTests(E1rmFormula.goodlift);
+
+    String cell(WidgetTester tester, String id, [int set = 0]) => tester
+        .widget<Text>(find.byKey(ValueKey<String>('bb3-e1rm-$id-$set')))
+        .data!;
+
+    Future<void> expand(WidgetTester tester) async {
+      await tester.tap(find.byIcon(Icons.expand_more));
+      await tester.pumpAndSettle();
+    }
+
+    String text(double kg) =>
+        kg == kg.truncateToDouble() ? '${kg.toInt()}' : kg.toStringAsFixed(1);
+
+    for (final SetE1rmCase c in kSetE1rmCases) {
+      final String id = c.ordinary ? _benchId : _pullId;
+      final String name = c.ordinary ? _benchName : _pullName;
+      final String expected = c.e1rmKg == null ? '—' : text(c.e1rmKg!);
+      void weighIn() {
+        if (c.bodyweightKg != null) {
+          _weighIn(DateTime(2026, 1, 1), c.bodyweightKg!);
+        } else {
+          _weighIn(_day.add(const Duration(days: 1)), 80); // too late to use
+        }
+      }
+
+      testWidgets('$c: saved, collapsed and expanded',
+          (WidgetTester tester) async {
+        weighIn();
+        await pumpPanel(tester, id: id, name: name, completed: [
+          <String, dynamic>{
+            'exerciseId': id,
+            'name': name,
+            'sets': <Map<String, dynamic>>[c.set],
+          },
+        ]);
+        final String stored = text((c.set['weight'] as num).toDouble());
+        expect(cell(tester, id), expected);
+        expect(shown(tester), contains(stored), reason: 'as it was saved');
+        await expand(tester);
+        expect(cell(tester, id), expected);
+        expect(shown(tester), contains(stored));
+      });
+
+      if (!c.canBeTyped) continue;
+      testWidgets('$c: typed, collapsed and expanded',
+          (WidgetTester tester) async {
+        weighIn();
+        await pumpPanel(tester, id: id, name: name);
+        final String typed = text((c.set['weight'] as num).toDouble());
+        void expectTyped() {
+          for (final (int i, String value) in <(int, String)>[
+            (0, typed),
+            (1, '1'),
+            (2, '0'),
+          ]) {
+            expect(
+                tester
+                    .widget<TextField>(find.byType(TextField).at(i))
+                    .controller!
+                    .text,
+                value,
+                reason: 'what was typed never changes');
+          }
+        }
+
+        await tester.enterText(find.byType(TextField).at(0), typed);
+        await tester.enterText(find.byType(TextField).at(1), '1');
+        await tester.enterText(find.byType(TextField).at(2), '0');
+        await tester.pump();
+        expect(cell(tester, id), expected);
+        expectTyped();
+        await expand(tester);
+        expect(cell(tester, id), expected);
+        expectTyped();
+      });
+    }
+
+    testWidgets('matches the chosen best set, whichever screen saved each one',
+        (WidgetTester tester) async {
+      _weighIn(DateTime(2026, 1, 1), 80);
+      final List<Map<String, dynamic>> sets = <Map<String, dynamic>>[
+        _oldSet(95, 1), // the largest number, but not the heaviest load
+        _wes2Set(1, 0, 1),
+        _wes2Set(2, 20, 1),
+      ];
+      await pumpPanel(tester,
+          id: _pullId,
+          name: _pullName,
+          setCount: 3,
+          completed: <Map<String, dynamic>>[
+            <String, dynamic>{
+              'exerciseId': _pullId, 'name': _pullName, 'sets': sets,
+            },
+          ]);
+      expect(_top(sets), 2);
+      expect(cell(tester, _pullId, 2), '100');
+      expect(shown(tester), contains('20'));
+      expect(shown(tester), isNot(contains('95')));
+      await expand(tester);
+      expect(<String>[for (int i = 0; i < 3; i++) cell(tester, _pullId, i)],
+          <String>['95', '80', '100']);
+    });
+
+    testWidgets('of a suggestion uses its total load',
+        (WidgetTester tester) async {
+      _weighIn(DateTime(2026, 1, 1), 80);
+      _history(_pullId, _pullName,
+          <Map<String, dynamic>>[_wes2Set(0, 20, 5)]);
+      await pumpPanel(tester, id: _pullId, name: _pullName);
+      String hint(int i) => tester
+          .widget<TextField>(find.byType(TextField).at(i))
+          .decoration!
+          .hintText!;
+      final double added = double.parse(hint(0));
+      expect(added, inInclusiveRange(15, 30), reason: 'the added load');
+      expect(hint(2), '0');
+      final double e1rm = E1rmFormula.goodlift
+          .estimate(80 + added, double.parse(hint(1)), 0)!;
+      expect(double.parse(cell(tester, _pullId)), closeTo(e1rm, 0.01));
+    });
+
+    // Old totals give a target, but not the bodyweight to turn it into an added
+    // load. It used to assume 80 kg.
+    testWidgets('with no weigh-in, nothing is worked out from a guess',
+        (WidgetTester tester) async {
+      _history(_pullId, _pullName, <Map<String, dynamic>>[_oldSet(100, 5)]);
+      expect(
+          PeriodizationModelUtils.resolveTopSetHistory(
+            exerciseId: _pullId,
+            exerciseName: _pullName,
+            asOfDate: _day,
+          ).single['weight'],
+          100,
+          reason: 'there is a target');
+      String hint(int i) =>
+          tester
+              .widget<TextField>(find.byType(TextField).at(i))
+              .decoration!
+              .hintText ??
+          '';
+
+      _weighIn(DateTime(2026, 1, 1), 80);
+      await pumpPanel(tester, id: _pullId, name: _pullName, setCount: 2);
+      expect(double.parse(hint(0)), greaterThan(0), reason: 'with a weigh-in');
+      final String plannedReps = hint(1);
+      await tester.enterText(find.byType(TextField).first, '0');
+      await tester.pump();
+      expect(hint(1), isNot(plannedReps), reason: 'solved for +0 kg');
+
+      PeriodizationModelUtils.setBodyweightHistory(
+          uid: _uid, entries: const <Map<String, dynamic>>[]);
+      await pumpPanel(tester, id: _pullId, name: _pullName, setCount: 2);
+      expect(double.tryParse(hint(0)), isNull, reason: 'no weight');
+      expect((hint(1), hint(2)), (plannedReps, '0'),
+          reason: 'the plan still stands');
+      expect(cell(tester, _pullId), '');
+      await tester.enterText(find.byType(TextField).first, '20');
+      await tester.pump();
+      expect(hint(1), plannedReps, reason: 'not solved from a guess');
+      expect(cell(tester, _pullId), '—');
+      expect(
+          tester
+              .widget<TextField>(find.byType(TextField).first)
+              .controller!
+              .text,
+          '20');
+
+      // Nor on the sets after it.
+      await expand(tester);
+      final List<TextField> fields =
+          tester.widgetList<TextField>(find.byType(TextField)).toList();
+      expect(
+          fields.where((TextField f) =>
+              f.controller!.text.isEmpty &&
+              f.decoration!.hintText == plannedReps),
+          hasLength(2));
+      expect(cell(tester, _pullId, 1), '');
     });
   });
 

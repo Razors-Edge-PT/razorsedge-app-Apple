@@ -4,7 +4,9 @@ import 'units/exercise_unit_registry.dart';
 import 'units/weight_unit.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'exercise_type.dart';
 import 'periodization_model_utils.dart';
+import 'set_load.dart';
 import 'workout_model.dart';
 
 /// One exercise on a saved day, with its sets exactly as recorded.
@@ -14,6 +16,9 @@ class SummaryExercise {
   final String? id;
   final String name;
 
+  /// The saved catalogue type, if the first row has one.
+  final String? type;
+
   /// Tells apart cards with the same name. Null when no other card has it.
   final String? note;
   final int circuitIndex;
@@ -22,6 +27,7 @@ class SummaryExercise {
   const SummaryExercise({
     required this.id,
     required this.name,
+    this.type,
     required this.note,
     required this.circuitIndex,
     required this.sets,
@@ -46,6 +52,7 @@ List<SummaryExercise> summariseExercises(List<Map<String, dynamic>> rows) {
       () => SummaryExercise(
         id: id,
         name: name,
+        type: row['type']?.toString(),
         note: null,
         circuitIndex: circuit is num ? circuit.toInt() : 0,
         sets: <Map<String, dynamic>>[],
@@ -67,6 +74,7 @@ List<SummaryExercise> summariseExercises(List<Map<String, dynamic>> rows) {
           : SummaryExercise(
               id: e.id,
               name: e.name,
+              type: e.type,
               note: e.id == null
                   ? 'older entry'
                   : 'ID ${e.id!.substring(0, e.id!.length < 4 ? e.id!.length : 4)}',
@@ -92,11 +100,20 @@ class WorkoutSummaryScreen extends StatefulWidget {
   /// The athlete whose formulas and units are used.
   final String uid;
 
+  /// Gets the athlete's bodyweight in kg, recorded on or before this day, or
+  /// null when it isn't known. Only called for a bodyweight exercise.
+  final Future<double?> Function() bodyweight;
+
+  /// What to say about this record when it isn't its day's own one.
+  final String? note;
+
   const WorkoutSummaryScreen({
     super.key,
     required this.workoutName,
     required this.exercises,
     required this.uid,
+    required this.bodyweight,
+    this.note,
   });
 
   @override
@@ -120,6 +137,49 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
       summariseExercises(widget.exercises);
   final Set<int> _expandedCards = {};
 
+  double? _bodyweightKg;
+  bool _bodyweightAsked = false;
+
+  static bool _isBodyweight(SummaryExercise ex) =>
+      PeriodizationModelUtils.isBodyweightExercise(
+          id: ex.id, name: ex.name, type: ex.type);
+
+  static num? _numberOrNull(Object? v) =>
+      v is num ? v : (v is String ? num.tryParse(v.trim()) : null);
+
+  /// Whether a set of a bodyweight exercise was lifted. +0 kg counts.
+  static bool _lifted(Map<String, dynamic> s) => isRawSetPerformed(
+      weightKg: _numberOrNull(s['weight']),
+      reps: _numberOrNull(s['reps']),
+      isBodyweight: true);
+
+  /// A set's E1RM, from the same load that BB3 and the training history use.
+  /// Null when it can't be worked out.
+  double? _e1rmOf(SummaryExercise ex, E1rmFormula formula,
+      Map<String, dynamic> s) {
+    final bool isBodyweight = _isBodyweight(ex);
+    if (isBodyweight && !_lifted(s)) return null;
+    final double? load = comparedLoadKg(s, _number(s['weight']),
+        isBodyweight: isBodyweight, bodyweightKg: _bodyweightKg);
+    return load == null
+        ? null
+        : formula.estimate(load, _number(s['reps']), _number(s['rir']));
+  }
+
+  Future<void> _loadBodyweight() async {
+    double? kg;
+    try {
+      kg = await widget.bodyweight();
+    } catch (e) {
+      debugPrint('Bodyweight unavailable: $e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _bodyweightKg = kg;
+      _bodyweightAsked = true;
+    });
+  }
+
   @override
   void dispose() {
     ExerciseFormulaPreferences.shared.removeListener(_onUnitsChanged);
@@ -138,6 +198,8 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
     ExerciseFormulaPreferences.shared.watch(widget.uid);
     ExerciseFormulaPreferences.shared.addListener(_onUnitsChanged);
     ExerciseUnitRegistry.shared.addListener(_onUnitsChanged);
+    // ignore: discarded_futures
+    if (_exercises.any(_isBodyweight)) _loadBodyweight();
   }
 
   @override
@@ -146,15 +208,20 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
       appBar: AppBar(
         title: Text(widget.workoutName),
       ),
-      body: ListView.builder(
+      body: Column(children: [
+        if (widget.note != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: Text(widget.note!),
+          ),
+        Expanded(child: ListView.builder(
         itemCount: _exercises.length,
         itemBuilder: (context, i) {
           final ex = _exercises[i];
           final isExpanded = _expandedCards.contains(i);
           final sets = ex.sets;
           final formula = _formulaOf(ex);
-          double? e1rmOf(Map<String, dynamic> s) => formula.estimate(
-              _number(s['weight']), _number(s['reps']), _number(s['rir']));
+          double? e1rmOf(Map<String, dynamic> s) => _e1rmOf(ex, formula, s);
           Map<String, dynamic>? topSet;
           for (final s in sets) {
             final e1rm = e1rmOf(s);
@@ -189,6 +256,14 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
                       Text(
                         '${formatWeightKg(_number(topSet['weight']), _unitOf(ex))} × ${topSet['reps'] ?? '0'} @ RIR ${topSet['rir'] ?? '0'}',
                         style: const TextStyle(fontSize: 13, color: Colors.white70),
+                      )
+                    else if (_bodyweightAsked &&
+                        _bodyweightKg == null &&
+                        _isBodyweight(ex) &&
+                        sets.any(_lifted))
+                      const Text(
+                        'Best set: — (bodyweight not known)',
+                        style: TextStyle(fontSize: 13, color: Colors.white70),
                       ),
 
                     if (isExpanded) ...[
@@ -228,7 +303,8 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
           );
 
         },
-      ),
+      )),
+      ]),
     );
   }
 }

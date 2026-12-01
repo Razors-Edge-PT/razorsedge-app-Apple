@@ -6,6 +6,8 @@
 //  * Each bodyweight set uses the bodyweight recorded on or before its own day,
 //    however long ago that was.
 //  * Top Sets and Analytics agree about which rows belong to an exercise.
+//  * What this device has saved is shown while it is offline, but is never
+//    treated as the whole history (CR10).
 
 import 'dart:async';
 
@@ -38,7 +40,29 @@ const String _chinName = 'Chin-Up';
 class _Reads {
   Future<void> Function(String path, int nth)? before;
   final Map<String, int> calls = <String, int>{};
+
+  /// Documents that came from the server.
   final Map<String, int> documents = <String, int>{};
+
+  /// With no connection, a normal read uses what this device has saved, which
+  /// is whatever [saved] accepts. The fake has no separate cache.
+  bool offline = false;
+  bool Function(String path, String id) saved = (_, __) => true;
+}
+
+class _SavedResult extends Fake implements QuerySnapshot<Map<String, dynamic>> {
+  _SavedResult(this.docs);
+  @override
+  final List<QueryDocumentSnapshot<Map<String, dynamic>>> docs;
+  @override
+  int get size => docs.length;
+  @override
+  SnapshotMetadata get metadata => _SavedMetadata();
+}
+
+class _SavedMetadata extends Fake implements SnapshotMetadata {
+  @override
+  bool get isFromCache => true;
 }
 
 // ignore: subtype_of_sealed_class
@@ -66,13 +90,17 @@ class _HookedDoc extends Fake implements DocumentReference<Map<String, dynamic>>
 // ignore: subtype_of_sealed_class
 class _HookedQuery extends Fake
     implements CollectionReference<Map<String, dynamic>> {
-  _HookedQuery(this.inner, this.reads, this.name);
+  _HookedQuery(this.inner, this.reads, this.name, [this.max]);
   final Query<Map<String, dynamic>> inner;
+
+  /// Applied after the order and the cursor, as Firestore does, however the
+  /// query was written. The fake would apply it at once.
+  final int? max;
   final _Reads reads;
   final String name;
 
   Query<Map<String, dynamic>> _next(Query<Map<String, dynamic>> q) =>
-      _HookedQuery(q, reads, name);
+      _HookedQuery(q, reads, name, max);
 
   @override
   DocumentReference<Map<String, dynamic>> doc([String? path]) => _HookedDoc(
@@ -83,7 +111,8 @@ class _HookedQuery extends Fake
       _next(inner.orderBy(field, descending: descending));
 
   @override
-  Query<Map<String, dynamic>> limit(int limit) => _next(inner.limit(limit));
+  Query<Map<String, dynamic>> limit(int limit) =>
+      _HookedQuery(inner, reads, name, limit);
 
   @override
   Query<Map<String, dynamic>> startAfterDocument(
@@ -94,7 +123,16 @@ class _HookedQuery extends Fake
   Future<QuerySnapshot<Map<String, dynamic>>> get([GetOptions? options]) async {
     final int nth = reads.calls.update(name, (n) => n + 1, ifAbsent: () => 1);
     await reads.before?.call(name, nth);
-    final snap = await inner.get();
+    final Source source = options?.source ?? Source.serverAndCache;
+    if (source == Source.cache || reads.offline) {
+      if (source == Source.server) {
+        throw FirebaseException(plugin: 'cloud_firestore', code: 'unavailable');
+      }
+      final saved =
+          (await inner.get()).docs.where((d) => reads.saved(name, d.id));
+      return _SavedResult((max == null ? saved : saved.take(max!)).toList());
+    }
+    final snap = await (max == null ? inner : inner.limit(max!)).get();
     reads.documents
         .update(name, (n) => n + snap.size, ifAbsent: () => snap.size);
     return snap;
@@ -184,11 +222,31 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  /// Chooses a sort in the real menu, and checks that it was chosen. A spinner
+  /// may be running, so this can't wait for everything to settle.
   Future<void> sortBy(WidgetTester tester, String label) async {
+    String sort() =>
+        (tester.state(find.byType(TopSetsScreen)) as dynamic).sortOption
+            as String;
+    final String wanted = label == 'Sort by Date' ? 'date' : 'e1rm';
+    expect(sort(), isNot(wanted), reason: 'it must change');
+    Future<void> until(bool Function() done, String what) async {
+      for (int i = 0; i < 40 && !done(); i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(done(), isTrue, reason: what);
+    }
+
+    final Finder option = find.widgetWithText(PopupMenuItem<String>, label);
     await tester.tap(find.text('Sort'));
-    await tester.pump(const Duration(seconds: 1));
-    await tester.tap(find.text(label));
-    await tester.pump(const Duration(seconds: 1));
+    // It can be tapped before it has finished opening, so wait for both.
+    await until(() => option.hitTestable().evaluate().isNotEmpty,
+        '"$label" can be chosen');
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(option);
+    await until(() => option.evaluate().isEmpty, 'the menu has closed');
+    expect(sort(), wanted, reason: 'the sort has changed');
+    await tester.pump();
   }
 
   Finder tile(DateTime day) =>
@@ -382,7 +440,10 @@ void main() {
           pickBodyweightAsOf(all, bodyweightDateKeyOf(day))?.weightKg;
 
       for (final int pageSize in <int>[1, 2, 5, 50, 1000]) {
-        final history = WeighInHistory(weights, pageSize: pageSize);
+        final history = WeighInHistory(
+            _HookedDb(inner, reads)
+                .collection('users').doc('a').collection('weights'),
+            pageSize: pageSize);
         for (final int day in <int>[0, 3, 40, 41, 100, 159, 170]) {
           await history.loadBackTo(daysBefore(day));
           for (int i = 0; i <= day; i++) {
@@ -518,6 +579,291 @@ void main() {
       expect(reads.calls['a/weights'], isNull);
       expect(find.textContaining('Partial'), findsNothing);
     });
+  });
+
+  // ── CR10: what this device has saved is never the whole history ──────────
+
+  group('an incomplete offline cache', () {
+    // Saved with gaps: near the top, where the winner is, and at the end. It
+    // is tried both shorter and longer than one page of 50.
+    for (final (int kept, String size) in <(int, String)>[
+      (45, 'shorter than a page'),
+      (100, 'longer than a page'),
+    ]) {
+      testWidgets('($size) is partial. Reconnecting finds what it missed, and '
+          'repeats nothing', (WidgetTester tester) async {
+        await fill('a', 130);
+        final DateTime winner = daysBefore(15);
+        final DateTime second = daysBefore(125);
+        await log('a', winner, [_row(_bench, _benchName, 200, 3)]);
+        await log('a', second, [_row(_bench, _benchName, 150, 3)]);
+        final Set<String> saved = <String>{
+          for (int i = 0; i < kept + 10; i++)
+            if (i < 10 || i >= 20) key(daysBefore(i)),
+        };
+        expect(saved, hasLength(kept));
+        reads
+          ..offline = true
+          ..saved = (_, String id) => saved.contains(id);
+
+        await show(tester, screen());
+        void expectSaved() {
+          expect(find.byType(TopSetWorkoutTile), findsNWidgets(kept));
+          for (final String id in saved) {
+            expect(find.byKey(ValueKey<String>('top-set-workout-$id')),
+                findsOneWidget);
+          }
+        }
+
+        expectSaved();
+        expect(find.text('some workouts could not be loaded.'), findsOneWidget,
+            reason: 'in date order too');
+        await sortBy(tester, 'Sort by Top E1RM');
+        await tester.pumpAndSettle();
+        const String partial =
+            'Partial ranking: some workouts could not be loaded.';
+        expect(find.text(partial), findsOneWidget);
+        expectSaved();
+
+        // Still offline. The same workouts, and nothing twice.
+        for (final String button in <String>['Retry', 'Load more']) {
+          await tester.tap(find.text(button));
+          await tester.pumpAndSettle();
+          expect(find.text(partial), findsOneWidget);
+          expectSaved();
+        }
+        expect(reads.documents['a/workouts'], isNull);
+
+        reads.offline = false;
+        await tester.tap(find.text('Retry'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Partial'), findsNothing);
+        expect(find.textContaining('could not be loaded'), findsNothing);
+        expect(find.byType(TopSetWorkoutTile), findsNWidgets(130));
+        for (int i = 0; i < 130; i++) {
+          expect(tile(daysBefore(i)), findsOneWidget);
+        }
+        expect(tester.getTopLeft(tile(winner)).dy,
+            lessThan(tester.getTopLeft(tile(second)).dy));
+        expect(tester.getTopLeft(tile(second)).dy,
+            lessThan(tester.getTopLeft(tile(newest)).dy));
+        expect(reads.documents['a/workouts'], 130,
+            reason: 'the server sent each one once');
+      });
+    }
+
+    testWidgets('after a page from the server continues from that page',
+        (WidgetTester tester) async {
+      await fill('a', 130);
+      final DateTime winner = daysBefore(70);
+      await log('a', winner, [_row(_bench, _benchName, 200, 3)]);
+      await show(tester, screen());
+      expect(reads.documents['a/workouts'], 50);
+
+      // The connection drops. Of the second page, only its end is saved.
+      reads
+        ..offline = true
+        ..saved = (_, String id) => id.compareTo(key(daysBefore(90))) <= 0;
+      await sortBy(tester, 'Sort by Top E1RM');
+      await tester.pumpAndSettle();
+      expect(find.text('Partial ranking: some workouts could not be loaded.'),
+          findsOneWidget);
+      expect(find.byType(TopSetWorkoutTile), findsNWidgets(50 + 40));
+      expect(tile(winner), findsNothing);
+
+      reads.offline = false;
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Partial'), findsNothing);
+      expect(find.byType(TopSetWorkoutTile), findsNWidgets(130));
+      expect(tester.getTopLeft(tile(winner)).dy,
+          lessThan(tester.getTopLeft(tile(newest)).dy));
+      expect(reads.documents['a/workouts'], 130);
+    });
+
+    testWidgets('that is empty is never shown as no workouts',
+        (WidgetTester tester) async {
+      await fill('a', 3);
+      reads
+        ..offline = true
+        ..saved = (_, __) => false;
+      await show(tester, screen());
+      expect(find.text('No previous workouts found.'), findsNothing);
+      expect(find.text('some workouts could not be loaded.'), findsOneWidget);
+      reads.offline = false;
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TopSetWorkoutTile), findsNWidgets(3));
+      expect(find.textContaining('could not be loaded'), findsNothing);
+    });
+
+    testWidgets('without the winner or its weigh-in ends with the right winner',
+        (WidgetTester tester) async {
+      final DateTime winner = daysBefore(70);
+      final DateTime lighter = daysBefore(60);
+      final Map<DateTime, int> added = <DateTime, int>{
+        for (int i = 0; i < 59; i++) daysBefore(i): 0,
+        lighter: 20,
+        winner: 20,
+      };
+      for (final MapEntry<DateTime, int> d in added.entries) {
+        await log('a', d.key, [chin(d.value, d.key == winner ? 8 : 5)]);
+      }
+      final weights = inner.collection('users').doc('a').collection('weights');
+      Future<void> weighAs(String id, DateTime at, num kg) => weights
+          .doc(id)
+          .set(<String, dynamic>{
+            'weight': kg, 'unit': 'kg', 'timestamp': Timestamp.fromDate(at),
+          });
+      await weighAs('old', daysBefore(100), 60);
+      await weighAs('anchor', daysBefore(65), 100); // for [lighter]
+      await weighAs('first', daysBefore(71), 90); // for [winner]
+      String label(DateTime day, double bw) {
+        final double e1rm = topSetBodyweightMetrics(
+          SetDetails(
+              weight: added[day]!.toDouble(),
+              reps: day == winner ? 8 : 5,
+              rir: 0,
+              setIndex: 0),
+          bw,
+        ).addedE1rmKg!;
+        return 'E1RM: ${formatSignedTopSetWeightKg(e1rm, ExerciseWeightUnit.kg)}';
+      }
+
+      // This device has neither the winner nor the right weigh-ins.
+      reads
+        ..offline = true
+        ..saved = (String path, String id) =>
+            path == 'a/weights' ? id == 'old' : id != key(winner);
+      await show(tester, screen(id: _chin, name: _chinName));
+      await sortBy(tester, 'Sort by Top E1RM');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Partial ranking'), findsOneWidget);
+      expect(tile(winner), findsNothing);
+      expect(
+          find.descendant(of: tile(lighter), matching: _rich(label(lighter, 60))),
+          findsOneWidget,
+          reason: 'provisional, at the only weigh-in this device has');
+      expect(_rich('BW not recorded'), findsNothing);
+
+      // Only the weigh-ins still can't be reached. It is still partial.
+      reads
+        ..offline = false
+        ..before = (String path, _) async {
+          if (path == 'a/weights') throw Exception('offline');
+        };
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(find.text('Partial ranking: some weigh-ins could not be loaded.'),
+          findsOneWidget);
+
+      reads.before = null;
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Partial'), findsNothing);
+      expect(find.byType(TopSetWorkoutTile), findsNWidgets(added.length));
+      for (final (DateTime day, double bw) in <(DateTime, double)>[
+        (winner, 90),
+        (lighter, 100),
+      ]) {
+        expect(
+            find.descendant(of: tile(day), matching: _rich(label(day, bw))),
+            findsOneWidget);
+      }
+      expect(tester.getTopLeft(tile(winner)).dy,
+          lessThan(tester.getTopLeft(tile(lighter)).dy));
+      expect(reads.documents['a/workouts'], added.length);
+      expect(reads.documents['a/weights'], 3);
+    });
+
+    test('of weigh-ins never answers for certain, and nothing is skipped',
+        () async {
+      for (int i = 0; i < 120; i++) {
+        await inner.collection('users').doc('a').collection('weights')
+            .doc('w${'$i'.padLeft(3, '0')}')
+            .set(<String, dynamic>{
+          'weight': 60 + i,
+          'unit': 'kg',
+          'timestamp': Timestamp.fromDate(daysBefore(i)),
+        });
+      }
+      int dayOf(String id) => int.parse(id.substring(1));
+      // Shorter than a page, longer than a page, and empty.
+      for (final bool Function(int day) saved in <bool Function(int)>[
+        (int day) => day % 10 == 5,
+        (int day) => day % 3 != 0,
+        (int day) => false,
+      ]) {
+        for (final bool pageFirst in <bool>[false, true]) {
+          reads
+            ..documents.clear()
+            ..offline = false
+            ..saved = (_, String id) => saved(dayOf(id));
+          final history = WeighInHistory(
+              _HookedDb(inner, reads)
+                  .collection('users').doc('a').collection('weights'),
+              pageSize: 20);
+          if (pageFirst) await history.loadBackTo(daysBefore(5));
+          final int confirmed = history.documentsRead;
+          expect(confirmed, pageFirst ? 20 : 0);
+
+          reads.offline = true;
+          for (int attempt = 0; attempt < 2; attempt++) {
+            await expectLater(
+                history.loadBackTo(daysBefore(119)), throwsStateError);
+            expect(history.documentsRead, confirmed);
+            for (int day = 0; day < 120; day++) {
+              final answer = history.on(daysBefore(day));
+              if (day < confirmed - 1) {
+                expect(answer, (kg: 60.0 + day, known: true));
+                continue;
+              }
+              double? best;
+              for (int older = day; older < 120 && best == null; older++) {
+                if (older < confirmed || saved(older)) best = 60.0 + older;
+              }
+              expect(answer, (kg: best, known: false), reason: 'day $day');
+            }
+          }
+
+          reads.offline = false;
+          await history.loadBackTo(daysBefore(500));
+          for (int day = 0; day < 120; day++) {
+            expect(history.on(daysBefore(day)), (kg: 60.0 + day, known: true));
+          }
+          expect(history.on(daysBefore(500)), (kg: null, known: true));
+          expect(history.documentsRead, 120);
+          expect(reads.documents['a/weights'], 120,
+              reason: 'the server sent each one once');
+        }
+      }
+    });
+  });
+
+  testWidgets('leaving during a weigh-in page reads no more of them',
+      (WidgetTester tester) async {
+    for (int i = 0; i < 900; i++) {
+      await weigh('a', daysBefore(i), 80);
+    }
+    await log('a', daysBefore(880), [chin(10, 5)]); // needs all five pages
+    await fill('b', 1);
+    for (final bool close in <bool>[false, true]) {
+      reads.calls.clear();
+      final Completer<void> second = Completer<void>();
+      reads.before = (String path, int nth) async {
+        if (path == 'a/weights' && nth == 2) await second.future;
+      };
+      await show(tester, screen(id: _chin, name: _chinName));
+      expect(reads.calls['a/weights'], 2);
+      await tester.pumpWidget(close ? const SizedBox() : screen(uid: 'b'));
+      await tester.pump();
+      second.complete();
+      await tester.pumpAndSettle();
+      expect(reads.calls['a/weights'], 2,
+          reason: close ? 'closed' : 'another athlete');
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    }
   });
 
   // ── N04: the same identity rules as Analytics ────────────────────────────

@@ -168,6 +168,12 @@ class ExerciseFormulaPreferences extends ChangeNotifier {
   Future<void>? _loading;
   Future<void> _logWrites = Future<void>.value();
 
+  /// Who was signed in when each athlete's LATEST result arrived, if that
+  /// result was confirmed. It can arrive before the log of earlier changes has
+  /// been read, and there may never be another (see [resume]). A cached or
+  /// unsent result removes it, because it is not the server's answer.
+  final Map<String, String?> _confirmedFor = <String, String?>{};
+
   final Map<String, Map<String, E1rmFormula>> _values =
       <String, Map<String, E1rmFormula>>{};
   final Map<String, int> _revision = <String, int>{};
@@ -215,7 +221,12 @@ class ExerciseFormulaPreferences extends ChangeNotifier {
     final Completer<void> first = _firstResult[uid] = Completer<void>();
     _subscriptions[uid] = stream.listen((FormulaSnapshot snapshot) {
       _apply(uid, _parse(snapshot.data));
-      if (snapshot.confirmed) _settleRestored(uid);
+      if (snapshot.confirmed) {
+        _confirmedFor[uid] = _actor;
+        _settleRestored(uid);
+      } else {
+        _confirmedFor.remove(uid);
+      }
       if (!first.isCompleted) first.complete();
     }, onError: (Object error) {
       // Signed out, or access was removed. What this device can no longer read
@@ -223,6 +234,7 @@ class ExerciseFormulaPreferences extends ChangeNotifier {
       debugPrint('Exercise formula preferences unavailable: $error');
       // ignore: discarded_futures
       _subscriptions.remove(uid)?.cancel();
+      _confirmedFor.remove(uid);
       _apply(uid, const <String, E1rmFormula>{});
       if (isPermissionDenied(error)) _refuseRestored(uid);
       if (!first.isCompleted) first.complete();
@@ -356,7 +368,11 @@ class ExerciseFormulaPreferences extends ChangeNotifier {
     if (_disposed) return;
     final String? actor = _actor;
     for (final FormulaChange c in _restored.toList()) {
-      if (c.actor == actor) watch(c.uid);
+      if (c.actor != actor) continue;
+      watch(c.uid);
+      // An open screen may already be watching this athlete, and may have
+      // received the server's answer while the log was still being read.
+      if (_confirmedFor[c.uid] == actor) _settleRestored(c.uid);
     }
   }
 

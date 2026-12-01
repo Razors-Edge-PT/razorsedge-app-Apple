@@ -115,15 +115,24 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
   final int _pageSize = 50;
   final ScrollController _scrollController = ScrollController();
 
-  /// Every workout loaded so far, as stored. [_workouts] comes from these.
+  /// Every workout the server has sent so far, as stored.
   final List<RawWorkoutDoc> _docs = [];
+
+  /// Older workouts saved on this device, shown while the server can't be
+  /// reached. Any of them may be missing, so [_lastDoc] never moves past them
+  /// and they never end the history. The server's next page replaces them.
+  List<RawWorkoutDoc> _savedDocs = const [];
+
+  /// [_workouts] comes from these.
+  List<RawWorkoutDoc> get _allDocs => [..._docs, ..._savedDocs];
   List<Workout> _workouts = [];             // only this exercise's rows
   DocumentSnapshot? _lastDoc;               // pagination anchor
   bool _isInitialLoading = true;
   bool _isLoadingMore = false;
   bool _hasMore = true;
 
-  /// The last page failed. Retrying continues from [_lastDoc].
+  /// The last page failed, or came from this device and not the server.
+  /// Retrying continues from [_lastDoc].
   bool _pageFailed = false;
 
   late WeighInHistory _weighIns;
@@ -144,6 +153,9 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
   E1rmFormula get _formula => _analysisFormula ??
       PeriodizationModelUtils.formulaFor(widget.exerciseId, widget.exerciseName, uid: userId);
   String _sortOption = 'date';
+
+  @visibleForTesting
+  String get sortOption => _sortOption;
   int? _selectedRepTarget;
 
   /// Fixed for each session, so one athlete's results never mix with another's.
@@ -157,10 +169,11 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
   /// the same matching as Analytics. A new page can change which name-only
   /// rows belong to it, so every row is checked again.
   void _selectRows() {
+    final List<RawWorkoutDoc> docs = _allDocs;
     final target = exerciseHistoryTarget(
       resolveExerciseSelection(
         deriveExerciseHistoryOptions(
-          docs: _docs,
+          docs: docs,
           catalogNameById: _catalogNameById,
           customIds: _customIds,
         ),
@@ -171,7 +184,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
       name: widget.exerciseName,
     );
     _workouts = [
-      for (final doc in _docs)
+      for (final doc in docs)
         Workout(name: 'Workout', date: doc.date, exercises: [
           for (final row in doc.exercises)
             if (row['sets'] is List &&
@@ -224,6 +237,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
       return;
     }
     _analysisFormula = null;
+    _weighIns.close();
     _start();
   }
 
@@ -233,6 +247,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
     userId =
         widget.athleteUid ?? UserContext.of(context, listen: false).currentUid;
     _docs.clear();
+    _savedDocs = const [];
     _workouts = [];
     _lastDoc = null;
     _pageLoad = null;
@@ -256,7 +271,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
   /// only when it could change which rows match, because it reads every
   /// exercise.
   Future<void> _loadCatalogueIfNeeded() async {
-    if (_catalogueRequested || !historyNeedsCatalogue(_docs)) return;
+    if (_catalogueRequested || !historyNeedsCatalogue(_allDocs)) return;
     _catalogueRequested = true;
     final int session = _session;
     try {
@@ -314,6 +329,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
 
   @override
   void dispose() {
+    _weighIns.close();
     ExerciseFormulaPreferences.shared.removeListener(_sortWorkouts);
     ExerciseUnitRegistry.shared.removeListener(_onUnitsChanged);
     _scrollController.removeListener(_onScroll);
@@ -382,21 +398,36 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
           .collection('workouts')
           .orderBy('date', descending: true);
       if (_lastDoc != null) query = query.startAfterDocument(_lastDoc!);
-      final docs = (await query.limit(_pageSize).get()).docs;
+      final page = await query.limit(_pageSize).get();
 
       if (!mounted || session != _session) return;
-      _docs.addAll(docs
-          .map((d) => rawWorkoutDocOf(d.id, d.data()))
-          .whereType<RawWorkoutDoc>());
-      _lastDoc = docs.isNotEmpty ? docs.last : _lastDoc;
-      _hasMore = docs.length == _pageSize;
+      List<RawWorkoutDoc> raw(QuerySnapshot<Map<String, dynamic>> result) =>
+          result.docs
+              .map((d) => rawWorkoutDocOf(d.id, d.data()))
+              .whereType<RawWorkoutDoc>()
+              .toList();
+      final docs = page.docs;
+      if (page.metadata.isFromCache) {
+        // A full page means that this device may have more.
+        final saved = docs.length < _pageSize
+            ? page
+            : await query.get(const GetOptions(source: Source.cache));
+        if (!mounted || session != _session) return;
+        _savedDocs = raw(saved);
+        _pageFailed = true;
+      } else {
+        _docs.addAll(raw(page));
+        _savedDocs = const [];
+        _lastDoc = docs.isNotEmpty ? docs.last : _lastDoc;
+        _hasMore = docs.length == _pageSize;
+      }
       _isInitialLoading = false;
       _isLoadingMore = false;
       _selectRows();
       _sortWorkouts();
       // ignore: discarded_futures
       _loadCatalogueIfNeeded();
-      print('📊 [TopSets] Loaded +${docs.length}. Total=${_docs.length}');
+      print('📊 [TopSets] Loaded +${docs.length}. Total=${_allDocs.length}');
     } catch (e) {
       if (!mounted || session != _session) return;
       print('❌ [TopSets] Error loading workouts: $e');
@@ -480,7 +511,8 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
 
 // Trigger load-more when near the end of the list
   void _onScroll() {
-    if (!_hasMore || _isLoadingMore) return;
+    // Saved workouts are all shown already. Only Retry or "Load more" asks again.
+    if (!_hasMore || _isLoadingMore || _savedDocs.isNotEmpty) return;
     if (!_scrollController.hasClients) return;
 
     final threshold = 200.0; // px from bottom to trigger pagination

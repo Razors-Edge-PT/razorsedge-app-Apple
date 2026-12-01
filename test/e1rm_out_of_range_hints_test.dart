@@ -361,8 +361,12 @@ void main() {
         final Map<String, dynamic> two = _settings(_calfId, '8 x 3', rir: '2');
 
         final BB3SetHint bb3 = _bb3(_calfId, _calfName, zero);
-        expect((bb3.repsDisplay, bb3.rirDisplay, bb3.rirValue), ('8', '0', 0));
-        expect(bb3.weightKg, greaterThan(_bb3(_calfId, _calfName, two).weightKg!),
+        expect((bb3.repsDisplay, bb3.rirDisplay, bb3.rirValue), ('7', '0', 0.0));
+        final BB3SetHint atTwo = _bb3(_calfId, _calfName, two);
+        expect((atTwo.repsDisplay, atTwo.rirDisplay, atTwo.rirValue),
+            ('7', '2', 2.0));
+        // The reps alone can't tell them apart, so the weight must.
+        expect(bb3.weightKg, greaterThan(atTwo.weightKg!),
             reason: 'nothing is left in reserve, so more can be lifted');
 
         // WES2 agrees, on every set.

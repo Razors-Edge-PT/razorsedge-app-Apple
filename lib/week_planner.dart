@@ -2056,6 +2056,11 @@ class _WeekPlannerState extends State<WeekPlanner> {
                                   MaterialPageRoute(
                                     builder: (context) => WorkoutSummaryScreen(
                                       uid: user.uid,
+                                      bodyweight: () async =>
+                                          PeriodizationModelUtils
+                                              .recordedBodyweightKgOnOrBefore(
+                                                  uid: user.uid,
+                                                  asOf: workoutDate),
                                       workoutName: formattedWorkoutName,
                                       exercises:
                                           List<Map<String, dynamic>>.from(

@@ -1,9 +1,9 @@
-import 'bodyweight_load.dart';
 import 'e1rm.dart';
 import 'exercise_type.dart';
 import 'periodization_model_utils.dart';
 import 'progression_engine.dart';
 import 'bb3_planned_exercise_service.dart';
+import 'set_load.dart';
 
 // ─── BB3HintService ──────────────────────────────────────────────────────────
 //
@@ -374,17 +374,9 @@ class BB3HintService {
       final double reps = r!.toDouble();
       final double rir = s['rir'] is num ? (s['rir'] as num).toDouble() : 0.0;
       if (!formula.supports(reps, rir)) continue;
-      double weight = stored!.toDouble();
-      if (isBw) {
-        final double? total = totalLoadKg(
-          basis: BodyweightLoadBasis.ofSetMap(s),
-          storedKg: weight,
-          typedAddedKg: typedAddedKgOf(s),
-          bodyweightKg: bodyweight,
-        );
-        if (total == null || total <= 0) continue;
-        weight = total;
-      }
+      final double? weight = comparedLoadKg(s, stored!.toDouble(),
+          isBodyweight: isBw, bodyweightKg: bodyweight);
+      if (weight == null) continue;
       if (top == null ||
           PeriodizationModelUtils.beatsTopSet(
             formula: formula,
@@ -402,6 +394,39 @@ class BB3HintService {
       }
     }
     return top;
+  }
+
+  /// One set's E1RM in kg, from the same load that [topSetIndex] compares. On a
+  /// bodyweight exercise, that is the E1RM of the TOTAL load.
+  ///
+  /// 0 means there is nothing to score. Null means that it needs a bodyweight,
+  /// and none was recorded on or before [date].
+  static double? setE1rmKg({
+    required String? uid,
+    required String exerciseId,
+    String? exerciseName,
+    String? exerciseType,
+    required DateTime date,
+    required Map<dynamic, dynamic> set,
+  }) {
+    final bool isBw = PeriodizationModelUtils.isBodyweightExercise(
+        id: exerciseId, name: exerciseName, type: exerciseType);
+    final num? stored = set['weight'] is num ? set['weight'] as num : null;
+    final num? reps = set['reps'] is num ? set['reps'] as num : null;
+    if (!isRawSetPerformed(weightKg: stored, reps: reps, isBodyweight: isBw)) {
+      return 0;
+    }
+    final double? load = comparedLoadKg(set, stored!.toDouble(),
+        isBodyweight: isBw,
+        bodyweightKg: isBw && uid != null
+            ? PeriodizationModelUtils.recordedBodyweightKgOnOrBefore(
+                uid: uid, asOf: date)
+            : null);
+    if (load == null) return null;
+    return PeriodizationModelUtils.calculateE1RM(load, reps!.toDouble(),
+        set['rir'] is num ? (set['rir'] as num).toDouble() : 0.0,
+        formula: PeriodizationModelUtils.formulaFor(exerciseId, exerciseName,
+            uid: uid));
   }
 
   /// The best completed set of an exercise on [date] as it was stored, or null

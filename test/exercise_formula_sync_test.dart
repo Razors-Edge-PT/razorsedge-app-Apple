@@ -16,8 +16,12 @@ class _Log extends FormulaChangeLog {
   String? json;
   bool broken = false;
 
+  /// Holds back [read] until it completes.
+  Completer<void>? gate;
+
   @override
   Future<String?> read() async {
+    await gate?.future;
     if (broken) throw StateError('storage');
     return json;
   }
@@ -235,6 +239,115 @@ void main() {
       expect(prefs.isQueued('amy', 'bench'), isTrue);
     });
 
+    // An open screen is already watching the athlete, and the server's answer
+    // arrives before the log has been read. There is never another result.
+    group('and the answer comes before the log is read', () {
+      Future<(ExerciseFormulaPreferences, _Log, Future<void>)> openScreen({
+        String actor = 'amy',
+      }) async {
+        final _Log log = await offlineChange(E1rmFormula.epley, actor: actor);
+        log.gate = Completer<void>();
+        results.clear();
+        final ExerciseFormulaPreferences prefs = start(log);
+        prefs.watch('amy'); // the screen
+        return (prefs, log, prefs.resume());
+      }
+
+      Future<void> readLog(_Log log, Future<void> resumed) async {
+        log.gate!.complete();
+        await resumed;
+        await settle();
+      }
+
+      test('an accepted change is settled, once and with no notice', () async {
+        final (prefs, log, resumed) = await openScreen();
+        results['amy']!.add((data: _doc('bench', 'epley'), confirmed: true));
+        await settle();
+        int announced = 0;
+        prefs.syncChanges.addListener(() => announced++);
+        await readLog(log, resumed);
+        expect(prefs.isQueued('amy', 'bench'), isFalse);
+        expect(prefs.takeRefusal(), isNull);
+        expect(log.json, isNull, reason: 'nothing is left behind');
+        expect(announced, greaterThan(0), reason: 'the screens are told');
+        announced = 0;
+        await prefs.resume();
+        await settle();
+        expect(announced, 0, reason: 'it is settled only once');
+      });
+
+      test('a refused change is reported once, with the old choice back',
+          () async {
+        final (prefs, log, resumed) = await openScreen();
+        results['amy']!.add((data: _doc('bench', 'wathen'), confirmed: true));
+        await settle();
+        await readLog(log, resumed);
+        expect(prefs.isQueued('amy', 'bench'), isFalse);
+        expect(prefs.forExercise('amy', 'bench'), E1rmFormula.wathen);
+        expect(prefs.takeRefusal()!.formula, E1rmFormula.epley);
+        await prefs.resume();
+        expect(prefs.takeRefusal(), isNull);
+        await settle();
+        expect(log.json, isNull);
+      });
+
+      test('a cached or unsent result is never an answer', () async {
+        for (final bool confirmedFirst in <bool>[false, true]) {
+          final (prefs, log, resumed) = await openScreen();
+          if (confirmedFirst) {
+            results['amy']!
+                .add((data: _doc('bench', 'wathen'), confirmed: true));
+            await settle();
+          }
+          // Only the latest result counts, and this one is not confirmed.
+          results['amy']!.add((data: _doc('bench', 'epley'), confirmed: false));
+          await settle();
+          await readLog(log, resumed);
+          expect(prefs.isQueued('amy', 'bench'), isTrue,
+              reason: 'confirmed first: $confirmedFirst');
+          expect(prefs.takeRefusal(), isNull);
+          results['amy']!.add((data: _doc('bench', 'epley'), confirmed: true));
+          await settle();
+          expect(prefs.isQueued('amy', 'bench'), isFalse);
+          expect(prefs.takeRefusal(), isNull);
+        }
+      });
+
+      test("one person's answer never settles another person's change",
+          () async {
+        final (prefs, log, resumed) = await openScreen(actor: 'coach');
+        signedIn = 'amy';
+        results['amy']!.add((data: _doc('bench', 'wathen'), confirmed: true));
+        await settle();
+        signedIn = 'coach';
+        await readLog(log, resumed);
+        expect(prefs.isQueued('amy', 'bench'), isTrue);
+        expect(prefs.takeRefusal(), isNull);
+        results['amy']!.add((data: _doc('bench', 'epley'), confirmed: true));
+        await settle();
+        expect(prefs.isQueued('amy', 'bench'), isFalse);
+        expect(prefs.takeRefusal(), isNull);
+      });
+
+      test('an answer from before the connection failed no longer counts',
+          () async {
+        final (prefs, log, resumed) = await openScreen();
+        results['amy']!.add((data: _doc('bench', 'wathen'), confirmed: true));
+        await settle();
+        results['amy']!.addError(
+            FirebaseException(plugin: 'cloud_firestore', code: 'unavailable'));
+        await settle();
+        results.clear();
+        await readLog(log, resumed);
+        expect(prefs.isQueued('amy', 'bench'), isTrue);
+        expect(prefs.takeRefusal(), isNull);
+        expect(results.keys, <String>['amy'], reason: 'it watches again');
+        results['amy']!.add((data: _doc('bench', 'wathen'), confirmed: true));
+        await settle();
+        expect(prefs.takeRefusal()!.formula, E1rmFormula.epley);
+      });
+    });
+
     test("another person's changes are kept, but never followed up or shown",
         () async {
       final _Log log = await offlineChange(E1rmFormula.epley);
@@ -319,15 +432,23 @@ void main() {
       await pumpApp(tester);
       await tester.pump();
       await tester.pump();
-      expect(find.textContaining('change for Bench was not saved'),
-          findsOneWidget);
+      final Finder bench = find.textContaining('change for Bench was not saved');
+      final Finder squat = find.textContaining('change for Squat was not saved');
+      expect(bench, findsOneWidget);
+      // A notice's 10 seconds start only when it has finished opening.
+      await tester.pumpAndSettle();
+      expect(bench, findsOneWidget);
+      expect(squat, findsNothing);
       await tester.pump(const Duration(seconds: 11));
       await tester.pumpAndSettle();
-      expect(find.textContaining('change for Squat was not saved'),
-          findsOneWidget);
+      expect(bench, findsNothing);
+      expect(squat, findsOneWidget);
       await tester.pump(const Duration(seconds: 11));
       await tester.pumpAndSettle();
       expect(find.byType(SnackBar), findsNothing);
+      await tester.pump(const Duration(seconds: 11));
+      await tester.pumpAndSettle();
+      expect(find.byType(SnackBar), findsNothing, reason: 'once each');
       expect(log.json, isNull);
     });
 

@@ -14,72 +14,113 @@ class WeighInHistory {
   final CollectionReference<Map<String, dynamic>> _weights;
   final int pageSize;
 
+  /// Every weigh-in the server has sent so far.
   final List<BodyweightEntry> _entries = <BodyweightEntry>[];
+
+  /// [_entries] and any older weigh-ins saved on this device, while the server
+  /// can't be reached. Some may be missing, so they never make a day known,
+  /// and the server's next page replaces them.
+  List<BodyweightEntry>? _withSaved;
   final Map<String, ({double? kg, bool known})> _byDay =
       <String, ({double? kg, bool known})>{};
   DocumentSnapshot<Map<String, dynamic>>? _last;
   String? _lastDay;
   bool _complete = false;
+  bool _closed = false;
   Future<void>? _pageLoad;
 
-  /// How many weigh-in documents have been read.
+  /// How many weigh-in documents the server has sent.
   int get documentsRead => _documentsRead;
   int _documentsRead = 0;
 
   /// The bodyweight recorded on or before [date].
   ///
-  /// `known` is false while a weigh-in that has not been loaded could change
-  /// the answer, so null means "never recorded" only when `known` is true. The
-  /// last day loaded may be incomplete, so a weigh-in from that day is not
-  /// enough: another one that day could be used instead.
+  /// `known` is false while a weigh-in that the server has not sent could
+  /// change the answer, so null means "never recorded" only when `known` is
+  /// true. Until then, the answer is only the best one saved on this device,
+  /// if any. The last day loaded may be incomplete, so a weigh-in from that day
+  /// is not enough: another one that day could be used instead.
   ({double? kg, bool known}) on(DateTime date) {
     final String day = bodyweightDateKeyOf(date);
     return _byDay.putIfAbsent(day, () {
       final RecordedBodyweight? pick = pickBodyweightAsOf(_entries, day);
       final bool known = _complete ||
           (pick != null && pick.dateKey.compareTo(_lastDay!) > 0);
-      return (kg: known ? pick?.weightKg : null, known: known);
+      if (known) return (kg: pick?.weightKg, known: true);
+      final List<BodyweightEntry>? saved = _withSaved;
+      return (
+        kg: saved == null ? null : pickBodyweightAsOf(saved, day)?.weightKg,
+        known: false,
+      );
     });
   }
 
   /// Loads until [on] knows the answer for [date]. Every later date is then
-  /// known too. Throws if a page fails. Calling it again carries on from there.
+  /// known too. Throws if a page fails, or if the server can't be reached and
+  /// only saved weigh-ins are available. Calling it again carries on from the
+  /// last page the server sent. Stops early after [close].
   Future<void> loadBackTo(DateTime date) async {
-    while (!on(date).known) {
+    while (!_closed && !on(date).known) {
       await (_pageLoad ??= _loadPage().whenComplete(() => _pageLoad = null));
     }
   }
 
+  /// Stops loading, even part way through [loadBackTo].
+  void close() => _closed = true;
+
   Future<void> _loadPage() async {
     Query<Map<String, dynamic>> query =
-        _weights.orderBy('timestamp', descending: true).limit(pageSize);
+        _weights.orderBy('timestamp', descending: true);
     if (_last != null) query = query.startAfterDocument(_last!);
-    final List<QueryDocumentSnapshot<Map<String, dynamic>>> docs =
-        (await query.get()).docs;
+    final QuerySnapshot<Map<String, dynamic>> page =
+        await query.limit(pageSize).get();
+    if (page.metadata.isFromCache) {
+      if (_closed) return;
+      // Any of them may be missing from this device, not only the oldest ones.
+      final List<QueryDocumentSnapshot<Map<String, dynamic>>> saved =
+          page.docs.length < pageSize
+              ? page.docs
+              : (await query.get(const GetOptions(source: Source.cache))).docs;
+      _withSaved = <BodyweightEntry>[
+        ..._entries,
+        for (final d in saved)
+          if (_entryOf(d) case final BodyweightEntry entry) entry,
+      ];
+      _byDay.clear();
+      throw StateError('Only the weigh-ins saved on this device are available');
+    }
+    final List<QueryDocumentSnapshot<Map<String, dynamic>>> docs = page.docs;
     _documentsRead += docs.length;
+    _withSaved = null;
     for (final d in docs) {
-      final Map<String, dynamic> data = d.data();
-      final Object? stamp = data['timestamp'];
+      final Object? stamp = d.data()['timestamp'];
       if (stamp is! Timestamp) {
         // Firestore sorts by type, so there are no more timestamps after this.
         _complete = true;
         break;
       }
-      final DateTime at = stamp.toDate();
       _last = d;
-      _lastDay = bodyweightDateKeyOf(at);
-      final Object? weight = data['weight'];
-      if (weight is! num) continue;
-      _entries.add(BodyweightEntry(
-        weight: weight.toDouble(),
-        unit: data['unit']?.toString(),
-        tod: data['tod']?.toString(),
-        dateKey: _lastDay,
-        tsMillis: at.millisecondsSinceEpoch,
-        id: d.id,
-      ));
+      _lastDay = bodyweightDateKeyOf(stamp.toDate());
+      if (_entryOf(d) case final BodyweightEntry entry) _entries.add(entry);
     }
     if (docs.length < pageSize) _complete = true;
     _byDay.clear();
+  }
+
+  static BodyweightEntry? _entryOf(
+      QueryDocumentSnapshot<Map<String, dynamic>> d) {
+    final Map<String, dynamic> data = d.data();
+    final Object? stamp = data['timestamp'];
+    final Object? weight = data['weight'];
+    if (stamp is! Timestamp || weight is! num) return null;
+    final DateTime at = stamp.toDate();
+    return BodyweightEntry(
+      weight: weight.toDouble(),
+      unit: data['unit']?.toString(),
+      tod: data['tod']?.toString(),
+      dateKey: bodyweightDateKeyOf(at),
+      tsMillis: at.millisecondsSinceEpoch,
+      id: d.id,
+    );
   }
 }

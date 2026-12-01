@@ -616,14 +616,13 @@ class ApproveRequestsScreen extends StatelessWidget {
                     ),
                   )
                 else
-                  FutureBuilder<(Map<String, Map<String, dynamic>>, Map<String, int>)>(
-                    future: (
-                      _getPublicProfiles(buddyUids),
-                      fetchOfficialAllTimeUnits(buddyUids),
-                    ).wait,
-                    builder: (context, pubSnap) {
-                      final publicByUid = pubSnap.data?.$1 ?? const <String, Map<String, dynamic>>{};
-                      final officialUnits = pubSnap.data?.$2 ?? const <String, int>{};
+                  FutureBuilder<Map<String, Map<String, dynamic>>>(
+                    future: _getPublicProfiles(buddyUids),
+                    // Names never wait for scores, which need a connection.
+                    builder: (context, pubSnap) => OfficialScoresBuilder(
+                    uids: buddyUids,
+                    builder: (context, officialUnits) {
+                      final publicByUid = pubSnap.data ?? const <String, Map<String, dynamic>>{};
 
                       // Build a sortable list combining entries + public profiles
                       final sorted = entries.map((e) {
@@ -752,6 +751,7 @@ class ApproveRequestsScreen extends StatelessWidget {
                         },
                       );
                     },
+                    ),
                   ),
 
               ],
