@@ -2055,7 +2055,7 @@ class _WeekPlannerState extends State<WeekPlanner> {
                                   context,
                                   MaterialPageRoute(
                                     builder: (context) => WorkoutSummaryScreen(
-                                      date: workoutDate,
+                                      uid: user.uid,
                                       workoutName: formattedWorkoutName,
                                       exercises:
                                           List<Map<String, dynamic>>.from(

@@ -291,6 +291,42 @@ ExerciseHistoryOption? resolveExerciseSelection(
   return null;
 }
 
+/// What a history view filters one exercise's rows by.
+typedef ExerciseHistoryTarget = ({
+  String? id,
+  String? name,
+  Set<String>? legacyNames,
+  Set<String>? memberIds,
+});
+
+/// The ONE identity every history view filters by (E1RM, rep target, Velocity,
+/// Top Sets): the resolved choice (canonical id, member ids, legacy names) or,
+/// while nothing resolves it, the bare selection with the plain same-name
+/// fallback for id-less entries.
+ExerciseHistoryTarget exerciseHistoryTarget(
+  ExerciseHistoryOption? o, {
+  required String? id,
+  required String? name,
+}) =>
+    o == null
+        ? (id: id, name: name, legacyNames: null, memberIds: null)
+        : (
+            id: o.id,
+            name: o.name,
+            legacyNames: (o.id == null || o.id!.isEmpty) ? null : o.legacyNames,
+            memberIds: o.memberIds,
+          );
+
+/// Whether the catalogue can change who owns any of these rows. It can only
+/// when one has no id, or an id that is just its name (see
+/// [deriveExerciseHistoryOptions]). Loading the catalogue reads all of it, so
+/// check this first.
+bool historyNeedsCatalogue(List<RawWorkoutDoc> docs) =>
+    docs.any((d) => d.exercises.any((e) {
+          final id = rawExerciseIdOf(e);
+          return id == null || _nameKey(id) == _nameKey('${e['name'] ?? ''}');
+        }));
+
 /// One raw recorded set carrying an actual saved velocity, for the velocity
 /// trend chart (section 4). Built straight from what was saved — never a
 /// planned target, suggested value, or model hint.
@@ -1613,32 +1649,10 @@ class _ExerciseDetailsViewState extends State<_ExerciseDetailsView>
     );
   }
 
-  /// The ONE identity every Analytics path (E1RM, rep target, Velocity, Top
-  /// Sets) filters by: the resolved choice (canonical id, member ids, legacy
-  /// names) or, while nothing resolves it, the bare selection with the plain
-  /// same-name fallback for id-less entries.
-  ({
-    String? id,
-    String? name,
-    Set<String>? legacyNames,
-    Set<String>? memberIds,
-  }) _activeTarget() {
-    final o = _resolvedActiveOption();
-    if (o == null) {
-      return (
-        id: _activeExerciseId,
-        name: _activeExerciseName,
-        legacyNames: null,
-        memberIds: null,
-      );
-    }
-    return (
-      id: o.id,
-      name: o.name,
-      legacyNames: (o.id == null || o.id!.isEmpty) ? null : o.legacyNames,
-      memberIds: o.memberIds,
-    );
-  }
+  ExerciseHistoryTarget _activeTarget() => exerciseHistoryTarget(
+      _resolvedActiveOption(),
+      id: _activeExerciseId,
+      name: _activeExerciseName);
 
   /// Whether a healed selection is written back: true for a pick restored
   /// from this athlete's saved selection or made in the picker, false for a

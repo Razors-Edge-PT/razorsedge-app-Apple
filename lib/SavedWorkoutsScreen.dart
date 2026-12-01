@@ -4,8 +4,29 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'WorkoutSummaryScreen.dart';
 
-// Import the details screen
-import 'workout_model.dart'; // Import Workout and Exercise models
+/// A saved workout's name and its exercise rows, exactly as stored.
+typedef SavedWorkout = ({String name, List<Map<String, dynamic>> exercises});
+
+/// Workout documents by the day they are dated. Undated ones are left out.
+Map<DateTime, List<SavedWorkout>> groupSavedWorkouts(
+    Iterable<Map<String, dynamic>> docs) {
+  final grouped = <DateTime, List<SavedWorkout>>{};
+  for (final data in docs) {
+    final raw = data['date'];
+    if (raw == null) continue;
+    final date = raw is Timestamp
+        ? raw.toDate()
+        : DateTime.tryParse('$raw') ?? DateTime.now();
+    final exercises = data['exercises'];
+    grouped.putIfAbsent(DateTime(date.year, date.month, date.day), () => []).add((
+      name: (data['name'] ?? 'Unnamed Workout').toString(),
+      exercises: exercises is List
+          ? exercises.whereType<Map<String, dynamic>>().toList()
+          : const [],
+    ));
+  }
+  return grouped;
+}
 
 class SavedWorkoutsScreen extends StatefulWidget {
   const SavedWorkoutsScreen({super.key});
@@ -15,7 +36,8 @@ class SavedWorkoutsScreen extends StatefulWidget {
 }
 
 class _SavedWorkoutsScreenState extends State<SavedWorkoutsScreen> {
-  Map<DateTime, List<Workout>> groupedWorkouts = {};
+  Map<DateTime, List<SavedWorkout>> groupedWorkouts = {};
+  String _uid = '';
   bool isLoading = true;
   String errorMessage = '';
 
@@ -42,46 +64,15 @@ class _SavedWorkoutsScreenState extends State<SavedWorkoutsScreen> {
           .orderBy('date', descending: true)
           .get();
 
-      final Map<DateTime, List<Workout>> grouped = {};
-
-      for (final doc in querySnapshot.docs) {
-        final data = doc.data();
-        final dateRaw = data['date'];
-
-        if (dateRaw != null) {
-          final DateTime date = (dateRaw is Timestamp)
-              ? dateRaw.toDate()
-              : DateTime.tryParse(dateRaw.toString()) ?? DateTime.now();
-          final dayKey = DateTime(date.year, date.month, date.day); // normalize
-
-          final workout = Workout(
-            name: data['name'] ?? 'Unnamed Workout',
-            date: date,
-            exercises: (data['exercises'] as List?)?.map((exerciseData) {
-              final exerciseMap = exerciseData as Map<String, dynamic>;
-              return Exercise(
-                name: exerciseMap['name'] ?? 'Unnamed Exercise',
-                sets: (exerciseMap['sets'] as List?)?.map((setData) {
-                  final setMap = setData as Map<String, dynamic>;
-                  return SetDetails(
-                    reps: (setMap['reps'] as num?)?.toInt() ?? 0,
-                    weight: (setMap['weight'] as num?)?.toDouble() ?? 0.0,
-                    rir: (setMap['rir'] as num?)?.toDouble() ?? 0.0,
-                  );
-                }).toList() ?? [],
-              );
-            }).toList() ?? [],
-          );
-
-          grouped.putIfAbsent(dayKey, () => []).add(workout);
-        }
-      }
-
+      if (!mounted) return;
       setState(() {
-        groupedWorkouts = grouped;
+        _uid = user.uid;
+        groupedWorkouts =
+            groupSavedWorkouts(querySnapshot.docs.map((d) => d.data()));
         isLoading = false;
       });
     } catch (error) {
+      if (!mounted) return;
       setState(() {
         errorMessage = "Failed to load workouts: $error";
         isLoading = false;
@@ -133,25 +124,15 @@ class _SavedWorkoutsScreenState extends State<SavedWorkoutsScreen> {
 
               trailing: const Icon(Icons.chevron_right, color: Colors.white54),
               onTap: () {
-                final allExercises = workoutsForDay
-                    .expand((w) => w.exercises)
-                    .map((e) => {
-                  'name': e.name,
-                  'sets': e.sets.map((s) => {
-                    'weight': s.weight,
-                    'reps': s.reps,
-                    'rir': s.rir,
-                  }).toList(),
-                })
-                    .toList();
-
                 Navigator.push(
                   context,
                   MaterialPageRoute(
                     builder: (_) => WorkoutSummaryScreen(
-                      date: date,
                       workoutName: DateFormat('EEE d MMM yyyy').format(date),
-                      exercises: allExercises,
+                      exercises: [
+                        for (final w in workoutsForDay) ...w.exercises,
+                      ],
+                      uid: _uid,
                     ),
                   ),
                 );

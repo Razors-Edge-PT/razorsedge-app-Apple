@@ -2,24 +2,101 @@ import 'e1rm.dart';
 import 'exercise_formula_preferences.dart';
 import 'units/exercise_unit_registry.dart';
 import 'units/weight_unit.dart';
-import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-// Import for date formatting
-// Import your exercise details screen
 import 'periodization_model_utils.dart';
+import 'workout_model.dart';
 
+/// One exercise on a saved day, with its sets exactly as recorded.
+@immutable
+class SummaryExercise {
+  /// Null for rows saved before exercises had ids.
+  final String? id;
+  final String name;
+
+  /// Tells apart cards with the same name. Null when no other card has it.
+  final String? note;
+  final int circuitIndex;
+  final List<Map<String, dynamic>> sets;
+
+  const SummaryExercise({
+    required this.id,
+    required this.name,
+    required this.note,
+    required this.circuitIndex,
+    required this.sets,
+  });
+}
+
+/// One entry per exercise in a day's saved rows, in the order first seen.
+///
+/// Rows are grouped by recorded id (case-folded, as everywhere else), never by
+/// name, because two exercises can share a name. A row without an id is never
+/// added to an exercise that has one: a single day cannot show which exercise
+/// it was. It gets its own entry, with a note if another one has its name.
+List<SummaryExercise> summariseExercises(List<Map<String, dynamic>> rows) {
+  final byKey = <String, SummaryExercise>{};
+  for (final row in rows) {
+    final id = rawExerciseIdOf(row);
+    final name = (row['name'] ?? 'Unnamed').toString();
+    final circuit = row['circuitIndex'];
+    final rawSets = row['sets'];
+    final entry = byKey.putIfAbsent(
+      id == null ? 'name:$name' : 'id:${id.toLowerCase()}',
+      () => SummaryExercise(
+        id: id,
+        name: name,
+        note: null,
+        circuitIndex: circuit is num ? circuit.toInt() : 0,
+        sets: <Map<String, dynamic>>[],
+      ),
+    );
+    if (rawSets is List) {
+      entry.sets.addAll(rawSets.whereType<Map<String, dynamic>>());
+    }
+  }
+
+  final used = <String, int>{};
+  for (final e in byKey.values) {
+    used.update(e.name.toLowerCase(), (n) => n + 1, ifAbsent: () => 1);
+  }
+  return [
+    for (final e in byKey.values)
+      used[e.name.toLowerCase()] == 1
+          ? e
+          : SummaryExercise(
+              id: e.id,
+              name: e.name,
+              note: e.id == null
+                  ? 'older entry'
+                  : 'ID ${e.id!.substring(0, e.id!.length < 4 ? e.id!.length : 4)}',
+              circuitIndex: e.circuitIndex,
+              sets: e.sets,
+            ),
+  ];
+}
+
+/// A saved day's exercises, to read only. Workouts are edited in WES2, which
+/// changes one field at a time on the row with the matching id.
+///
+/// This screen must never write or look up a workout. It used to find the day
+/// with ISO timestamps, which miss WES2's `yyyy-MM-dd` dates and can match the
+/// next day's. Its Save, although nothing here could be edited, then stored
+/// the result as another workout, without any exercise ids.
 class WorkoutSummaryScreen extends StatefulWidget {
-  final DateTime date;
   final String workoutName;
+
+  /// The day's saved rows, exactly as stored.
   final List<Map<String, dynamic>> exercises;
 
+  /// The athlete whose formulas and units are used.
+  final String uid;
 
   const WorkoutSummaryScreen({
     super.key,
-    required this.date,
     required this.workoutName,
     required this.exercises,
+    required this.uid,
   });
 
   @override
@@ -27,18 +104,20 @@ class WorkoutSummaryScreen extends StatefulWidget {
 }
 
 class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
-  /// An exercise row's display unit (the signed-in athlete's own workout).
-  ExerciseWeightUnit _unitOf(Map<String, dynamic> ex) => ExerciseUnitRegistry
-      .shared
-      .unitsFor(FirebaseAuth.instance.currentUser?.uid ?? '')
-      .unitFor((ex['exerciseId'] ?? ex['id'])?.toString());
+  ExerciseWeightUnit _unitOf(SummaryExercise ex) =>
+      ExerciseUnitRegistry.shared.unitsFor(widget.uid).unitFor(ex.id);
 
-  E1rmFormula _formulaOf(Map<String, dynamic> ex) => PeriodizationModelUtils.formulaFor(
-      (ex['exerciseId'] ?? ex['id'])?.toString(), ex['name']?.toString(),
-      uid: FirebaseAuth.instance.currentUser?.uid);
+  /// The athlete's formula. A row without an id that shares its name with
+  /// another exercise could be either one, so it gets the official formula.
+  E1rmFormula _formulaOf(SummaryExercise ex) => ex.id == null && ex.note != null
+      ? E1rmFormula.goodlift
+      : PeriodizationModelUtils.formulaFor(ex.id, ex.name, uid: widget.uid);
 
-  late List<Map<String, dynamic>> editableExercises;
-  bool isEditable = false;
+  static double _number(Object? v) =>
+      v is num ? v.toDouble() : double.tryParse('$v') ?? 0;
+
+  late final List<SummaryExercise> _exercises =
+      summariseExercises(widget.exercises);
   final Set<int> _expandedCards = {};
 
   @override
@@ -56,163 +135,9 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
   void initState() {
     super.initState();
     // Loads are shown in each exercise's unit; rebuild when a unit arrives.
-    ExerciseFormulaPreferences.shared.watch(FirebaseAuth.instance.currentUser?.uid);
+    ExerciseFormulaPreferences.shared.watch(widget.uid);
     ExerciseFormulaPreferences.shared.addListener(_onUnitsChanged);
     ExerciseUnitRegistry.shared.addListener(_onUnitsChanged);
-    editableExercises = (widget.exercises ?? []).map((e) => Map<String, dynamic>.from(e)).toList();
-    loadAllWorkoutsForDay();
-
-  }
-
-  Future<void> loadAllWorkoutsForDay() async {
-    final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return;
-
-    final snapshot = await FirebaseFirestore.instance
-        .collection('users')
-        .doc(user.uid)
-        .collection('workouts')
-        .where('date', isGreaterThanOrEqualTo: DateTime(widget.date.year, widget.date.month, widget.date.day).toIso8601String())
-        .where('date', isLessThan: DateTime(widget.date.year, widget.date.month, widget.date.day + 1).toIso8601String())
-        .get();
-
-    final Map<String, Map<String, dynamic>> exerciseMap = {};
-
-    for (final doc in snapshot.docs) {
-      final List<dynamic> exercises = doc['exercises'] ?? [];
-      for (final e in exercises) {
-        final name = e['name'] ?? 'Unnamed';
-        final circuitIndex = e['circuitIndex'] ?? 0;
-        final sets = List<Map<String, dynamic>>.from(e['sets'] ?? []);
-
-        if (!exerciseMap.containsKey(name)) {
-          exerciseMap[name] = {
-            'name': name,
-            'circuitIndex': circuitIndex,
-            'sets': sets,
-          };
-        } else {
-          // Merge sets
-          final existingSets = List<Map<String, dynamic>>.from(exerciseMap[name]!['sets']);
-          existingSets.addAll(sets);
-          exerciseMap[name]!['sets'] = existingSets;
-        }
-      }
-    }
-
-    setState(() {
-      editableExercises = exerciseMap.values.toList();
-    });
-  }
-
-
-  void _toggleEdit() {
-    if (!isEditable) {
-      showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text("Edit Workout"),
-          content: const Text("Are you sure you want to edit this completed workout?"),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text("Cancel"),
-            ),
-            TextButton(
-              onPressed: () {
-                setState(() => isEditable = true);
-                Navigator.pop(ctx);
-              },
-              child: const Text("Yes"),
-            )
-          ],
-        ),
-      );
-    }
-  }
-
-  Future<void> _save() async {
-    final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return;
-
-    final workoutData = {
-      'name': widget.workoutName,
-      'date': widget.date.toIso8601String(),
-      'userId': user.uid,
-      'exercises': editableExercises,
-    };
-
-    // Save to workouts
-    final workoutsRef = FirebaseFirestore.instance.collection('users').doc(user.uid).collection('workouts');
-    final existing = await workoutsRef
-        .where('date', isEqualTo: widget.date.toIso8601String())
-        .limit(1)
-        .get();
-
-    if (existing.docs.isNotEmpty) {
-      await existing.docs.first.reference.set(workoutData);
-    } else {
-      await workoutsRef.add(workoutData);
-    }
-
-    // Save top sets to block_data
-    final blockRef = FirebaseFirestore.instance
-        .collection('users')
-        .doc(user.uid)
-        .collection('block_planner')
-        .doc('current_block');
-
-    final blockDoc = await blockRef.get();
-    if (!blockDoc.exists) return;
-
-    final blockStart = DateTime.parse(blockDoc['blockStartDate']);
-    final daysSinceStart = widget.date.difference(blockStart).inDays;
-    final weekIndex = (daysSinceStart / 7).floor();
-    final dayIndex = daysSinceStart % 7;
-
-    final weekDocRef = FirebaseFirestore.instance
-        .collection('users')
-        .doc(user.uid)
-        .collection('block_data')
-        .doc('current_block')
-        .collection('weeks')
-        .doc('week_$weekIndex');
-
-    await weekDocRef.set({'exists': true}, SetOptions(merge: true));
-    final dayDoc = await weekDocRef.collection('days').doc('day_$dayIndex').get();
-    final existingExercises = List<Map<String, dynamic>>.from(dayDoc.data()?['exercises'] ?? []);
-
-    for (final newEx in editableExercises) {
-      final matchIndex = existingExercises.indexWhere((e) => e['name'] == newEx['name']);
-      if (matchIndex == -1) {
-        existingExercises.add(newEx);
-      } else {
-        final old = existingExercises[matchIndex];
-        final oldE1RM = PeriodizationModelUtils.calculateE1RM(
-          old['weight'],
-          old['reps']?.toDouble(),
-          old['rir'], formula: _formulaOf(old),
-        );
-
-        final newE1RM = PeriodizationModelUtils.calculateE1RM(
-          newEx['weight'],
-          newEx['reps']?.toDouble(),
-          newEx['rir'], formula: _formulaOf(newEx),
-        );
-
-        if (newE1RM > oldE1RM) {
-          existingExercises[matchIndex] = newEx;
-        }
-      }
-    }
-
-    await weekDocRef.collection('days').doc('day_$dayIndex').set({
-      'exercises': existingExercises,
-    }, SetOptions(merge: true));
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Workout updated.')),
-    );
   }
 
   @override
@@ -220,41 +145,22 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.workoutName),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.edit),
-            onPressed: _toggleEdit,
-          )
-        ],
       ),
       body: ListView.builder(
-        itemCount: editableExercises.length,
+        itemCount: _exercises.length,
         itemBuilder: (context, i) {
-          final ex = editableExercises[i];
-          final name = ex['name'] ?? 'Unnamed';
-          final circuitIndex = ex['circuitIndex'] ?? 0;
-
+          final ex = _exercises[i];
           final isExpanded = _expandedCards.contains(i);
-          final sets = List<Map<String, dynamic>>.from(ex['sets'] ?? []);
+          final sets = ex.sets;
           final formula = _formulaOf(ex);
-          final eligible = sets.where((s) => formula.estimate(
-              s['weight'] ?? 0, s['reps'] ?? 0, s['rir'] ?? 0) != null);
-          final topSet = eligible.isNotEmpty
-              ? eligible.reduce((a, b) {
-            final e1A = PeriodizationModelUtils.calculateE1RM(
-              (a['weight'] ?? 0).toDouble(),
-              (a['reps'] ?? 0).toDouble(),
-              (a['rir'] ?? 0).toDouble(), formula: formula,
-            );
-            final e1B = PeriodizationModelUtils.calculateE1RM(
-              (b['weight'] ?? 0).toDouble(),
-              (b['reps'] ?? 0).toDouble(),
-              (b['rir'] ?? 0).toDouble(), formula: formula,
-            );
-            return e1A >= e1B ? a : b;
-          })
-              : null;
-
+          double? e1rmOf(Map<String, dynamic> s) => formula.estimate(
+              _number(s['weight']), _number(s['reps']), _number(s['rir']));
+          Map<String, dynamic>? topSet;
+          for (final s in sets) {
+            final e1rm = e1rmOf(s);
+            if (e1rm == null) continue;
+            if (topSet == null || e1rm > e1rmOf(topSet)!) topSet = s;
+          }
 
           return Card(
             margin: const EdgeInsets.all(8),
@@ -273,14 +179,15 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('Circuit ${circuitIndex + 1}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                    Text('Circuit ${ex.circuitIndex + 1}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                     const SizedBox(height: 4),
-                    Text(name, style: const TextStyle(fontSize: 16)),
+                    Text(ex.note == null ? ex.name : '${ex.name} (${ex.note})',
+                        style: const TextStyle(fontSize: 16)),
                     const SizedBox(height: 10),
 
                     if (topSet != null)
                       Text(
-                        '${formatWeightKg(((topSet['weight'] ?? 0) as num).toDouble(), _unitOf(ex))} × ${topSet['reps'] ?? '0'} @ RIR ${topSet['rir'] ?? '0'}',
+                        '${formatWeightKg(_number(topSet['weight']), _unitOf(ex))} × ${topSet['reps'] ?? '0'} @ RIR ${topSet['rir'] ?? '0'}',
                         style: const TextStyle(fontSize: 13, color: Colors.white70),
                       ),
 
@@ -294,10 +201,10 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
                       ),
                       const SizedBox(height: 4),
                       ...sets.map((set) {
-                        final weight = (set['weight'] ?? 0).toDouble();
-                        final reps = (set['reps'] ?? 0).toDouble();
-                        final rir = (set['rir'] ?? 0).toDouble();
-                        final e1rm = formula.estimate(weight, reps, rir);
+                        final weight = _number(set['weight']);
+                        final reps = _number(set['reps']);
+                        final rir = _number(set['rir']);
+                        final e1rm = e1rmOf(set);
 
                         return Padding(
                           padding: const EdgeInsets.symmetric(vertical: 2),
@@ -322,12 +229,6 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
 
         },
       ),
-      floatingActionButton: isEditable
-          ? FloatingActionButton(
-        onPressed: _save,
-        child: const Icon(Icons.save),
-      )
-          : null,
     );
   }
 }
