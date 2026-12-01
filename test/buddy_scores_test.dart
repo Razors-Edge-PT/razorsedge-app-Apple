@@ -310,6 +310,14 @@ void main() {
     late List<(Set<String>, Completer<Map<String, int>>)> reads;
     setUp(() => reads = <(Set<String>, Completer<Map<String, int>>)>[]);
 
+    /// Delivers any answer, then draws what it changed. The first pump only
+    /// delivers it, because nothing has asked for a frame yet. Without the
+    /// second, a check that an answer is IGNORED could never fail.
+    Future<void> drawAnswer(WidgetTester tester) async {
+      await tester.pump();
+      await tester.pump();
+    }
+
     Widget list(Set<String> uids) => Directionality(
           textDirection: TextDirection.ltr,
           child: OfficialScoresBuilder(
@@ -340,7 +348,7 @@ void main() {
       await tester.pumpWidget(list(<String>{'bea', 'amy'}));
       expect(find.text(waiting), findsOneWidget);
       reads.single.$2.complete(<String, int>{'amy': 500, 'bea': 900});
-      await tester.pump();
+      await drawAnswer(tester);
       expect(find.text(scored), findsOneWidget);
 
       // Rebuilding with the same people neither reads nor clears anything.
@@ -362,29 +370,29 @@ void main() {
         ]) {
           tester.binding.handleAppLifecycleStateChanged(state);
         }
-        await tester.pump();
+        await drawAnswer(tester);
       }
 
       await tester.pumpWidget(list(<String>{'amy', 'bea'}));
       reads.single.$2.complete(<String, int>{'amy': 500, 'bea': 900});
-      await tester.pump();
+      await drawAnswer(tester);
       expect(find.text(scored), findsOneWidget);
 
       await reopen();
       expect(reads, hasLength(2));
       expect(find.text(waiting), findsOneWidget);
       reads.last.$2.complete(const <String, int>{}); // offline
-      await tester.pump();
+      await drawAnswer(tester);
       expect(find.text(waiting), findsOneWidget);
 
       await reopen();
       reads.last.$2.completeError(StateError('offline'));
-      await tester.pump();
+      await drawAnswer(tester);
       expect(find.text(waiting), findsOneWidget);
 
       await reopen();
       reads.last.$2.complete(<String, int>{'bea': 900}); // amy has opted out
-      await tester.pump();
+      await drawAnswer(tester);
       expect(find.text('bea RE Pts: 9, amy RE Pts: —'), findsOneWidget);
     });
 
@@ -392,7 +400,7 @@ void main() {
         (WidgetTester tester) async {
       await tester.pumpWidget(list(<String>{'amy', 'bea'}));
       reads.single.$2.complete(<String, int>{'amy': 500, 'bea': 900});
-      await tester.pump();
+      await drawAnswer(tester);
 
       await tester.pumpWidget(list(<String>{'amy', 'cam'}));
       expect(find.text('amy RE Pts: —, cam RE Pts: —'), findsOneWidget,
@@ -404,9 +412,9 @@ void main() {
         <String>{'amy', 'dee'},
       ]);
       reads[2].$2.complete(<String, int>{'dee': 300});
-      await tester.pump();
+      await drawAnswer(tester);
       reads[1].$2.complete(<String, int>{'amy': 500, 'cam': 100});
-      await tester.pump();
+      await drawAnswer(tester);
       expect(find.text('dee RE Pts: 3, amy RE Pts: —'), findsOneWidget);
     });
 
@@ -415,7 +423,7 @@ void main() {
       await tester.pumpWidget(list(<String>{'amy', 'bea'}));
       await tester.pumpWidget(const SizedBox());
       reads.single.$2.complete(<String, int>{'amy': 500});
-      await tester.pump();
+      await drawAnswer(tester);
       expect(tester.takeException(), isNull);
     });
   });
