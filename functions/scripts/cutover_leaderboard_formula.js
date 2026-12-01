@@ -15,7 +15,8 @@
 //   * Each board changes in ONE transaction: its entries, age entries, silver,
 //     medals and formula marker together. Nobody can read a mixed board.
 //   * Every board is checked before any is switched. If one is blocked, nothing
-//     is approved or switched.
+//     is approved or switched. The same goes if any athlete's scores do not
+//     match a fresh replay of their original workouts.
 //   * Safe to run again: a board that is already right is left alone.
 //   * Prints counts and shortened hashes, never names, IDs or birth dates.
 //
@@ -111,6 +112,16 @@ function report(plan, maxWrites) {
   return lines.join('\n');
 }
 
+/** The result of cutover.checkAgainstWorkouts. */
+function workoutReport({ checked, problems }) {
+  const lines = [`Replayed ${checked} accounts from their workouts: ${problems.length
+    ? `${problems.length} PROBLEM(S)`
+    : 'everything matches'}`];
+  for (const p of problems.slice(0, 40)) lines.push(`  ${hash(p.uid)}: ${p.reason}`);
+  if (problems.length > 40) lines.push(`  and ${problems.length - 40} more`);
+  return lines.join('\n');
+}
+
 /** What every board holds, then anything that does not add up. */
 function inventoryReport(inv, recovery) {
   const lines = [`Every board (the New Zealand month is ${inv.current}):`];
@@ -194,14 +205,21 @@ async function main(argv) {
   };
 
   const plans = await previewAll(periods);
+  const workouts = await cutover.checkAgainstWorkouts(periods, opts);
+  w(`${workoutReport(workouts)}\n`);
   if (options.verify) {
-    const clean = plans.every(cutover.isSettled) && recovery.state === 'switched';
+    const clean = plans.every(cutover.isSettled) && recovery.state === 'switched' &&
+      workouts.problems.length === 0;
     w(`Verification: ${clean ? 'CLEAN' : 'NOT CLEAN'}`);
     return clean ? 0 : 1;
   }
   const ready = plans.every((p) => p.blockers.length === 0 && p.writes <= cutover.MAX_WRITES);
   if (!ready) {
     w('NOT READY. Nothing was changed. Clear the blockers above, then run the dry run again.');
+    return 1;
+  }
+  if (workouts.problems.length) {
+    w('NOT READY. Nothing was changed. Rebuild the athletes above, then run the dry run again.');
     return 1;
   }
   const command = `--apply${saved ? '' : ` --periods "${periods.join(',')}"`}`;
@@ -253,7 +271,7 @@ async function main(argv) {
   return clean ? 0 : 1;
 }
 
-module.exports = { parseArgs, report, inventoryReport, RECOVERY, main };
+module.exports = { parseArgs, report, workoutReport, inventoryReport, RECOVERY, main };
 
 if (require.main === module) {
   main(process.argv.slice(2))

@@ -13,11 +13,17 @@
 //   * Deterministic: the rebuild is a pure fold over the surviving workout
 //     days, so dry-run, apply and verify all compute the same answer from the
 //     same data.
+//   * Safe while athletes train. Every write is in a transaction that reads
+//     the current workouts and weigh-ins again, and an athlete is done only
+//     after a whole pass changes nothing (firestore_store.rebuildV1). A day is
+//     deleted only when its workout is gone in that same transaction.
 //
 // Modes:
 //   (default)  dry-run — compute every snapshot in memory, write nothing
 //   --apply            — write showcaseDays + showcase/state + the users_public mirror
-//   --verify           — recompute and compare against what is published
+//   --verify           — replay the workouts and compare EVERY day, the
+//                        snapshot and the state, not just the final records
+//                        (showcase/replay_check.js)
 //
 // Credentials come from GOOGLE_APPLICATION_CREDENTIALS or the ambient service
 // account.
@@ -90,7 +96,8 @@ function parseArgs(argv) {
 }
 
 /**
- * Compares two snapshots BY VALUE, ignoring the mirror's updatedAtMs stamp.
+ * Compares which set holds each record BY VALUE, ignoring the bodyweight
+ * fields (--selection-only) and the mirror's updatedAtMs stamp.
  *
  * Key order is normalised first. Firestore returns a document's fields in its
  * own order, which is not the order the reducer builds them in, so a plain
@@ -107,17 +114,24 @@ function canonical(value) {
   return value;
 }
 
-function sameSnapshot(a, b, { selectionOnly = false } = {}) {
+function sameSnapshot(a, b) {
   const { stripBodyweightAnnotations } = require('../showcase/bodyweight');
   const strip = (s) => {
     if (!s) return null;
-    const base = selectionOnly ? stripBodyweightAnnotations(s) : s;
-    const copy = canonical(JSON.parse(JSON.stringify(base)));
+    const copy = canonical(JSON.parse(JSON.stringify(stripBodyweightAnnotations(s))));
     delete copy.updatedAtMs;
     if (copy.lifts && Object.keys(copy.lifts).length === 0) delete copy.lifts;
     return copy;
   };
   return JSON.stringify(strip(a)) === JSON.stringify(strip(b));
+}
+
+/** --selection-only: which set holds each record, and nothing else. */
+function selectionProblems(published, snapshot) {
+  const expected = Object.keys((snapshot && snapshot.lifts) || {}).length > 0;
+  const problem = (reason) => [{ what: 'V1 profile', reason }];
+  if (!published) return expected ? problem('is missing') : [];
+  return sameSnapshot(published, snapshot) ? [] : problem('holds a record from another set');
 }
 
 async function listUids(db, options) {
@@ -138,9 +152,8 @@ async function main() {
   const db = admin.firestore();
 
   // Required after initializeApp so the modules bind to this app.
-  const store = require('../showcase/store');
   const fsStore = require('../showcase/firestore_store');
-  const { snapshotFromLifts } = require('../showcase/reducer');
+  const { checkAll, checkV1, describeProblem } = require('../showcase/replay_check');
 
   const mode = options.verify ? 'verify' : options.apply ? 'apply' : 'dry-run';
   process.stdout.write(`Profile showcase backfill — mode: ${mode}\n`);
@@ -158,100 +171,70 @@ async function main() {
     withWorkoutHistory: 0,
     withNoBigFive: 0,
     workoutDaysRead: 0,
-    snapshotsWritten: 0,
+    rebuilt: 0,
+    daysChanged: 0,
     verifiedOk: 0,
     verifiedMismatch: 0,
-    verifiedMissing: 0,
     skippedOtherSlots: 0,
     errors: 0,
   };
   const mismatches = [];
 
-  for (const uid of uids) {
-    try {
-      if (options.apply && !options.force) {
-        const done = await progressCol.doc(uid).get();
-        if (done.exists && done.data() && done.data().status === 'done') {
-          counts.skippedAlreadyDone += 1;
-          continue;
-        }
-      }
+  // Read-only. Returns whether this athlete is part of the run.
+  const tally = ({ snapshot, workoutDays }) => {
+    const lifts = (snapshot && snapshot.lifts) || {};
+    if (options.onlySlot && !lifts[options.onlySlot]) {
+      counts.skippedOtherSlots += 1;
+      return false;
+    }
+    counts.processed += 1;
+    counts.workoutDaysRead += workoutDays;
+    if (workoutDays > 0) counts.withWorkoutHistory += 1;
+    if (Object.keys(lifts).length === 0) counts.withNoBigFive += 1;
+    return true;
+  };
 
-      // Always compute into memory first: dry-run and verify must never write,
-      // and apply gets the same deterministic answer. Bodyweight is resolved
-      // read-only from the athlete's weigh-ins with the triggers' rule; it
-      // decides which Chin-Up set holds a record, so every mode needs it.
-      const memory = store.memoryStore({
-        bodyweightAsOf: fsStore.bodyweightResolver(uid),
-      });
-      const { snapshot, workoutDays } = await fsStore.rebuildAthlete(uid, {
-        apply: false,
-        store: memory,
-      });
-
-      if (
-        options.onlySlot &&
-        !(snapshot && snapshot.lifts && snapshot.lifts[options.onlySlot])
-      ) {
-        counts.skippedOtherSlots += 1;
-        continue;
-      }
-
-      counts.processed += 1;
-      counts.workoutDaysRead += workoutDays;
-      if (workoutDays > 0) counts.withWorkoutHistory += 1;
-      if (!snapshot || Object.keys(snapshot.lifts || {}).length === 0) {
-        counts.withNoBigFive += 1;
-      }
-
-      if (options.verify) {
-        const published = await fsStore.readPublishedSnapshot(uid);
-        if (!published) {
-          // Only a mismatch when there was something to publish.
-          if (snapshot && Object.keys(snapshot.lifts || {}).length > 0) {
-            counts.verifiedMissing += 1;
-            mismatches.push({ uid, reason: 'missing' });
-          } else {
-            counts.verifiedOk += 1;
+  if (options.verify) {
+    for (const check of await checkAll(uids, async (uid) => {
+      const r = await checkV1(uid);
+      return options.selectionOnly
+        ? Object.assign(r, { problems: selectionProblems(r.published, r.snapshot) })
+        : r;
+    })) {
+      const failed = check.problems.some((p) => p.what === 'check');
+      if (!failed && !tally(check)) continue;
+      if (failed) counts.errors += 1;
+      if (check.problems.length === 0) counts.verifiedOk += 1;
+      else counts.verifiedMismatch += 1;
+      for (const p of check.problems) mismatches.push({ uid: check.uid, reason: describeProblem(p) });
+    }
+  } else {
+    for (const uid of uids) {
+      try {
+        if (options.apply && !options.force) {
+          const done = await progressCol.doc(uid).get();
+          if (done.exists && done.data() && done.data().status === 'done') {
+            counts.skippedAlreadyDone += 1;
+            continue;
           }
-        } else if (sameSnapshot(published, snapshot, { selectionOnly: options.selectionOnly })) {
-          counts.verifiedOk += 1;
-        } else {
-          counts.verifiedMismatch += 1;
-          mismatches.push({ uid, reason: 'differs' });
         }
-        continue;
+        if (!tally(await checkV1(uid)) || !options.apply) continue;
+
+        const run = await fsStore.rebuildV1(uid);
+        counts.rebuilt += 1;
+        counts.daysChanged += run.changed;
+        await progressCol.doc(uid).set(
+          {
+            status: 'done',
+            workoutDays: run.workoutDays,
+            at: admin.firestore.FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+      } catch (err) {
+        counts.errors += 1;
+        process.stderr.write(`  ERROR ${uid}: ${err && err.message}\n`);
       }
-
-      if (!options.apply) continue;
-
-      // Apply: replay the identical, already-computed day contributions
-      // through the Firestore store, then drop any day document the rebuild
-      // did not produce (history that has since been deleted).
-      const target = fsStore.firestoreStore(uid);
-      const keepIds = new Set();
-      for (const [id, day] of memory._days) {
-        keepIds.add(id);
-        await target.setDay(day.slot, day.dateKey, day);
-      }
-      await target.setSnapshot(snapshotFromLifts((snapshot && snapshot.lifts) || {}));
-      const state = await memory.getState();
-      await target.setState(state);
-      await target.flush();
-      await fsStore.pruneStaleDays(uid, keepIds);
-
-      counts.snapshotsWritten += 1;
-      await progressCol.doc(uid).set(
-        {
-          status: 'done',
-          workoutDays,
-          at: admin.firestore.FieldValue.serverTimestamp(),
-        },
-        { merge: true },
-      );
-    } catch (err) {
-      counts.errors += 1;
-      process.stderr.write(`  ERROR ${uid}: ${err && err.message}\n`);
     }
   }
 
@@ -271,7 +254,7 @@ async function main() {
   }
 
   if (options.verify) {
-    const clean = counts.verifiedMismatch === 0 && counts.verifiedMissing === 0 && counts.errors === 0;
+    const clean = counts.verifiedMismatch === 0 && counts.errors === 0;
     process.stdout.write(`\nVerification: ${clean ? 'CLEAN' : 'NOT CLEAN'}\n`);
     return clean ? 0 : 1;
   }

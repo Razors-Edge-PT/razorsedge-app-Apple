@@ -198,7 +198,7 @@ test('a back-filled weigh-in re-ranks Chin-Up days inside the refresh transactio
   }
 });
 
-test('the offline rebuild annotates exactly as the triggers do', async () => {
+test('the rebuild and the replay annotate exactly as the triggers do', async () => {
   const uid = freshUid();
   const db = admin.firestore();
   try {
@@ -208,9 +208,14 @@ test('the offline rebuild annotates exactly as the triggers do', async () => {
     await store.applyWorkoutDayTransactionally(uid, '2026-06-01', day);
     const published = await store.readPublishedSnapshot(uid);
 
-    const { snapshot } = await store.rebuildAthlete(uid, { apply: false });
-    delete published.updatedAtMs;
-    assert.deepEqual(snapshot, published);
+    const { checkV1 } = require('../showcase/replay_check');
+    const { snapshot, problems } = await checkV1(uid);
+    assert.deepEqual(problems, []);
+    const { updatedAtMs, ...record } = published;
+    assert.deepEqual(snapshot, record);
+
+    assert.equal((await store.rebuildV1(uid)).changed, 0, 'every day is already right');
+    assert.deepEqual(await store.readPublishedSnapshot(uid), published, 'nothing was rewritten');
   } finally {
     await wipe(uid);
   }

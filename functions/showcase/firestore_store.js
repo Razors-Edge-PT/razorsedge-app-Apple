@@ -39,7 +39,13 @@ const { parseWeightUnit, WEIGHT_UNIT_FIELD } = require('./weight_unit');
 const logger = require('firebase-functions/logger');
 const admin = require('firebase-admin');
 
-const { applyWorkoutDay, rebuildAll, refreshBodyweight, dayDocId } = require('./store');
+const {
+  applyWorkoutDay,
+  rebuildPage,
+  publishRebuilt,
+  refreshBodyweight,
+  dayDocId,
+} = require('./store');
 const {
   applyWorkoutDayV2,
   refreshV2,
@@ -500,11 +506,6 @@ function transactionReader(tx) {
   };
 }
 
-/** The batched, non-transactional store. Used by the offline backfill. */
-function firestoreStore(uid) {
-  return bufferedStore(uid, plainReader());
-}
-
 /** The transactional store. Used by the always-on trigger. */
 function transactionalStore(uid, tx) {
   return bufferedStore(uid, transactionReader(tx));
@@ -804,39 +805,59 @@ function bodyweightResolver(uid) {
   };
 }
 
-/**
- * Deterministic full rebuild for ONE athlete. Reads every date-keyed workout
- * document (paged) and never mutates or deletes one.
- *
- * `apply: false` computes the snapshot without writing anything, which is what
- * the migration's dry-run and verify modes use.
- */
-async function rebuildAthlete(uid, { apply = true, store } = {}) {
-  const entries = [];
-  const PAGE = 300;
-  let last = null;
-  for (;;) {
-    let q = userRef(uid)
-      .collection('workouts')
-      .orderBy(admin.firestore.FieldPath.documentId())
-      .limit(PAGE);
-    if (last) q = q.startAfter(last);
-    const page = await q.get();
-    if (page.empty) break;
-    for (const doc of page.docs) {
-      if (DATE_KEY_RE.test(doc.id)) entries.push([doc.id, doc.data()]);
-    }
-    last = page.docs[page.docs.length - 1];
-    if (page.size < PAGE) break;
-  }
+/** Dates per V1 rebuild transaction. At most five contributions each. */
+const V1_PAGE_DATES = 40;
+const V1_MAX_PASSES = 6;
 
-  const target = store ||
-    (apply
-      ? firestoreStore(uid)
-      : require('./store').memoryStore({ bodyweightAsOf: bodyweightResolver(uid) }));
-  const snapshot = await rebuildAll(target, entries);
-  if (target.flush) await target.flush();
-  return { snapshot, workoutDays: entries.length };
+/**
+ * Rebuilds ONE athlete's V1 projection from their workouts, while they train.
+ * Never writes a workout, a weigh-in or any media.
+ *
+ * Each page, and the publish, is one transaction (store.rebuildPage and
+ * store.publishRebuilt). Nothing is decided from an earlier read, so a live
+ * update made at any point is kept. Stopping part-way is safe: run it again.
+ *
+ * It repeats until a whole pass changes nothing. One pass is not enough. Until
+ * the first publish, the profile is on the previous formula, and the weigh-in
+ * trigger skips such a profile. A weigh-in for a page already done would be
+ * missed. The second pass starts after that publish, so it sees that weigh-in,
+ * and the trigger handles any later one.
+ *
+ * The clean last pass also proves that the stored contributions equal a fresh
+ * replay. `onStep` lets a test change something between transactions.
+ */
+async function rebuildV1(uid, options) {
+  const opts = Object.assign({ pageSize: V1_PAGE_DATES, maxPasses: V1_MAX_PASSES }, options);
+  const step = async (name, pass) => {
+    if (typeof opts.onStep === 'function') await opts.onStep(name, pass);
+  };
+  const run = (fn) => db().runTransaction(async (tx) => {
+    const store = transactionalStore(uid, tx);
+    const result = await fn(store);
+    await store.flush();
+    return result;
+  });
+  let changed = 0;
+  for (let pass = 1; pass <= opts.maxPasses; pass += 1) {
+    let from = '';
+    let latest = '';
+    let workoutDays = 0;
+    let changedNow = 0;
+    while (from !== null) {
+      const start = from;
+      const page = await run((store) => rebuildPage(store, start, opts.pageSize));
+      changedNow += page.changed;
+      workoutDays += page.workoutDays;
+      if (page.latestDateKey > latest) latest = page.latestDateKey;
+      from = page.next;
+      await step('page', pass);
+    }
+    const published = await run((store) => publishRebuilt(store, latest));
+    await step('publish', pass);
+    changed += changedNow;
+    if (pass > 1 && changedNow === 0 && !published) return { passes: pass, changed, workoutDays };
+  }
+  throw new Error(`training was still changing after ${opts.maxPasses} passes`);
 }
 
 /**
@@ -1022,19 +1043,6 @@ async function readPublishedSnapshot(uid) {
   return readSnapshotField(plainReader(), uid, SNAPSHOT_FIELD);
 }
 
-/** Removes every stale showcaseDays document for an athlete (rebuild hygiene). */
-async function pruneStaleDays(uid, keepIds) {
-  const q = await daysCol(uid).get();
-  const stale = q.docs.filter((d) => !keepIds.has(d.id));
-  const CHUNK = 400;
-  for (let i = 0; i < stale.length; i += CHUNK) {
-    const batch = db().batch();
-    for (const d of stale.slice(i, i + CHUNK)) batch.delete(d.ref);
-    await batch.commit();
-  }
-  return stale.length;
-}
-
 module.exports = {
   showcaseOnWorkoutWrite,
   showcaseOnWeightWrite,
@@ -1065,11 +1073,9 @@ module.exports = {
   refreshBodyweightTransactionally,
   weighInSinceDateKey,
   bodyweightResolver,
-  firestoreStore,
   transactionalStore,
-  rebuildAthlete,
+  rebuildV1,
   readPublishedSnapshot,
-  pruneStaleDays,
   daysCol,
   stateRef,
   publicRef,

@@ -37,6 +37,11 @@
 // this formula, a rebuild still running or failed, or a source still on
 // another formula. Inactive athletes are read like everyone else, so none can
 // be left behind on the old scale.
+//
+// The boards are built from private day scores, so one that is missing or
+// wrong would look right everywhere else. Before anything is approved,
+// checkAgainstWorkouts() therefore compares every athlete with a fresh replay
+// of their original workouts, and the script stops on any difference.
 
 'use strict';
 
@@ -44,6 +49,7 @@ const admin = require('firebase-admin');
 
 const showcaseFs = require('../showcase/firestore_store');
 const { isActive } = require('../showcase/rebuild_job');
+const { checkAll, checkV2, describeProblem } = require('../showcase/replay_check');
 const { canonicalJson } = require('../showcase/store');
 const { RE_POINTS_FORMULA_VERSION } = require('../showcase/re_points');
 const lbFs = require('./firestore_store');
@@ -590,6 +596,35 @@ async function previewBoard(periodKey, options) {
 }
 
 /**
+ * Compares every athlete who may be listed, and their planned entry on each of
+ * [periods], with a fresh replay of their workouts (showcase/replay_check.js).
+ * Read-only. Someone no board may list is checked only for a planned entry.
+ *
+ * Returns { checked, problems: [{ uid, reason }] }.
+ */
+async function checkAgainstWorkouts(periods, options) {
+  const opts = Object.assign({ nowMs: Date.now() }, options);
+  const uids = new Set();
+  for (const p of periods) for (const uid of await candidateUids(p)) uids.add(uid);
+  const planEntry = (periodKey, athlete) => planAthlete(periodKey, athlete).entry || null;
+  const results = await checkAll(
+    [...uids].sort(),
+    async (uid) => {
+      const r = await checkV2(uid, { nowMs: opts.nowMs, periods, planEntry });
+      const problems = r.shown === false
+        ? r.problems.filter((p) => p.what === 'planned entry')
+        : r.problems;
+      return { uid, problems };
+    },
+    opts.delaysMs ? { delaysMs: opts.delaysMs } : undefined,
+  );
+  return {
+    checked: results.length,
+    problems: results.flatMap((r) => r.problems.map((p) => ({ uid: r.uid, reason: describeProblem(p) }))),
+  };
+}
+
+/**
  * Switches [periodKey] in one transaction. Returns the plan with `applied`:
  * false when it was blocked, too large, or already settled. Safe to run again.
  * Throws, before reading any scores, unless the board is approved.
@@ -650,6 +685,7 @@ module.exports = {
   recoveryState,
   approve,
   previewBoard,
+  checkAgainstWorkouts,
   switchBoard,
   settleBoard,
 };

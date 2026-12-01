@@ -11,175 +11,19 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const path = require('node:path');
-const { spawnSync } = require('node:child_process');
-const admin = require('firebase-admin');
+const world = require('./helpers/world');
+const archive = require('../leaderboard/archive');
 
-const { activateScoring } = require('./helpers/activation');
-const { nextPeriodKey } = require('../leaderboard/monthly_performance');
-
-const BENCH = 'AmfUWbF1DH3I7qPAdh5k';
-const SQUAT = 'heeBViVINHO6tUScSd6y';
-const OLD = 'lb2-agg2-re4-e1rm1';
-const OLDER = 'lb2-agg2-re3-e1rm1';
-const CLOSED = '2026-08';
-
-let showcase;
-let lb;
-let ageFs;
-let medalsFs;
-let cutover;
-let guard;
-let reducer;
-let archive;
-let LIVE;
-let NEXT;
-let LATER;
-
-test.before(() => {
-  assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'run through `npm run test:emulator`');
-  if (!admin.apps.length) {
-    admin.initializeApp({ projectId: process.env.GCLOUD_PROJECT || 'rules-test' });
-  }
-  showcase = require('../showcase/firestore_store');
-  lb = require('../leaderboard/firestore_store');
-  ageFs = require('../leaderboard/age_firestore');
-  medalsFs = require('../leaderboard/medals_firestore');
-  cutover = require('../leaderboard/cutover');
-  guard = require('../leaderboard/board_formula');
-  reducer = require('../leaderboard/reducer');
-  archive = require('../leaderboard/archive');
-  LIVE = lb.currentPeriodKey();
-  NEXT = nextPeriodKey(LIVE);
-  LATER = nextPeriodKey(NEXT);
-});
-
-const db = () => admin.firestore();
-const NEW = () => reducer.LEADERBOARD_FORMULA_VERSION;
-
-/**
- * The cut-over reads every account, so each test starts with none. Scoring is
- * live, so the athletes it creates have entries. makeOld() then turns that
- * into what the last release left behind.
- */
-async function reset() {
-  const host = process.env.FIRESTORE_EMULATOR_HOST;
-  const project = process.env.GCLOUD_PROJECT || 'rules-test';
-  const res = await fetch(
-    `http://${host}/emulator/v1/projects/${project}/databases/(default)/documents`,
-    { method: 'DELETE' },
-  );
-  assert.equal(res.status, 200, 'emulator data cleared');
-  await activateScoring();
-}
-
-/** Approves the proposed boards, as the first --apply does. */
-async function approveAll(options) {
-  return cutover.approve(cutover.proposedPeriods(await cutover.inventory(options)), options);
-}
-
-/** The emulator can close a transaction under contention. Production retries. */
-async function retrying(fn) {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await fn();
-    } catch (err) {
-      const closed = /Transaction is invalid or closed|Transaction lock timeout|ABORTED|contention/i
-        .test(String(err && err.message));
-      if (!closed || attempt >= 6) throw err;
-    }
-  }
-}
-
-const workout = (...rows) => ({
-  exercises: rows.map(([exerciseId, weight, reps]) => ({
-    exerciseId, name: 'x', sets: [{ weight, reps }],
-  })),
-});
-
-/** What showcaseOnWorkoutWrite and the rebuild worker do for one write. */
-async function log(uid, dateKey, data) {
-  await db().collection('users').doc(uid).collection('workouts').doc(dateKey).set(data);
-  const v2 = await retrying(() => showcase.applyWorkoutDayV2Transactionally(uid, dateKey, data));
-  if (v2.changed && v2.path !== 'queued') await retrying(() => lb.applyForWorkout(uid, dateKey));
-  await retrying(() => showcase.runRebuildFor(uid));
-  await retrying(() => lb.refreshAllTimeForUser(uid, 'test'));
-}
-
-async function athlete(uid, bench, extra) {
-  await db().collection('users').doc(uid).set({ sex: 'M', dob: '1980-05-01', ...extra });
-  await db().collection('users_public').doc(uid).set({ username: uid });
-  await db().collection('users').doc(uid).collection('weights').add({
-    weight: 90, unit: 'kg', tod: 'am',
-    // Before every workout here: a set with no earlier weigh-in scores nothing.
-    timestamp: admin.firestore.Timestamp.fromMillis(Date.UTC(2024, 0, 1)),
-  });
-  await log(uid, `${CLOSED}-05`, workout([BENCH, bench, 5]));
-  await log(uid, `${LIVE}-01`, workout([BENCH, bench, 5], [SQUAT, bench + 40, 3]));
-}
-
-const entriesOf = async (p) => {
-  const q = await lb.periodRef(p).collection('entries').get();
-  return new Map(q.docs.map((d) => [d.id, d.data()]));
-};
-const formulasOn = async (p) =>
-  [...new Set([...(await entriesOf(p)).values()].map((e) => e.formulaVersion))].sort();
-
-/**
- * Puts [periods] back to how the last release left them, with nothing approved
- * for this formula: the moment after a deploy.
- */
-async function makeOld(periods) {
-  for (const p of periods) {
-    for (const [uid, e] of await entriesOf(p)) {
-      const scale = (o) => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [k, Math.round(v * 1.05)]));
-      const field = p === 'all_time' ? 'categoryBestUnits' : 'categoryTotalsUnits';
-      const units = scale(e[field]);
-      const { medalRankKeysOf } = require('../leaderboard/medals');
-      await lb.entryRef(p, uid).update({
-        formulaVersion: OLD,
-        [field]: units,
-        totalPointsUnits: Object.values(units).reduce((s, v) => s + v, 0),
-        medalRankKeys: medalRankKeysOf(uid, units, e.categoryDateKeys),
-      });
-    }
-    await lb.periodRef(p).set({
-      periodKey: p,
-      kind: p === 'all_time' ? 'allTime' : 'month',
-      status: p === CLOSED ? 'closed' : 'open',
-      formulaVersion: OLD,
-      [guard.BOARD_FORMULA_FIELD]: admin.firestore.FieldValue.delete(),
-    }, { merge: true });
-  }
-  await guard.activationRef().delete();
-  for (const p of periods) {
-    assert.deepEqual(await formulasOn(p), [OLD]);
-    await medalsFs.refreshMedals(p);
-  }
-}
-
-/** Every document under the paths a cut-over could touch. */
-async function dump() {
-  const out = {};
-  const add = async (q) => {
-    for (const d of (await q.get()).docs) out[d.ref.path] = d.data();
-  };
-  for (const c of ['leaderboards', 'leaderboardsAge', 'leaderboardMedals']) await add(db().collection(c));
-  await add(db().collectionGroup('entries'));
-  return JSON.parse(JSON.stringify(out));
-}
+const {
+  BENCH, SQUAT, OLD, OLDER, CLOSED, LIVE, NEXT, LATER, NEW,
+  admin, db, showcase, lb, ageFs, medalsFs, cutover, guard, nextPeriodKey,
+  reset, approveAll, retrying, workout, log, athlete, setVisible,
+  entriesOf, formulasOn, pointerOf, total, dayTotal, makeOld,
+  dump, completedMonth, awards,
+} = world;
 
 /** Midday in Auckland on [day] ('01' to '28') of the live month. */
 const liveDay = (day) => Date.parse(`${LIVE}-${day}T00:00:00Z`);
-
-const pointerOf = async (p) => (await lb.periodRef(p).get()).get(guard.BOARD_FORMULA_FIELD);
-const total = async (p, uid) => (await lb.entryRef(p, uid).get()).get('totalPointsUnits');
-
-/** The athlete's monthly total, straight from their day scores. */
-async function dayTotal(uid, p) {
-  const days = (await lb.daysCol(uid).where('periodKey', '==', p).get()).docs.map((d) => d.data());
-  return days.reduce((s, d) => s + d.totalPointsUnits, 0);
-}
 
 // ── Holding ─────────────────────────────────────────────────────────────────
 
@@ -295,25 +139,6 @@ test('nothing is remembered between transactions, so a later switch stops this c
 });
 
 // ── Completed months ────────────────────────────────────────────────────────
-
-/** Saves the choice, then runs what leaderboardOnVisibilityWrite does. */
-async function setVisible(uid, visible, nowMs) {
-  const ref = db().collection('users').doc(uid);
-  const before = (await ref.get()).data();
-  await ref.update({ leaderboardVisible: visible });
-  return lb.handleVisibilityWrite(uid, before, (await ref.get()).data(), nowMs || Date.now());
-}
-
-/** Everything public about the completed month. */
-async function completedMonth() {
-  const all = await dump();
-  return Object.fromEntries(Object.entries(all).filter(([k]) => k.split('/')[1] === CLOSED));
-}
-
-/** The awards alone: a refresh may renumber and restamp the snapshot. */
-async function awards(p) {
-  return JSON.stringify((await medalsFs.medalsRef(p).get()).get('categories'));
-}
 
 test('a completed month never changes with training, on either side of the switch', async () => {
   await reset();
@@ -1046,16 +871,7 @@ test('the inventory trusts the entries, so a missing marker never makes a rollba
 
 // ── The command an operator runs ────────────────────────────────────────────
 
-/** Runs the real script against this emulator. */
-function run(...args) {
-  const project = process.env.GCLOUD_PROJECT || 'rules-test';
-  const res = spawnSync(
-    process.execPath,
-    [path.join(__dirname, '..', 'scripts', 'cutover_leaderboard_formula.js'), '--project', project, ...args],
-    { env: process.env, encoding: 'utf8', timeout: 120000 },
-  );
-  return { code: res.status, out: `${res.stdout}${res.stderr}` };
-}
+const run = (...args) => world.runScript('cutover_leaderboard_formula.js', args);
 
 test('the script: inventory, dry run, blocked, approval, apply and verify, with no identities', async () => {
   assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'never against a real project');
