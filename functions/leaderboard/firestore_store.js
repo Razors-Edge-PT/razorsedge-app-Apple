@@ -289,7 +289,7 @@ function leaderboardStore(uid, reader, nowMs) {
  */
 async function applyRequestForUser(uid, request, nowMs) {
   const req = request || {};
-  return rebuildInstead(uid, () => db().runTransaction(async (tx) => {
+  const result = await rebuildInstead(uid, () => db().runTransaction(async (tx) => {
     const reader = showcaseFs.transactionReader(tx);
     await assertNotSuperseded(reader);
     const store = leaderboardStore(uid, reader, nowMs);
@@ -300,7 +300,13 @@ async function applyRequestForUser(uid, request, nowMs) {
     await store.flush();
     return r;
   }));
+  // Everything else was saved. Only the monthly profile could not be.
+  if (result.monthly === 'stale') await requestMixedRebuild(uid);
+  return result;
 }
+
+const requestMixedRebuild = (uid) =>
+  showcaseFs.requestRebuildFor(uid, { mode: 'full', reason: 'mixed-days' });
 
 /**
  * Runs [fn], a transaction for [uid]. If it stopped because it would have
@@ -313,7 +319,7 @@ async function rebuildInstead(uid, fn) {
   } catch (err) {
     if (!err.staleDays) throw err;
     logger.warn('leaderboard day scores are on another formula', { uid, error: err.message });
-    await showcaseFs.requestRebuildFor(uid, { mode: 'full', reason: 'mixed-days' });
+    await requestMixedRebuild(uid);
     return { path: 'queued', days: [], periods: [] };
   }
 }
@@ -946,6 +952,7 @@ module.exports = {
   handlePublicProfileWrite,
   leaderboardStore,
   applyRequestForUser,
+  rebuildInstead,
   applyOrEnqueue,
   applyForWorkout,
   applyForWeighIn,

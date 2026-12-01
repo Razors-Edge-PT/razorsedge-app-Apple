@@ -12,7 +12,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
 
-const { activateScoring } = require('./helpers/activation');
+const { activateScoring, setClock } = require('./helpers/activation');
 
 const BENCH = 'AmfUWbF1DH3I7qPAdh5k';
 const SQUAT = 'heeBViVINHO6tUScSd6y';
@@ -31,6 +31,8 @@ test.before(async () => {
   lb = require('../leaderboard/firestore_store');
   reCoefficient = require('../showcase/re_points').reCoefficient;
   await activateScoring();
+  // These tests train in September 2026, so that month must still be live.
+  setClock('2026-09-25');
 });
 
 const db = () => admin.firestore();

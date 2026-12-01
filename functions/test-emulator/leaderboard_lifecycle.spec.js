@@ -17,7 +17,7 @@ const { spawnSync } = require('node:child_process');
 
 const {
   BENCH, SQUAT, OLD, CLOSED, LIVE, NEXT, LATER, NEW,
-  admin, db, showcase, lb, ageFs, cutover, guard, nextPeriodKey,
+  admin, db, showcase, lb, ageFs, medalsFs, cutover, guard, nextPeriodKey,
   reset, approveAll, retrying, workout, log, weighIn, athlete, setVisible,
   entriesOf, formulasOn, total, dayTotal, makeOld, dump, publicMonth, awards, runScript,
 } = require('./helpers/world');
@@ -44,6 +44,15 @@ test.after(async () => {
 function startOf(periodKey) {
   let at = Date.parse(`${periodKey}-01T00:00:00Z`) - DAY;
   while (guard.currentMonthKey(at) < periodKey) at += HOUR;
+  return at;
+}
+/** The moment [periodKey] closes: noon on the 1st, on the New Zealand clock. */
+function closingTime(periodKey) {
+  const hour = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Pacific/Auckland', hour: '2-digit', hourCycle: 'h23',
+  });
+  let at = startOf(nextPeriodKey(periodKey));
+  while (Number(hour.format(at)) < 12) at += HOUR;
   return at;
 }
 const moveClock = (at) => {
@@ -114,10 +123,11 @@ test('a marker never opens a board without the whole authority, live or later', 
   const marked = guard.markerFields(authority);
   const cases = {
     'a marker and nothing else': [{}, marked],
-    'a formula without a generation': [{ authority, approval }, { entryFormulaVersion: NEW() }],
-    'a marker from another generation': [{ authority, approval }, { ...marked, entryGeneration: 2 }],
+    // In these three, only the later board's marker is wrong.
+    'a formula without a generation': [{ authority, approval }, { entryFormulaVersion: NEW() }, true],
+    'a marker from another generation': [{ authority, approval }, { ...marked, entryGeneration: 2 }, true],
     'a marker from another release': [
-      { authority, approval }, { entryFormulaVersion: V3, entryGeneration: 2 }],
+      { authority, approval }, { entryFormulaVersion: V3, entryGeneration: 2 }, true],
     'an approval whose authority was lost': [{ approval }, marked],
     'an authority that was never approved': [{ authority }, marked],
     'an approval from another generation': [
@@ -127,19 +137,21 @@ test('a marker never opens a board without the whole authority, live or later', 
   };
   await reset();
   await athlete('amy', 100);
-  for (const [name, [scoring, marker]] of Object.entries(cases)) {
+  for (const [name, [scoring, marker, liveIsOpen]] of Object.entries(cases)) {
     await db().recursiveDelete(lb.periodRef(LATER));
     await setScoring(scoring);
     await lb.periodRef(LATER).set({ periodKey: LATER, kind: 'month', status: 'open', ...marker });
     const before = (await lb.periodRef(LATER).get()).data();
     const live = await publicMonth(LIVE);
+    const was = await total(LIVE, 'amy');
 
     await log('amy', `${LATER}-03`, workout([BENCH, 110 + Math.random(), 5]));
     await log('amy', `${LIVE}-04`, workout([BENCH, 150 + Math.random(), 5]));
     assert.equal(await guard.openBoard(LATER), false, name);
     assert.equal((await entriesOf(LATER)).size, 0, `${name}: nothing was scored`);
     assert.deepEqual((await lb.periodRef(LATER).get()).data(), before, `${name}: its marker is the same`);
-    assert.deepEqual(await publicMonth(LIVE), live, `${name}: the live board is the same`);
+    if (liveIsOpen) assert.notEqual(await total(LIVE, 'amy'), was, `${name}: a good board still updates`);
+    else assert.deepEqual(await publicMonth(LIVE), live, `${name}: the live board is the same`);
     assert.ok(await dayTotal('amy', LATER) > 0, `${name}: the training is kept`);
   }
 });
@@ -289,10 +301,11 @@ test('an approval refuses while last month is settling, and if a new board has j
 // ── 2. Closed months (CR02) ─────────────────────────────────────────────────
 
 test('late work still counts until noon on the 1st, with its age score on the last day', async () => {
+  const noon = closingTime(LIVE);
   await ready();
   await switchAll();
   await db().doc('users/amy').update({ dob: `${Number(NEXT.slice(0, 4)) - 60}-${NEXT.slice(5)}-01` });
-  moveClock(startOf(NEXT) + 11.9 * HOUR);
+  moveClock(noon - 1);
   assert.equal(guard.phaseOf(LIVE), guard.Phase.SETTLING);
   const before = await total(LIVE, 'amy');
   await log('amy', `${LIVE}-02`, workout([BENCH, 160, 5], [SQUAT, 220, 5]));
@@ -312,8 +325,13 @@ test('late work still counts until noon on the 1st, with its age score on the la
     settling: (nowMs) => lb.unsettledWork(nowMs),
   });
   assert.deepEqual([out.unsettled.periodKey, out.unsettled.jobs >= 1], [LIVE, true]);
-  moveClock(startOf(NEXT) + 12 * HOUR);
+  moveClock(noon);
+  assert.equal(guard.phaseOf(LIVE), guard.Phase.CLOSED);
   assert.equal(await lb.unsettledWork(guard.clock.now()), null);
+  const final = await total(LIVE, 'amy');
+  await log('amy', `${LIVE}-02`, workout([BENCH, 180, 5], [SQUAT, 240, 5]));
+  assert.equal(await total(LIVE, 'amy'), final, 'from noon, it is too late');
+  assert.ok(await dayTotal('amy', LIVE) > final, 'but the training is kept');
 });
 
 test('two month ends later, nothing but privacy can change a closed month', async () => {
@@ -326,7 +344,7 @@ test('two month ends later, nothing but privacy can change a closed month', asyn
 
   let kg = 170;
   for (const at of [
-    startOf(NEXT) + 12 * HOUR, // the moment it closes
+    closingTime(LIVE), // the moment it closes
     startOf(LATER) + 3 * HOUR, // the second month end, while the next one settles
     startOf(LATER) + 20 * DAY,
     startOf(nextPeriodKey(LATER)) + 2 * DAY, // the third
@@ -371,6 +389,7 @@ test('two month ends later, nothing but privacy can change a closed month', asyn
 
     assert.deepEqual(await publicMonth(LIVE), result, new Date(at).toISOString());
     assert.equal(await awards(LIVE), won);
+    assert.equal((await lb.periodRef(LIVE).get()).get('status'), 'closed', 'the nightly job labelled it');
     // The training still counts everywhere else.
     assert.notEqual(await dayTotal('amy', LIVE), days);
     assert.ok(await total('all_time', 'amy') > allTime);
@@ -472,6 +491,22 @@ test('a month that closed after activation can be repaired, with privacy changes
     await refused(() => baselines.restoreMonth(baseline, LIVE, { nowMs: at }), /not a closed month/);
   }
   await refused(() => baselines.restoreMonth(baseline, '2001-01', { nowMs }), /not in this file/);
+});
+
+test('a closed month that had no awards never gains any, even when someone leaves and returns', async () => {
+  await reset();
+  for (const [uid, kg] of [['amy', 100], ['bea', 90]]) await athlete(uid, kg);
+  await medalsFs.medalsRef(CLOSED).delete();
+  const result = await publicMonth(CLOSED);
+  for (const visible of [false, true]) {
+    await setVisible('bea', visible);
+    assert.equal((await medalsFs.medalsRef(CLOSED).get()).exists, false, `visible: ${visible}`);
+  }
+  assert.deepEqual(await publicMonth(CLOSED), result);
+  assert.equal((await medalsFs.refreshMedals(CLOSED)).path, 'unchanged');
+  // A live board still gets its first medals.
+  await medalsFs.medalsRef(LIVE).delete();
+  assert.equal((await medalsFs.refreshMedals(LIVE)).path, 'written');
 });
 
 // ── 3. A switch that was interrupted ────────────────────────────────────────

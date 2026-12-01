@@ -847,7 +847,7 @@ async function settleBoard(periodKey, options) {
   if (phaseOf(periodKey, nowMs) === Phase.CLOSED) return { refreshed: 0, checked: 0, closed: true };
   await assertSwitched(periodKey);
   const uids = (await candidateUids(periodKey)).filter(isLeaderboardEligibleUid);
-  const results = await inBatches(uids, READ_CONCURRENCY, (uid) =>
+  const results = await inBatches(uids, READ_CONCURRENCY, (uid) => lbFs.rebuildInstead(uid, () =>
     db().runTransaction(async (tx) => {
       const reader = showcaseFs.transactionReader(tx);
       await assertSwitched(periodKey, reader);
@@ -857,7 +857,7 @@ async function settleBoard(periodKey, options) {
       else await recomputeMonth(store, periodKey);
       await store.flush();
       return 'refreshed';
-    }));
+    })));
   await recordStep(settledField(periodKey), (tx) => assertSwitched(periodKey, tx));
   return { refreshed: results.filter((r) => r === 'refreshed').length, checked: uids.length };
 }

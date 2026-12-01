@@ -27,14 +27,17 @@
 //
 // Together, these give this code its role:
 //   active      the authority names its formula. Only this role scores.
-//   candidate   never approved. It prepares private data and scores nothing.
-//   superseded  the authority has moved on. It scores nothing and rebuilds
-//               nothing. It hands training over to the current release.
+//   candidate   never approved, and newer than the authority's formula. It
+//               prepares private data and scores nothing.
+//   superseded  any other release. The authority has moved on from it, or
+//               passed it before it was ever approved. It scores nothing and
+//               rebuilds nothing. It hands training to the current release.
 //   unknown     the documents do not agree. It scores nothing.
 //
 // ── 2. A month closes, whatever its formula ─────────────────────────────────
 //   live      until the New Zealand month ends (later months count as live)
-//   settling  until noon on the 1st. A change saved just before midnight can
+//   settling  until noon on the 1st, New Zealand time (approved by the owner
+//             on 2 December 2026). A change saved just before midnight can
 //             still be processed late, or retried, and must not be lost.
 //   closed    from then on, for good. Its points, rankings and awards never
 //             change again. Only privacy can change it (archive.js), or a
@@ -97,9 +100,14 @@ const AUTHORITY_ID = 'authority';
 /** Generation 0: what production used before there was an authority (1.7.61). */
 const BASE_FORMULA = 'lb2-agg2-re4-e1rm1';
 
-/** How long a month still settles after it ends, in hours. See section 2. */
-const SETTLING_HOURS = 12;
-const SETTLING_MS = SETTLING_HOURS * 60 * 60 * 1000;
+/**
+ * The hour on the 1st when last month closes for good, on the New Zealand
+ * clock. The owner's permanent rule: never change it without their approval.
+ */
+const CLOSING_HOUR = 12;
+const HOUR_IN_NZ = new Intl.DateTimeFormat('en-GB', {
+  timeZone: BODYWEIGHT_TZ, hour: '2-digit', hourCycle: 'h23',
+});
 
 const BoardState = Object.freeze({ OPEN: 'open', HELD: 'held', ARCHIVED: 'archived' });
 const Role = Object.freeze({
@@ -136,23 +144,29 @@ function currentMonthKey(nowMs) {
   return localDateKey(new Date(nowMs || clock.now()), BODYWEIGHT_TZ).slice(0, 7);
 }
 
-/** Where [periodKey] is in its life. All time is always live. */
-function phaseOf(periodKey, nowMs) {
-  const now = nowMs || clock.now();
-  if (!isMonthPeriod(periodKey) || periodKey >= currentMonthKey(now)) return Phase.LIVE;
-  return periodKey >= currentMonthKey(now - SETTLING_MS) ? Phase.SETTLING : Phase.CLOSED;
-}
-
 /** The month before [periodKey]. */
 function previousMonthKey(periodKey) {
   const [y, m] = periodKey.split('-').map(Number);
   return new Date(Date.UTC(y, m - 2, 1)).toISOString().slice(0, 7);
 }
 
-/** The month that is settling now, or null. */
+/**
+ * The month that is settling now, or null. This uses the time on the clock,
+ * not the hours since midnight. They differ when daylight saving ends on the
+ * 1st (next on 1 April 2029).
+ */
 function settlingMonth(nowMs) {
-  const last = previousMonthKey(currentMonthKey(nowMs));
-  return phaseOf(last, nowMs) === Phase.SETTLING ? last : null;
+  const now = new Date(nowMs || clock.now());
+  const today = localDateKey(now, BODYWEIGHT_TZ);
+  if (!today.endsWith('-01') || Number(HOUR_IN_NZ.format(now)) >= CLOSING_HOUR) return null;
+  return previousMonthKey(today.slice(0, 7));
+}
+
+/** Where [periodKey] is in its life. All time is always live. */
+function phaseOf(periodKey, nowMs) {
+  const now = nowMs || clock.now();
+  if (!isMonthPeriod(periodKey) || periodKey >= currentMonthKey(now)) return Phase.LIVE;
+  return periodKey === settlingMonth(now) ? Phase.SETTLING : Phase.CLOSED;
 }
 
 // ── Authority ───────────────────────────────────────────────────────────────
@@ -184,19 +198,36 @@ function activationFrom(data) {
   return periods.every(valid) ? data : null;
 }
 
+/** The version numbers in a formula, such as [2, 2, 5, 2], or null (pure). */
+function versionsOf(formulaVersion) {
+  const m = /^lb(\d+)-agg(\d+)-re(\d+)-e1rm(\d+)$/.exec(String(formulaVersion));
+  return m ? m.slice(1).map(Number) : null;
+}
+
+/**
+ * Whether formula [a] is newer than [b] (pure): no version number is lower, and
+ * at least one is higher. Version numbers are never reused (ROLLOUT.md), so
+ * anything else is older, abandoned or unknown.
+ */
+function isNewer(a, b) {
+  const [x, y] = [versionsOf(a), versionsOf(b)];
+  if (!x || !y) return false;
+  return x.every((v, i) => v >= y[i]) && x.some((v, i) => v > y[i]);
+}
+
 /** This code's role (pure). See section 1. [approved]: its approval document exists. */
 function roleFrom(authority, approval, approved) {
   if (!authority) return Role.UNKNOWN;
-  const mine = authority.formulaVersion === LEADERBOARD_FORMULA_VERSION;
-  if (authority.generation === 0) {
-    // An approval without its authority means the authority was lost.
-    if (approved) return Role.UNKNOWN;
-    return mine ? Role.ACTIVE : Role.CANDIDATE;
-  }
-  if (mine) {
+  if (authority.formulaVersion === LEADERBOARD_FORMULA_VERSION) {
+    if (authority.generation === 0) return approved ? Role.UNKNOWN : Role.ACTIVE;
     return approval && approval.generation === authority.generation ? Role.ACTIVE : Role.UNKNOWN;
   }
-  return approved || LEADERBOARD_FORMULA_VERSION === BASE_FORMULA ? Role.SUPERSEDED : Role.CANDIDATE;
+  // An approval without any authority means the authority was lost.
+  if (authority.generation === 0 && approved) return Role.UNKNOWN;
+  // A release that was passed over can never be approved. If it counted as a
+  // candidate, it would keep taking training that the active one never sees.
+  if (approved || !isNewer(LEADERBOARD_FORMULA_VERSION, authority.formulaVersion)) return Role.SUPERSEDED;
+  return Role.CANDIDATE;
 }
 
 /** [target].get() through [reader] when there is one: a transaction, or a store's reader. */
@@ -227,7 +258,8 @@ function whyNotScoring({ role, authority }) {
   if (role === Role.ACTIVE) return null;
   if (role === Role.CANDIDATE) return `${LEADERBOARD_FORMULA_VERSION} is not approved`;
   if (role === Role.SUPERSEDED) {
-    return `${LEADERBOARD_FORMULA_VERSION} was replaced by ${authority.formulaVersion} (generation ${authority.generation})`;
+    return `${LEADERBOARD_FORMULA_VERSION} was replaced by ${authority.formulaVersion} `
+      + `(generation ${authority.generation})`;
   }
   return 'the scoring authority and approval do not agree';
 }
@@ -356,7 +388,7 @@ module.exports = {
   BoardState,
   Phase,
   Role,
-  SETTLING_HOURS,
+  CLOSING_HOUR,
   activationFrom,
   activationRef,
   assertNotSuperseded,
@@ -369,6 +401,7 @@ module.exports = {
   currentMonthKey,
   heldBoards,
   isBoardPeriod,
+  isNewer,
   markerFields,
   openBoard,
   phaseOf,

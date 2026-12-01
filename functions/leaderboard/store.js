@@ -40,6 +40,7 @@ const {
   monthEntryFromDays,
   allTimeEntryFromSnapshot,
 } = require('./reducer');
+const { isLeaderboardEligibleUid } = require('./eligibility');
 const { liveWindow, nextPeriodKey, needsPerformance, monthlySnapshot } = require('./monthly_performance');
 const { scoringSexOf } = require('../showcase/re_points');
 const { resolveBodyweights, canonicalJson } = require('../showcase/store');
@@ -125,15 +126,23 @@ function legacyDates(live, monthDays) {
   return live.flatMap((p) => monthDays.get(p).filter(needsPerformance).map((d) => d.dateKey));
 }
 
+/** The first day score that another formula made, or undefined (pure). */
+function otherFormula(days) {
+  return days.find((d) => d && d.formulaVersion !== LEADERBOARD_FORMULA_VERSION);
+}
+
 /**
  * Throws an error with `staleDays` set unless every day score in [days] used
  * this code's formula. A total carries one formula, so adding up any other
  * would mix formulas and hide it. This can happen while two releases run side
  * by side. The caller's transaction writes nothing, and a full rebuild must be
  * requested instead.
+ *
+ * Call it only for a score that is about to be shown. Removing a hidden or
+ * excluded athlete shows none, so nothing may stop it.
  */
 function assertOneFormula(days, periodKey) {
-  const other = days.find((d) => d && d.formulaVersion !== LEADERBOARD_FORMULA_VERSION);
+  const other = otherFormula(days);
   if (!other) return;
   throw Object.assign(
     new Error(`a score in ${periodKey} is on ${other.formulaVersion || 'no formula'}`),
@@ -143,10 +152,13 @@ function assertOneFormula(days, periodKey) {
 
 /**
  * Publishes the monthly profile snapshot from [monthDays], which must hold
- * every live month. Returns 'set', or 'unchanged' (nothing is written).
+ * every live month. Returns 'set', 'unchanged' (nothing is written), or
+ * 'stale': its day scores mix formulas, so nothing is written and the caller
+ * must request a full rebuild. It does not throw, because that would also undo
+ * a removal in the same transaction.
  */
 async function publishMonthly(store, live, monthDays) {
-  for (const p of live) assertOneFormula(monthDays.get(p), p);
+  if (live.some((p) => otherFormula(monthDays.get(p)))) return 'stale';
   const next = monthlySnapshot(live, monthDays, LEADERBOARD_FORMULA_VERSION);
   if (sameDoc(next, await store.getMonthlySnapshot())) return 'unchanged';
   await store.setMonthlySnapshot(next);
@@ -236,8 +248,9 @@ async function recomputeDates(store, dateKeys, v2ByDate) {
     }
   }
 
+  const listed = visible && isLeaderboardEligibleUid(store.uid);
   for (const p of periods) {
-    assertOneFormula(monthDays.get(p), p);
+    if (listed) assertOneFormula(monthDays.get(p), p);
     const entry = visible ? monthEntryFromDays(store.uid, p, monthDays.get(p), identity) : null;
     if (entry) await store.setEntry(p, entry);
     else await store.deleteEntry(p);
@@ -253,9 +266,9 @@ async function recomputeDates(store, dateKeys, v2ByDate) {
  */
 async function recomputeMonth(store, periodKey) {
   const days = await store.listRePointDaysForPeriod(periodKey);
-  assertOneFormula(days, periodKey);
   const identity = await store.getPublicProfile();
   const visible = await visibleOf(store);
+  if (visible && isLeaderboardEligibleUid(store.uid)) assertOneFormula(days, periodKey);
   const entry = visible ? monthEntryFromDays(store.uid, periodKey, days, identity) : null;
   if (entry) await store.setEntry(periodKey, entry);
   else await store.deleteEntry(periodKey);

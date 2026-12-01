@@ -106,8 +106,15 @@ test('a damaged approval opens nothing', async () => {
   await reset();
   await athlete('amy', 100);
   await makeOld([LIVE, 'all_time']);
-  const good = { formulaVersion: NEW(), firstMonth: LIVE, periods: [LIVE, 'all_time'] };
+  const authority = { generation: 1, formulaVersion: NEW() };
+  const good = { ...authority, firstMonth: LIVE, periods: [LIVE, 'all_time'] };
+  await guard.authorityRef().set(authority);
+  await guard.activationRef().set(good);
+  // Only what is wrong with each one below can hold this board.
+  assert.equal((await guard.boardStateOf(LATER)).state, 'open');
   for (const bad of [
+    { ...good, generation: 2 },
+    { ...good, generation: '1' },
     { ...good, formulaVersion: OLD },
     { ...good, firstMonth: 'all_time' },
     { ...good, periods: 'all_time' },
@@ -117,8 +124,8 @@ test('a damaged approval opens nothing', async () => {
   ]) {
     await guard.activationRef().set(bad);
     assert.equal((await guard.boardStateOf(LATER)).state, 'held', JSON.stringify(bad));
-    await assert.rejects(() => cutover.switchBoard(LIVE), /not approved/);
-    await assert.rejects(() => cutover.approve([LIVE, NEXT, 'all_time']), /damaged/);
+    await assert.rejects(() => cutover.switchBoard(LIVE), /authority and approval do not agree/);
+    await assert.rejects(() => cutover.approve([LIVE, NEXT, 'all_time']), /damaged|do not agree/);
     assert.equal(cutover.recoveryState(await cutover.inventory()).state, 'unclear');
   }
   assert.deepEqual(await formulasOn(LIVE), [OLD]);
@@ -729,10 +736,14 @@ async function monthlyProfileProblems(nowMs) {
 }
 
 test('future months switch too, and a retry after midnight keeps to the approved list', async () => {
-  // Noon on the 10th, then just after midnight on the 1st, New Zealand time.
+  // Around noon on the 10th, New Zealand time. Then, on the 1st, at about 1 am
+  // (still settling) and at 1 pm or later (closed).
   const during = Date.parse(`${LIVE}-10T00:00:00Z`);
-  const midnight = Date.parse(`${NEXT}-01T00:00:00Z`);
-  for (const stoppedAfter of [0, 1]) {
+  const at1am = Date.parse(`${NEXT}-01T00:00:00Z`) - 12 * 60 * 60 * 1000;
+  const closedAt = Date.parse(`${NEXT}-01T01:00:00Z`);
+  for (const [stoppedAfter, midnight, kind] of [
+    [0, at1am, 'settling'], [1, at1am, 'settling'], [0, closedAt, 'closed'], [1, closedAt, 'closed'],
+  ]) {
     await reset();
     await athlete('amy', 100);
     await athlete('bea', 90);
@@ -748,7 +759,7 @@ test('future months switch too, and a retry after midnight keeps to the approved
 
     // Interrupted. The month ends, and the run is repeated.
     const inv = await cutover.inventory({ nowMs: midnight });
-    assert.equal(inv.boards.find((b) => b.periodKey === LIVE).kind, 'completed');
+    assert.equal(inv.boards.find((b) => b.periodKey === LIVE).kind, kind);
     assert.equal(cutover.recoveryState(inv).state, 'part-way');
     assert.deepEqual(
       cutover.recoveryState(inv).waiting.filter((step) => step.startsWith('switch')),
@@ -759,7 +770,10 @@ test('future months switch too, and a retry after midnight keeps to the approved
     await assert.rejects(() => cutover.approve([...list, CLOSED], { nowMs: midnight }), /completed month/);
     for (const p of inv.approval.periods) {
       const plan = await cutover.switchBoard(p, { nowMs: midnight });
-      assert.deepEqual(plan.blockers, [], p);
+      // Only a month that switched before it closed is already final.
+      const final = kind === 'closed' && p === LIVE && stoppedAfter === 1;
+      assert.equal(!!plan.closed, final, p);
+      if (!final) assert.deepEqual(plan.blockers, [], p);
     }
     for (const p of inv.approval.periods) await cutover.settleBoard(p, { nowMs: midnight });
     await cutover.publishLive({ nowMs: midnight });

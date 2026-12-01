@@ -28,9 +28,11 @@ All three are written only by the server. Clients cannot read the first two, and
 | Role | When | What it may do |
 |---|---|---|
 | **Active** | The authority names its formula. From generation 1, the approval must have the same generation. | Score |
-| **Candidate** | It has never been approved, and it is not generation 0's formula | Prepare private data. Score nothing. |
-| **Superseded** | The authority has moved on from it | Score nothing and rebuild nothing. Hand training over (below). |
+| **Candidate** | It has never been approved, and its version is **newer** than the authority's | Prepare private data. Score nothing. |
+| **Superseded** | Any other release. The authority has moved on from it, or a later release was approved before it was. | Score nothing and rebuild nothing. Hand training over (below). |
 | **Unknown** | The documents disagree | Score nothing |
+
+**Newer** means that no version number in the formula is lower, and at least one is higher. Version numbers are never reused, so a release that was passed over can never be approved. If it stayed a candidate, it would keep taking training that the active release never sees.
 
 **A board belongs to a release only if its formula and generation both match the authority.** The two are always written together. A marker left behind, or copied from another board, never opens one. A board marked by another release is held, even when it is empty.
 
@@ -51,10 +53,11 @@ This uses the New Zealand clock and **nothing that is stored**, so nothing can k
 | **Settling** | Midnight to **noon on the 1st** | The active release. A change saved just before midnight can be processed late, or retried. |
 | **Closed** | From noon on the 1st, **permanently** | Privacy, or a named repair |
 
-- **If daylight saving ends on the 1st,** the month closes 12 hours after midnight, at 11 am.
+**The owner approved noon, New Zealand time, as the permanent closing time on 2 December 2026** (`CLOSING_HOUR`). Never change it without their approval.
+
+- **It is always noon on the clock,** even when daylight saving ends on the 1st. Noon is then 13 hours after midnight (next on 1 April 2029).
 - **While a month settles,** its age scores, silver and medals still follow its entries. Ages are taken on **the last day of the month**. At 3:30 am, the nightly job retries waiting work, and logs an error if anything is left. That leaves hours to fix it before noon.
 - **After a month closes,** later changes to its training never change its result. They still count for the athlete's profile, personal analytics and All Time.
-- **The closing time** is `SETTLING_HOURS`. Everyone's result depends on it, so treat a change to it as a scoring decision.
 
 ### A switch that was interrupted
 This is the **only** exception. If an approved month closes before its switch, its board is missing the training saved while it was held. The cut-over command can still switch it, but:
@@ -90,7 +93,7 @@ The marker decides a board's formula, not its entries. So one late entry from an
 | Opting back in (`archive.js`) | Restores exact copies. It never re-scores. |
 | Names and photos | Live boards only, and never scores |
 | Age trigger and nightly age job | Live and settling months, and All Time. On a closed month, they can only remove. |
-| Medals | Worked out only from the entries. A board this release cannot score keeps its formula. |
+| Medals | Worked out only from the entries. A board this release cannot score keeps its formula. A closed month that had no medals never gains any. |
 | Nightly job | Does nothing if its release has been replaced. Opens only boards the active release may open. |
 | Publishers | Copy stored entries and never score. They have their own fence (`age_firestore.js`). |
 | Cut-over (`cutover.js`) | Every step checks the authority, in the same transaction as its write |

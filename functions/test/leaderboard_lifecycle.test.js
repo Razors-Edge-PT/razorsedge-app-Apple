@@ -15,10 +15,13 @@ const { LEADERBOARD_FORMULA_VERSION: MINE, scoreDay } = require('../leaderboard/
 const { memoryLeaderboardStore, recomputeDates, recomputeMonth } = require('../leaderboard/store');
 const { runReconciliation } = require('../leaderboard/reconcile');
 const { runDailyLeaderboardMaintenance } = require('../leaderboard/firestore_store');
+const { EXCLUDED_LEADERBOARD_UIDS } = require('../leaderboard/eligibility');
 const job = require('../showcase/rebuild_job');
 
 const { Phase, Role, phaseOf, settlingMonth, previousMonthKey } = guard;
+/** A later release, and an earlier one that was approved before this one. */
 const THEIRS = 'lb2-agg2-re6-e1rm3';
+const EARLIER = 'lb2-agg2-re5-e1rm1';
 
 /** A New Zealand wall-clock time. [offset] is +12 in winter and +13 in summer. */
 const nz = (text, offset = '+13:00') => Date.parse(`${text}${offset}`);
@@ -49,12 +52,32 @@ test('New Zealand decides, in winter, and when daylight saving ends on the 1st',
   assert.equal(phaseOf('2026-06', nz('2026-06-30T23:59', '+12:00')), Phase.LIVE);
   assert.equal(phaseOf('2026-06', nz('2026-07-01T11:59', '+12:00')), Phase.SETTLING);
   assert.equal(phaseOf('2026-06', nz('2026-07-01T12:00', '+12:00')), Phase.CLOSED);
-  // 1 April 2029 is a Sunday: the clocks go back at 3 am, so 12 hours after
-  // midnight is 11 am.
+  // 1 April 2029 is a Sunday. The clocks go back at 3 am, so noon is 13 hours
+  // after midnight. The owner's rule is noon, not 12 hours.
   assert.equal(phaseOf('2029-03', nz('2029-03-31T23:59')), Phase.LIVE);
   assert.equal(phaseOf('2029-03', nz('2029-04-01T00:00')), Phase.SETTLING);
-  assert.equal(phaseOf('2029-03', nz('2029-04-01T10:59', '+12:00')), Phase.SETTLING);
-  assert.equal(phaseOf('2029-03', nz('2029-04-01T11:00', '+12:00')), Phase.CLOSED);
+  assert.equal(phaseOf('2029-03', nz('2029-04-01T11:00', '+12:00')), Phase.SETTLING);
+  assert.equal(phaseOf('2029-03', nz('2029-04-01T11:59', '+12:00')), Phase.SETTLING);
+  assert.equal(phaseOf('2029-03', nz('2029-04-01T12:00', '+12:00')), Phase.CLOSED);
+  assert.equal(guard.CLOSING_HOUR, 12, 'approved by the owner on 2 December 2026');
+});
+
+test('every month for 20 years closes at exactly noon on the 1st in New Zealand', () => {
+  const clockIn = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Pacific/Auckland', dateStyle: 'short', timeStyle: 'medium',
+  });
+  for (let i = 0; i < 240; i += 1) {
+    const month = new Date(Date.UTC(2026, 11 + i, 1)).toISOString().slice(0, 7);
+    const next = new Date(Date.UTC(2027, i, 1)).toISOString().slice(0, 7);
+    // Noon there is 23:00 or 00:00 UTC. Use the one its own clock calls noon.
+    const noon = [0, 1].map((h) => Date.parse(`${next}-01T00:00:00Z`) - h * 60 * 60 * 1000)
+      .find((at) => clockIn.format(at) === `${next}-01 12:00:00`);
+    assert.ok(noon, next);
+    assert.equal(phaseOf(month, noon - 1), Phase.SETTLING, next);
+    assert.equal(settlingMonth(noon - 1), month);
+    assert.equal(phaseOf(month, noon), Phase.CLOSED, next);
+    assert.equal(settlingMonth(noon), null);
+  }
 });
 
 test('only the month that has just ended can settle', () => {
@@ -104,6 +127,7 @@ test('only an agreeing authority and approval make a release active', () => {
   const base = guard.authorityFrom(null);
   const mine = (generation) => ({ generation, formulaVersion: MINE });
   const theirs = { generation: 2, formulaVersion: THEIRS };
+  const earlier = { generation: 1, formulaVersion: EARLIER };
   for (const [authority, approval, approved, role] of [
     [base, null, false, Role.CANDIDATE],
     [mine(1), { generation: 1 }, true, Role.ACTIVE],
@@ -113,7 +137,11 @@ test('only an agreeing authority and approval make a release active', () => {
     [base, { generation: 1 }, true, Role.UNKNOWN], // the authority was lost
     [theirs, { generation: 1 }, true, Role.SUPERSEDED],
     [theirs, null, true, Role.SUPERSEDED], // even if its own approval is damaged
-    [theirs, null, false, Role.CANDIDATE], // the next release, not approved yet
+    [earlier, null, false, Role.CANDIDATE], // the next release, not approved yet
+    [earlier, { generation: 1 }, true, Role.SUPERSEDED], // approved, then replaced
+    // Never approved, but a later release was. It can never be approved now.
+    [theirs, null, false, Role.SUPERSEDED],
+    [{ generation: 1, formulaVersion: 'something-else' }, null, false, Role.SUPERSEDED],
     [null, { generation: 1 }, true, Role.UNKNOWN],
     [null, null, false, Role.UNKNOWN],
   ]) {
@@ -121,6 +149,25 @@ test('only an agreeing authority and approval make a release active', () => {
     assert.equal(got, role, JSON.stringify([authority, approval, approved]));
     assert.equal(guard.whyNotScoring({ role: got, authority }) === null, role === Role.ACTIVE);
   }
+});
+
+test('a formula is newer only when no version number is lower and one is higher', () => {
+  const { isNewer } = guard;
+  const at = (lb, agg, re, e1rm) => `lb${lb}-agg${agg}-re${re}-e1rm${e1rm}`;
+  for (const newer of [at(2, 2, 6, 2), at(2, 2, 5, 3), at(3, 2, 5, 2), at(2, 3, 5, 2), at(2, 2, 10, 2)]) {
+    assert.equal(isNewer(newer, at(2, 2, 5, 2)), true, newer);
+    assert.equal(isNewer(at(2, 2, 5, 2), newer), false, newer);
+  }
+  // 10 is higher than 9, the same is not newer, and up-and-down is neither.
+  assert.equal(isNewer(at(2, 2, 10, 2), at(2, 2, 9, 2)), true);
+  assert.equal(isNewer(MINE, MINE), false);
+  assert.equal(isNewer(at(2, 2, 6, 1), at(2, 2, 5, 2)), false);
+  assert.equal(isNewer(at(2, 2, 5, 2), at(2, 2, 6, 1)), false);
+  for (const bad of [null, undefined, '', 'lb2', `${MINE}x`, ` ${MINE}`]) {
+    assert.equal(isNewer(bad, MINE), false);
+    assert.equal(isNewer(MINE, bad), false);
+  }
+  assert.equal(isNewer(MINE, guard.BASE_FORMULA), true, 'this release can replace 1.7.61');
 });
 
 test('a board belongs to an authority only when its formula and generation both match', () => {
@@ -223,6 +270,47 @@ test('a total is never made from day scores on different formulas', async () => 
     await assert.rejects(() => recomputeDates(store, [`${P}-03`]), (err) => err.staleDays === true);
     assert.equal(store._entries.size, 0, 'nothing was published');
   }
+});
+
+test('mixed day scores never stop a hidden or excluded athlete from being removed', async () => {
+  const P = '2026-12';
+  const day = (d, formulaVersion) => ({
+    formulaVersion, dateKey: d, periodKey: P, totalPointsUnits: 100, categories: {},
+  });
+  for (const [uid, leaderboardVisible] of [['amy', false], [EXCLUDED_LEADERBOARD_UIDS[0], true]]) {
+    for (const update of [
+      (store) => recomputeMonth(store, P),
+      (store) => recomputeDates(store, [`${P}-03`]),
+    ]) {
+      const store = memoryLeaderboardStore(uid, {
+        v2Days: [], publicProfile: { username: uid }, leaderboardVisible,
+      });
+      await store.setRePointDay(`${P}-01`, day(`${P}-01`, MINE));
+      await store.setRePointDay(`${P}-02`, day(`${P}-02`, guard.BASE_FORMULA));
+      await store.setEntry(P, { uid, totalPointsUnits: 5 });
+      await update(store);
+      assert.equal(store._entries.size, 0, `${uid} is removed`);
+    }
+  }
+});
+
+test('a monthly profile that would mix formulas starts the whole job again', async () => {
+  const fresh = { ...job.newJob(null, { mode: 'full' }, 1), phase: job.Phase.LB_MONTHS, months: [] };
+  let patch = null;
+  const io = {
+    now: () => 2,
+    getJob: async () => fresh,
+    v2: {},
+    leaderboard: { refreshAllTime: async () => 'set', refreshMonthly: async () => 'stale' },
+    unit: async (expect, fn) => {
+      patch = await fn({ job: fresh, lb: { setState: async () => assert.fail('it is not finished') } });
+      return true;
+    },
+  };
+  // This is its first step, so its points version is current.
+  await job.rebuildStep(io);
+  assert.deepEqual([patch.mode, patch.generation, patch.phase],
+    ['full', fresh.generation + 1, job.newJob(null, { mode: 'full' }, 1).phase]);
 });
 
 // ── A release that has been replaced ────────────────────────────────────────

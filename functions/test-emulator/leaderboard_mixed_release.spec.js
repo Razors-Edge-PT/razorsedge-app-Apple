@@ -57,6 +57,8 @@ async function production() {
   for (const p of [CLOSED, LIVE, 'all_time']) {
     assert.deepEqual([...(await entriesOf(p)).keys()].sort(), ['amy', 'bea', 'cat'], p);
     assert.deepEqual(await formulasOn(p), [OLD], p);
+    assert.equal(runAs('OLD', 'medals', p).path, 'written');
+    for (const uid of ['amy', 'bea', 'cat']) assert.ok((await awards(p)).includes(`"${uid}"`), `${p} ${uid}`);
   }
 }
 

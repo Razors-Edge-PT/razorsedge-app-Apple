@@ -330,7 +330,9 @@ async function stepLbMonths(io, job) {
   }
   return io.unit(job, async ({ lb, job: fresh }) => {
     await L.refreshAllTime(lb);
-    await L.refreshMonthly(lb);
+    if ((await L.refreshMonthly(lb)) === 'stale') {
+      return newJob(fresh, { mode: 'full', reason: 'mixed-days' }, io.now());
+    }
     if ((fresh.touches || 0) !== (fresh.lbTouches || 0)) {
       const cycles = (fresh.cycles || 0) + 1;
       if (cycles > MAX_CYCLES) {

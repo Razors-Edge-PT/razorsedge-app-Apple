@@ -120,7 +120,18 @@ async function scoreClosed(uid, p) {
     periodKey: p, kind: 'month', status: 'closed', ...guard.markerFields(authority),
   }, { merge: true });
   await lb.entryRef(p, uid).set(entry);
-  await retrying(() => medalsFs.refreshMedals(p));
+  await awardMedals(p);
+}
+
+/** Awards [p]'s medals while its month is live. A closed month never gains any. */
+async function awardMedals(p) {
+  const { now } = guard.clock;
+  if (p !== 'all_time') guard.clock.now = () => Date.parse(`${p}-15T00:00:00Z`);
+  try {
+    await retrying(() => medalsFs.refreshMedals(p));
+  } finally {
+    guard.clock.now = now;
+  }
 }
 
 /**
@@ -133,7 +144,8 @@ async function setVisible(uid, visible, nowMs) {
   const before = (await ref.get()).data();
   await ref.update({ leaderboardVisible: visible });
   const after = (await ref.get()).data();
-  return retrying(() => lb.handleVisibilityWrite(uid, before, after, nowMs || Date.now()));
+  // The same clock as everything else, in case a test has moved it.
+  return retrying(() => lb.handleVisibilityWrite(uid, before, after, nowMs || guard.clock.now()));
 }
 
 const entriesOf = async (p) => {
@@ -184,7 +196,8 @@ async function makeOld(periods) {
     // Any medals here were awarded on the new formula. A held board keeps its
     // medals' formula, so start again from its entries.
     await medalsFs.medalsRef(p).delete();
-    await medalsFs.refreshMedals(p);
+    await awardMedals(p);
+    assert.ok((await medalsFs.medalsRef(p).get()).exists, `${p} has medals`);
   }
 }
 
@@ -204,13 +217,16 @@ async function completedMonth() {
   return Object.fromEntries(Object.entries(await dump()).filter(([k]) => k.split('/')[1] === CLOSED));
 }
 
-/** Everything public about [p], without the update times a refresh may change. */
+/**
+ * Every public result of [p]. It leaves out update times, which a refresh may
+ * change, and the label the nightly job adds once a month has closed.
+ */
 async function publicMonth(p) {
   const strip = (v) => {
     if (Array.isArray(v)) return v.map(strip);
     if (!v || typeof v !== 'object') return v;
     return Object.fromEntries(Object.entries(v)
-      .filter(([k]) => !['updatedAt', 'revision'].includes(k)).map(([k, x]) => [k, strip(x)]));
+      .filter(([k]) => !['updatedAt', 'revision', 'status', 'closedAt'].includes(k)).map(([k, x]) => [k, strip(x)]));
   };
   return Object.fromEntries(Object.entries(await dump())
     .filter(([k]) => k.split('/')[1] === p).map(([k, v]) => [k, strip(v)]));

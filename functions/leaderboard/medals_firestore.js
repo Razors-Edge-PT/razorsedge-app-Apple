@@ -77,6 +77,9 @@ const entryOf = (d) => Object.assign({ uid: d.id }, d.data());
  * that formula would match no entry and erase every medal, for example when
  * one athlete opts out of a completed month. Null when such a board has
  * neither medals nor an entry that names its formula.
+ *
+ * A closed month keeps the awards it closed with. Privacy can move others up,
+ * but a month that closed with no awards never gains any.
  */
 async function medalFormulas(periodKey, tx, prev) {
   const { state } = await boardStateOf(periodKey, tx);
@@ -88,6 +91,7 @@ async function medalFormulas(periodKey, tx, prev) {
   if (prev && typeof prev.formulaVersion === 'string') {
     return { formulaVersion: prev.formulaVersion, rePointsFormulaVersion: prev.rePointsFormulaVersion || null };
   }
+  if (state === BoardState.ARCHIVED) return null;
   const any = await tx.get(entriesCol(periodKey).limit(1));
   const formulaVersion = any.empty ? null : any.docs[0].get('formulaVersion');
   if (typeof formulaVersion !== 'string') return null;

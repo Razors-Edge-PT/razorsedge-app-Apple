@@ -16,7 +16,7 @@ const { spawnSync } = require('node:child_process');
 
 const {
   BENCH, SQUAT, OLD, CLOSED, LIVE, NEXT, NEW, PROJECT,
-  db, lb, ageFs, medalsFs, cutover, guard,
+  db, showcase, lb, ageFs, medalsFs, cutover, guard,
   reset, approveAll, workout, log, athlete, setVisible,
   entriesOf, formulasOn, pointerOf, total, dayTotal, makeOld,
   dump, completedMonth, awards, runScript,
@@ -146,11 +146,23 @@ for (const stage of ['before any switch', 'part-way through the switch', 'after 
     assert.deepEqual(restored, closed, 'entries, age scores, silver and the board');
     assert.deepEqual((await proof.get()).data(), { fingerprint: 'abc', mediaId: 'm1' });
 
-    // An instance of the abandoned release that is still running writes nothing.
+    // An instance of the abandoned release is still running. Whether or not it
+    // was ever approved, it writes nothing, and hands the training over.
     const now = JSON.stringify(await dump());
-    await log('bea', `${LIVE}-05`, workout([BENCH, 180, 5]));
+    const scores = async () => JSON.stringify(
+      (await lb.daysCol('bea').get()).docs.map((d) => [d.id, d.get('formulaVersion')]));
+    const days = await scores();
+    const failure = await log('bea', `${LIVE}-05`, workout([BENCH, 180, 5])).then(() => null, (err) => err);
+    assert.equal(failure && failure.superseded, true, `${failure && failure.stack}`);
     assert.equal(NEW() === RECOVERY, false);
     assert.equal(JSON.stringify(await dump()), now);
+    assert.equal(await scores(), days, 'not even a private score');
+    await showcase.handOverIfSuperseded('bea', failure);
+    assert.equal(act('worker', 'bea'), 'done');
+    const late = (await lb.daysCol('bea').doc(`${LIVE}-05`).get()).data();
+    assert.equal(late.formulaVersion, RECOVERY);
+    assert.equal(await total(LIVE, 'bea'), await dayTotal('bea', LIVE), 'it counts on the live board');
+    assert.equal(archiveScript('--compare', '--file', file).code, 0, 'and changed no closed month');
   });
 }
 
@@ -215,7 +227,7 @@ test('a changed month is found and repaired, without bringing anyone back', asyn
   assert.match(wrong.out, /REFUSED\. Nothing was changed: this is not the approved file/);
   const liveMonth = apply('--periods', LIVE, '--sha256', sha);
   assert.equal(liveMonth.code, 1);
-  assert.match(liveMonth.out, /is not a completed month/);
+  assert.match(liveMonth.out, /is not a closed month/);
   assert.match(apply('--periods', '2025-02', '--sha256', sha).out, /2025-02: REFUSED.*not in this file/);
   assert.equal(JSON.stringify(await dump()), damaged);
   await lb.entryRef('2025-02', 'zed').delete();

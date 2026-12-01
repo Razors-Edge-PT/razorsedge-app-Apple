@@ -383,13 +383,16 @@ test('a run stopped after any step is never called clean, and finishing it chang
 test('settling and publishing are refused until the boards have switched', async () => {
   await team();
   await makeOld([LIVE, 'all_time', CLOSED]);
-  await assert.rejects(() => cutover.settleBoard(LIVE), /has not been approved and switched/);
-  await assert.rejects(() => cutover.publishLive(), /has not been approved and switched/);
-  await approveAll();
-  await assert.rejects(() => cutover.settleBoard(LIVE), /has not been approved and switched/);
+  const { LEADERBOARD_FORMULA_VERSION: mine } = require('../leaderboard/reducer');
+  const refusedWith = (fn, message) => assert.rejects(fn, { refused: true, message });
+  await refusedWith(() => cutover.settleBoard(LIVE), `${mine} is not approved`);
+  await refusedWith(() => cutover.publishLive(), `${mine} is not approved`);
+  const { approval } = await approveAll();
+  await refusedWith(() => cutover.settleBoard(LIVE), `${LIVE} has not been switched`);
   await cutover.switchBoard(LIVE);
   await cutover.settleBoard(LIVE);
-  await assert.rejects(() => cutover.publishLive(), /has not been approved and switched/);
+  const next = approval.periods.find((p) => p !== LIVE);
+  await refusedWith(() => cutover.publishLive(), `${next} has not been switched`);
   assert.equal(run('--apply', '--periods', LIST).code, 0);
   assert.ok(admin.apps.length);
 });

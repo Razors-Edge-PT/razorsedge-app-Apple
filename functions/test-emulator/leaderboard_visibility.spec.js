@@ -252,7 +252,13 @@ test('a concurrent opt-out wins over recomputations racing it', async () => {
 
 test('test/demo exclusions remain excluded even with a saved "visible"', async () => {
   const { recomputeMonth } = require('../leaderboard/store');
-  const day = { dateKey: `${LIVE}-02`, periodKey: LIVE, totalPointsUnits: 5000000, categories: { horizontalPress: { pointsUnits: 5000000 } } };
+  const { BASE_FORMULA } = require('../leaderboard/board_formula');
+  const { LEADERBOARD_FORMULA_VERSION } = require('../leaderboard/reducer');
+  const day = {
+    formulaVersion: LEADERBOARD_FORMULA_VERSION,
+    dateKey: `${LIVE}-02`, periodKey: LIVE, totalPointsUnits: 5000000,
+    categories: { horizontalPress: { pointsUnits: 5000000 } },
+  };
   const resum = (uid) => db().runTransaction(async (tx) => {
     const store = lb.leaderboardStore(uid, showcase.transactionReader(tx));
     await recomputeMonth(store, LIVE);
@@ -262,7 +268,8 @@ test('test/demo exclusions remain excluded even with a saved "visible"', async (
   const control = await makeAthlete('control');
   for (const uid of [demo, control]) {
     await db().collection('users').doc(uid).set({ leaderboardVisible: true, sex: 'M' }, { merge: true });
-    await lb.daysCol(uid).doc(day.dateKey).set(day);
+    // Even a score on another formula must not stop the removal.
+    await lb.daysCol(uid).doc(day.dateKey).set(uid === demo ? { ...day, formulaVersion: BASE_FORMULA } : day);
     await lb.entryRef(LIVE, uid).set({ uid, totalPointsUnits: 999, username: 'stale' });
     await resum(uid);
   }

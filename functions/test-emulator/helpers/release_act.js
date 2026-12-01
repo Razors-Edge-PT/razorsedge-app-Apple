@@ -9,6 +9,7 @@
 //   release_act.js <root> worker <uid>
 //   release_act.js <root> all-time <uid>
 //   release_act.js <root> visible <uid> <true|false>
+//   release_act.js <root> medals <periodKey>
 //   release_act.js <root> nightly
 //   release_act.js <root> e1rm
 
@@ -96,6 +97,11 @@ const actions = {
     await ref.update({ leaderboardVisible: value === 'true' });
     const after = (await ref.get()).data();
     return { result: await retrying(() => lb.handleVisibilityWrite(uid, before, after, Date.now())) };
+  },
+  // leaderboardMedalsOnEntryWrite
+  async medals(periodKey) {
+    const r = await retrying(() => load('leaderboard/medals_firestore').refreshMedals(periodKey));
+    return { path: r.path };
   },
   // leaderboardReconcileDaily
   nightly: () => orHandOver(null, async () => {
