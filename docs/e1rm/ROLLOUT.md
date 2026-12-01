@@ -209,15 +209,19 @@ Do all of this, in order, and record the results. **A successful deploy does not
 
 1. Run the `gcloud run services list` command again. **Each of the 13** must have a **new revision with 100% of the traffic**. No other revision may have any, including through a tag. Service names are in lower case.
 2. **Wait 10 minutes** after the last revision got all its traffic. Old code that had already started can keep running until then (the longest limit is 9 minutes). Event retries go to the new revision.
-3. Write down the time the wait ended, in UTC. Then check that none of the 13 **old** revisions, from your saved list, has logged anything since. This must print nothing:
+3. Write down the time the wait ended, in UTC. Then check that none of the 13 **old** revisions, from your saved list, has logged anything since. This builds the filter and copies it:
    ```powershell
    $since = "<that time, for example 2026-12-10T01:30:00Z>"
    $old = @("<old revision 1>", "<...all 13 from your saved list>")
    if ($old.Count -ne 13) { throw "Expected 13 old revisions" }
    $names = ($old | ForEach-Object { 'resource.labels.revision_name="' + $_ + '"' }) -join ' OR '
-   gcloud logging read "resource.type=cloud_run_revision AND timestamp>=$since AND ($names)" --project goodlift-us-storage --limit 20 --freshness=1d --format="value(timestamp,resource.labels.revision_name)"
+   $filter = 'resource.type="cloud_run_revision" AND timestamp>="' + $since + '" AND (' + $names + ')'
+   $filter | Set-Clipboard
+   $filter
    ```
-   Run the same query with a time **before** the deployment too. It must find entries. If it finds none, the query is wrong and proves nothing. Quiet functions may log nothing at all, so this check supports steps 1 and 2 and **never replaces them**.
+   Paste it into **Logs Explorer** for `goodlift-us-storage`, with a time range that covers it. It must find nothing. **Don't pass this filter to `gcloud` from PowerShell 5.1.** It removes the quotes, so the filter would be wrong.
+
+   Then change only the time, to one **before** the deployment, and run it again. It **must** find entries. If it finds none, the filter is wrong and proves nothing. Quiet functions may log nothing at all, so this check supports steps 1 and 2 and **never replaces them**.
 4. In the Firestore console, `profileRebuildJobs` must have nothing `queued`, `running` or `error`. Any error must be understood first.
 5. Confirm that nobody is running a script from an older checkout.
 
