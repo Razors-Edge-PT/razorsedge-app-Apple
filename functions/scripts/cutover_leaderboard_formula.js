@@ -92,6 +92,9 @@ function parseArgs(argv) {
   return out;
 }
 
+/** How long something took, to plan and record the hold (V01, ROLLOUT.md). */
+const took = (sinceMs) => `${((Date.now() - sinceMs) / 1000).toFixed(1)} s`;
+
 const hash = (uid) => crypto.createHash('sha256').update(uid).digest('hex').slice(0, 8);
 
 function report(plan, maxWrites) {
@@ -214,16 +217,20 @@ async function main(argv) {
   const previewAll = async (list) => {
     const plans = [];
     for (const p of list) {
+      const started = Date.now();
       const plan = await cutover.previewBoard(p, opts);
-      w(`${report(plan, cutover.MAX_WRITES)}\n`);
+      w(report(plan, cutover.MAX_WRITES));
+      w(`  time to check:      ${took(started)}\n`);
       plans.push(plan);
     }
     return plans;
   };
 
   const plans = await previewAll(periods);
+  const replayStarted = Date.now();
   const workouts = await cutover.checkAgainstWorkouts(periods, opts);
-  w(`${workoutReport(workouts)}\n`);
+  w(workoutReport(workouts));
+  w(`  time to replay:     ${took(replayStarted)}\n`);
   if (options.verify) {
     const published = await cutover.checkLive(opts);
     w(`${publishedReport(published)}\n`);
@@ -271,10 +278,12 @@ async function main(argv) {
   else if (approved.added.length) w(`APPROVED ${approved.added.join(', ')} as well.`);
   else w(`Using the list approved on ${approved.approval.approvedOn}.`);
 
+  const applyStarted = Date.now();
   for (const p of periods) {
+    const started = Date.now();
     const plan = await cutover.switchBoard(p, opts);
     if (plan.applied) {
-      w(`${p}: SWITCHED (${plan.writes} writes in one transaction)`);
+      w(`${p}: SWITCHED (${plan.writes} writes in one transaction). It took ${took(started)}, with any retries`);
     } else if (cutover.isSettled(plan)) {
       w(`${p}: already on this formula, nothing to change`);
     } else {
@@ -290,6 +299,7 @@ async function main(argv) {
   }
   await cutover.publishLive(opts);
   w('Website and app snapshots published');
+  w(`Switching, settling and publishing took ${took(applyStarted)}`);
   w('\nChecking the result…\n');
   const settled = (await previewAll(periods)).every(cutover.isSettled);
   const published = await cutover.checkLive(opts);

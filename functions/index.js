@@ -88,8 +88,9 @@ function num(v) {
 // -------------------------
 // Fires only on users/{uid}/re_daily, which current app builds no longer write
 // (older installed builds may). Kept because it still produces the re_daily
-// Home feed posts and users_public.rePoints, which the buddy list in
-// approve_requests_screen.dart reads. The RE Points leaderboard does NOT use
+// Home feed posts and users_public.rePoints, which the buddy list in older app
+// versions reads. Current versions use the official All Time leaderboard
+// (lib/social/buddy_scores.dart). The RE Points leaderboard does NOT use
 // anything here — see leaderboard/.
 exports.repointsMonthlyAggregator = onDocumentWritten(RE_DAILY_PATH, async (event) => {
   const uid = event.params?.uid;

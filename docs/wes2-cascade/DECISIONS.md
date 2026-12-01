@@ -240,8 +240,8 @@ For independent review (specified behaviour, not defects):
 * R-2 A lighter generated weight becomes the next set's anchor, and only an
   entered RIR above 2.5 lets a later generated weight rise. The rule is
   unchanged, but the anchor can now fall further.
-* R-3 The tolerance is absolute, so it triggers more on heavy lifts. A
-  synthetic sweep with reps free (a script modelling the solver, not weighted
+* R-3 (**measured on the previous curve, not on GoodLift**) The tolerance is
+  absolute, so it triggers more on heavy lifts. A synthetic sweep with reps free (a script modelling the solver, not weighted
   by real use) changed about 7% of group A cases at 40–100 kg and 20% at
   102.5–250 kg on a 2.5 kg grid, and 28% at 40–250 kg on a 1.25 kg grid.
 
@@ -256,8 +256,11 @@ and worked-example tests now choose. With GoodLift, the default:
   increment it is 148.75, a miss of 0.166;
 * the R-1 example is **67.5 × 11** (a miss of 0.103), so it no longer needs a
   much lighter weight. The R-1 rule can still produce one for other sets;
-* the percentages in R-3 were measured on the old curve and have **not** been
-  measured again. R-2 still applies.
+* the percentages in R-3 were measured on the previous curve and have **not**
+  been measured again. **Do not use them to change the 1.2 kg tolerance.**
+  First measure them again with GoodLift, and record the fixture or group of
+  athletes, the curve, the increments, and how often it triggers in each load
+  range. The bench example above does not rely on them. R-2 still applies.
 
 ## Open
 

@@ -63,6 +63,7 @@ Record the exact release SHA. Deployment and AAB production must use that same s
 
 Determine deployment needs from the changes since the relevant deployment baseline and live state, not just the latest commit or dirty files.
 
+- **Scoring changes have their own guide.** If `LEADERBOARD_FORMULA_VERSION` (or a version it is built from) differs from the live functions, or its boards have not all been switched, follow `docs/e1rm/ROLLOUT.md` instead of this section. Deploying even one affected function starts a hold on the live boards, and the guide's deploy order protects completed months. The deploy, each rebuild and the list of boards need separate approvals, and Internal Testing comes first. An app release request does not include any of them. Never redeploy functions from before the formula guard.
 - Client-only changes require no Firebase deployment.
 - Trace changes in shared Functions helpers to every affected exported function. Build a precise `--only` list using selectors such as `functions:exportName`; do not use the broad `npm run deploy` script by default.
 - Deploy changed Firestore rules, indexes or Storage rules with their appropriate selectors. Before replacing rules/index configuration, reconcile unexpected production drift with the intended change. Preserve compatibility with installed app versions.

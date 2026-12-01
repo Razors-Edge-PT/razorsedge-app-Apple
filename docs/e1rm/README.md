@@ -4,7 +4,7 @@ GoodLift estimates a one-rep max (E1RM) for two separate purposes.
 
 | | Official | Personal |
 |---|---|---|
-| **Used for** | Leaderboards, RE Points, medals, age scores, profile records, coach check-ins | Training hints, top sets, comparisons, Top Sets, Analytics |
+| **Used for** | Leaderboards, RE Points, medals, age scores, profile records, coach check-ins, the order of the friends list | Training hints, top sets, comparisons, Top Sets, Analytics |
 | **Formula** | Always GoodLift | GoodLift by default. Each athlete can choose another for each exercise. |
 | **Reps** | Completed reps only | Completed reps + recorded RIR |
 | **Where** | `functions/showcase/e1rm_spec.js`. `officialE1rm` in `lib/e1rm.dart` matches it exactly. | `E1rmFormula` in `lib/e1rm.dart` |
@@ -66,13 +66,21 @@ users/{uid}/block_planner/exercise_formulas
 - The existing `block_planner` rules already cover it, so **no rules change is needed**. The athlete, their assigned coach and the super admin can read and change it.
 - Older app versions open `block_planner/current_block` directly and never list the collection, so the extra document does not affect them. This was checked in the current code and in a sample of older commits.
 - `ExerciseFormulaPreferences` keeps devices in step and tells screens when a choice changes. That rebuilds the history index, so past sets are ranked again from the recorded workouts.
-- The first hints wait up to 2 seconds for the saved choice. A save waits up to 8 seconds for the server. Offline, it stays queued.
+- The first hints wait up to 2 seconds for the saved choice. A save waits up to 8 seconds for the server, and is only reported as **saved** once the server accepts it. Until then it is **queued**, and is sent again after a restart.
+- If the server refuses a queued choice, for example because a coach has lost access, the app says so and shows the formula that is really saved.
+- Saving only a formula in the WES2 settings cog never changes the block, so it also works offline. If other settings changed too, the block is saved first.
 
 ### Temporary formulas
 
 Top Sets and Analytics can show results with another formula. It changes the top sets, their order, the E1RMs and the trend line. It is kept only in that screen's state and is never saved. Closing the screen, choosing another exercise or changing athlete goes back to the saved formula.
 
-"Sort by Top E1RM" loads the athlete's full history, because a top set can be on any page.
+"Sort by Top E1RM" loads the athlete's full history, because a top set can be on any page. Until every workout, and every weigh-in it needs, has loaded, it says **Partial ranking**. After a failure, **Retry** continues from where it stopped, and loads nothing twice. Changing athlete or exercise drops any results still loading.
+
+- **Bodyweight exercises** use the weigh-in recorded on or before each workout's day. Weigh-ins load 200 at a time (`lib/top_sets_weigh_ins.dart`), back to the oldest workout shown and the weigh-in used that day. "BW not loaded" means it has not loaded yet. "BW not recorded" means there is none. A weight is never guessed.
+- **Which rows belong to an exercise** is decided by one rule, shared with Analytics (`exerciseHistoryTarget`). IDs ignore letter case, different IDs are never merged, and a name-only row is used only when it can belong to just one exercise.
+- **Reads:** each workout is read once, 50 at a time. Weigh-ins are read only for bodyweight exercises. The exercise catalogue is read only when a row has no ID, or an ID that is just its name. **Not measured yet:** real phone timings on long histories (V04 in ROLLOUT.md).
+
+The saved-workout summary only reads. It groups rows by recorded ID, and never adds a row without an ID to an exercise that has one. Workouts are edited in WES2.
 
 ## Set 2+ hints
 
@@ -86,7 +94,13 @@ The Set 2+ search and its **1.2 kg tolerance have not changed**. It scores with 
 
 ## One formula on each leaderboard
 
-`functions/leaderboard/board_formula.js` stops a board from ever mixing formulas, and `cutover.js` is the only way a board changes formula. **This applies to every future scoring change**, including adding a lift, because those also change `LEADERBOARD_FORMULA_VERSION`. Each one needs the cut-over in [ROLLOUT.md](ROLLOUT.md).
+`functions/leaderboard/board_formula.js` stops a board from ever mixing formulas. Nothing scores on a new formula until it is approved with an exact list of boards, and `cutover.js` is the only way an existing board changes formula. **Completed months never change, except for privacy removals.** `leaderboard_archive.js` proves that, and can repair them.
+
+**This applies to every future scoring change**, including adding a lift, because those also change `LEADERBOARD_FORMULA_VERSION`. Each one needs [ROLLOUT.md](ROLLOUT.md).
+
+## Coach check-ins
+
+They always use the official formula. When it changes, an E1RM PB is praised only if its set was recorded after the rebuild began, or it was also a PB under the previous formula (`functions/coach/provenance.js`). Anything that cannot be decided is not praised. Heaviest-weight and rep PBs do not use the formula, so they are unaffected. Every formula version needs its curve in `functions/coach/e1rm_versions.js`, and a test checks this.
 
 ## Tests
 
@@ -94,9 +108,17 @@ The Set 2+ search and its **1.2 kg tolerance have not changed**. It scores with 
 |---|---|
 | Formulas, limits, inverses and Dart/JavaScript match | `test/e1rm_formula_test.dart`, `functions/test/showcase_reducer.test.js` |
 | Hints when a formula does not cover a set | `test/e1rm_out_of_range_hints_test.dart` |
-| Saved formulas and the picker | `test/exercise_e1rm_preferences_test.dart` |
+| Saved formulas and the picker | `test/exercise_e1rm_preferences_test.dart`, `test/exercise_formula_sync_test.dart`, `test/wes2_cog_formula_save_test.dart` |
+| Bodyweight loads in BB3 hints | `test/bb3_bodyweight_load_test.dart` |
 | Temporary formulas on the real screens | `test/e1rm_analysis_selector_test.dart` |
 | Set 2+ with all four formulas | `test/wes2_setn_solver_test.dart` (`wes2_setn_cascade_test.dart` runs Brzycki and GoodLift) |
-| Board guard and cut-over | `functions/test-emulator/leaderboard_formula_cutover.spec.js`, `functions/test/leaderboard_cutover.test.js` |
+| Full-history Top Sets, weigh-ins and shared matching | `test/top_sets_history_test.dart` |
+| Saved-workout summary | `test/saved_workout_summary_test.dart` |
+| Friends list order | `test/buddy_scores_test.dart` |
+| Board guard, approval and cut-over | `functions/test-emulator/leaderboard_formula_cutover.spec.js`, `functions/test/leaderboard_cutover.test.js` |
+| Rebuilds while people train | `functions/test-emulator/showcase_rebuild.spec.js` |
+| Recovery, and completed months | `functions/test-emulator/leaderboard_recovery.spec.js` |
+| Website and app snapshots | `functions/test-emulator/leaderboard_publish.spec.js` |
+| Coach praise and rebuilds | `functions/test-emulator/coach_rebaseline.spec.js`, `functions/test/coach_provenance.test.js` |
 
 Worked examples of a training rule use Brzycki, which matches the old curve up to 25 total reps, so they keep their original numbers. `test/support/fixed_formula.dart` sets the formula for a test.
