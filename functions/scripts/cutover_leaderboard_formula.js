@@ -1,28 +1,33 @@
 #!/usr/bin/env node
 'use strict';
 
-// Switches leaderboard boards to the deployed scoring formula, one whole board
-// at a time (leaderboard/cutover.js). Follow docs/e1rm/ROLLOUT.md. Deploying a
-// new formula only HOLDS the boards; this is the step that changes standings,
-// so it needs its own approval.
+// Approves the deployed scoring formula, then switches each approved
+// leaderboard board to it, one whole board at a time (leaderboard/cutover.js).
+// Follow docs/e1rm/ROLLOUT.md. Deploying a new formula only HOLDS the boards;
+// this is the step that changes standings, so it needs its own approval.
 //
 // SAFETY CONTRACT
-//   * Dry run by default: one consistent read per board, no writes.
+//   * Dry run by default: reads only, no writes.
+//   * The first --apply must name every board in the dry run's list with
+//     --periods. The list is saved before anything switches. A retry uses the
+//     saved list, even after midnight on the 1st, and needs no --periods.
+//   * It can never approve or re-score a completed month.
 //   * Each board changes in ONE transaction: its entries, age entries, silver,
 //     medals and formula marker together. Nobody can read a mixed board.
 //   * Every board is checked before any is switched. If one is blocked, nothing
-//     is switched.
-//   * Only the current month and all time, unless a board is named. A completed
-//     month also needs --include-closed, because it changes a past result.
+//     is approved or switched.
 //   * Safe to run again: a board that is already right is left alone.
 //   * Prints counts and shortened hashes, never names, IDs or birth dates.
 //
 // Modes:
-//   (default)  dry run
-//   --apply    check every board, switch them, refresh the website, verify
-//   --verify   check that each board is on this formula and matches its sources
+//   (default)    dry run
+//   --inventory  what every board holds, and how to recover from there
+//   --apply      check every board, save the approval, switch the boards,
+//                refresh the website, verify
+//   --verify     check that each approved board is on this formula and matches
+//                its sources
 //
-// Exit codes: 0 done or ready   1 not ready, or not verified   2 could not run
+// Exit codes: 0 done or ready   1 not ready, not verified or unclear   2 could not run
 
 const crypto = require('crypto');
 
@@ -32,25 +37,25 @@ function usage() {
   return [
     'Leaderboard formula cut-over (read docs/e1rm/ROLLOUT.md first)',
     '',
+    '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --inventory',
     '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage            (dry run)',
-    '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --apply',
+    '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --apply --periods "<the list from the dry run>"',
     '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --verify',
     '',
     'Options:',
-    '  --period <YYYY-MM|all_time>  a board to use instead of the two live ones (repeatable)',
-    '  --include-closed             allow completed months named with --period',
-    '  --drop-unscorable            on completed months, remove entries whose account is gone',
+    '  --periods "<a,b,c>"  the boards being approved, exactly as the dry run lists them.',
+    '                       After the first --apply it is not needed. A longer list can',
+    '                       only add months that are not over.',
   ].join('\n');
 }
 
 function parseArgs(argv) {
   const out = {
     projectId: DEFAULT_PROJECT_ID,
-    periods: [],
+    periods: null,
     apply: false,
     verify: false,
-    includeClosed: false,
-    dropUnscorable: false,
+    inventory: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -62,19 +67,23 @@ function parseArgs(argv) {
       return v;
     };
     if (arg === '--project') out.projectId = value();
-    else if (arg === '--period') out.periods.push(value());
+    else if (arg === '--periods') out.periods = value().split(',').map((p) => p.trim());
     else if (arg === '--apply') out.apply = true;
     else if (arg === '--verify') out.verify = true;
-    else if (arg === '--include-closed') out.includeClosed = true;
-    else if (arg === '--drop-unscorable') out.dropUnscorable = true;
+    else if (arg === '--inventory') out.inventory = true;
     else if (arg === '--help' || arg === '-h') out.help = true;
     else throw new Error(`Unknown option: ${arg}`);
   }
-  if (out.apply && out.verify) throw new Error('Choose either --apply or --verify, not both');
-  for (const p of out.periods) {
-    if (p !== 'all_time' && !/^\d{4}-(0[1-9]|1[0-2])$/.test(p)) throw new Error(`Not a board: ${p}`);
+  if ([out.apply, out.verify, out.inventory].filter(Boolean).length > 1) {
+    throw new Error('Choose only one of --apply, --verify and --inventory');
   }
-  out.periods = [...new Set(out.periods)];
+  if (out.periods) {
+    if (!out.apply) throw new Error('--periods only works with --apply');
+    for (const p of out.periods) {
+      if (p !== 'all_time' && !/^\d{4}-(0[1-9]|1[0-2])$/.test(p)) throw new Error(`Not a board: ${p}`);
+    }
+    out.periods = [...new Set(out.periods)].sort();
+  }
   return out;
 }
 
@@ -82,7 +91,7 @@ const hash = (uid) => crypto.createHash('sha256').update(uid).digest('hex').slic
 
 function report(plan, maxWrites) {
   const lines = [
-    `── ${plan.periodKey}${plan.closed ? ' (COMPLETED MONTH)' : ''} ──`,
+    `── ${plan.periodKey}${plan.closed ? ' (now over, but approved while it was current)' : ''} ──`,
     `  on this formula:    ${plan.open ? 'yes' : 'no'}`,
     `  entries now:        ${JSON.stringify(plan.from)}`,
     `  entries after:      ${plan.athletes}`,
@@ -102,6 +111,31 @@ function report(plan, maxWrites) {
   return lines.join('\n');
 }
 
+/** What every board holds, then anything that does not add up. */
+function inventoryReport(inv, recovery) {
+  const lines = [`Every board (the New Zealand month is ${inv.current}):`];
+  for (const b of inv.boards) {
+    lines.push(
+      `  ${b.periodKey.padEnd(8)} ${b.kind.padEnd(9)} marked ${b.marker || 'with nothing'}`,
+      `    entries ${JSON.stringify(b.entries)}  age ${JSON.stringify(b.ages)}  medals ${b.medals || 'none'}`,
+    );
+  }
+  lines.push(`Approved: ${inv.approval
+    ? `${inv.approval.periods.join(', ')} (on ${inv.approval.approvedOn})`
+    : 'nothing'}`);
+  if (recovery.waiting.length) lines.push(`Still to switch: ${recovery.waiting.join(', ')}`);
+  lines.push(`State: ${recovery.state}`);
+  for (const x of recovery.problems) lines.push(`  PROBLEM ${x.periodKey || 'approval'}: ${x.problem}`);
+  return lines.join('\n');
+}
+
+const RECOVERY = {
+  'not-started': 'Standings have not changed. Keep these functions, and fix forward before any --apply.',
+  'part-way': 'Keep these functions. Fix the cause, then run --apply again. It uses the saved list.',
+  switched: 'Keep these functions. If the scores are wrong, release a correction as a new formula version.',
+  unclear: 'STOP and treat this as switched. Keep these functions, and settle each problem above first.',
+};
+
 async function main(argv) {
   const options = parseArgs(argv);
   const w = (s) => process.stdout.write(`${s}\n`);
@@ -116,20 +150,42 @@ async function main(argv) {
   const { LEADERBOARD_FORMULA_VERSION } = require('../leaderboard/reducer');
 
   const nowMs = Date.now();
-  const periods = options.periods.length ? options.periods : ageFs.liveBoards(nowMs);
-  const closed = periods.filter((p) => cutover.isClosedMonth(p, nowMs));
-  const mode = options.apply ? 'APPLY' : options.verify ? 'verify' : 'dry run';
+  const opts = { nowMs };
+  let mode = 'dry run';
+  if (options.apply) mode = 'APPLY';
+  else if (options.verify) mode = 'verify';
+  else if (options.inventory) mode = 'inventory';
   w(`Leaderboard formula cut-over — mode: ${mode}`);
-  w(`Project: ${options.projectId}   To: ${LEADERBOARD_FORMULA_VERSION}   Boards: ${periods.join(', ')}\n`);
-  if (closed.length && !options.includeClosed && !options.verify) {
-    w(`Completed months need --include-closed, because this changes their results: ${closed.join(', ')}`);
+  w(`Project: ${options.projectId}   To: ${LEADERBOARD_FORMULA_VERSION}\n`);
+
+  const inv = await cutover.inventory(opts);
+  const recovery = cutover.recoveryState(inv);
+  w(`${inventoryReport(inv, recovery)}\n`);
+  if (options.inventory) {
+    w('Putting back functions from before the formula guard: REFUSED');
+    for (const r of recovery.refusals) w(`  ${r}`);
+    w(`\nTo recover: ${RECOVERY[recovery.state]}`);
+    return recovery.state === 'unclear' ? 1 : 0;
+  }
+  if (options.verify && !inv.approval) {
+    w('Verification: NOT CLEAN (this formula is not approved)');
     return 1;
   }
 
-  const opts = { nowMs, dropUnscorable: options.dropUnscorable };
-  const previewAll = async () => {
+  const saved = inv.approval && inv.approval.periods;
+  const periods = options.periods || saved || cutover.proposedPeriods(inv);
+  // Switching a board puts right whatever is wrong on it. Nothing here can put
+  // right a problem anywhere else, so one of those stops everything.
+  const elsewhere = recovery.problems.filter((x) => !periods.includes(x.periodKey));
+  if (elsewhere.length && !options.verify) {
+    w('NOT READY. Nothing was changed. Settle the problems above first.');
+    return 1;
+  }
+
+  w(`Boards to switch: ${periods.join(', ')}\n`);
+  const previewAll = async (list) => {
     const plans = [];
-    for (const p of periods) {
+    for (const p of list) {
       const plan = await cutover.previewBoard(p, opts);
       w(`${report(plan, cutover.MAX_WRITES)}\n`);
       plans.push(plan);
@@ -137,9 +193,9 @@ async function main(argv) {
     return plans;
   };
 
-  const plans = await previewAll();
+  const plans = await previewAll(periods);
   if (options.verify) {
-    const clean = plans.every(cutover.isSettled);
+    const clean = plans.every(cutover.isSettled) && recovery.state === 'switched';
     w(`Verification: ${clean ? 'CLEAN' : 'NOT CLEAN'}`);
     return clean ? 0 : 1;
   }
@@ -148,10 +204,29 @@ async function main(argv) {
     w('NOT READY. Nothing was changed. Clear the blockers above, then run the dry run again.');
     return 1;
   }
+  const command = `--apply${saved ? '' : ` --periods "${periods.join(',')}"`}`;
   if (!options.apply) {
     w('READY. This was a dry run and changed nothing.');
+    w(`To approve and switch exactly these boards: ${command}`);
     return 0;
   }
+  if (!saved && !options.periods) {
+    w(`NOT APPROVED. Nothing was changed. The first run must name the boards: ${command}`);
+    return 1;
+  }
+
+  let approved;
+  try {
+    approved = await cutover.approve(periods, opts);
+  } catch (err) {
+    // Anything else may have been saved, even though its reply was lost.
+    if (!err.refused) throw err;
+    w(`NOT APPROVED. Nothing was changed: ${err.message}`);
+    return 1;
+  }
+  if (approved.created) w(`APPROVED ${periods.join(', ')}. A retry uses this saved list.`);
+  else if (approved.added.length) w(`APPROVED ${approved.added.join(', ')} as well.`);
+  else w(`Using the list approved on ${approved.approval.approvedOn}.`);
 
   for (const p of periods) {
     const plan = await cutover.switchBoard(p, opts);
@@ -162,7 +237,7 @@ async function main(argv) {
     } else {
       w(`${report(plan, cutover.MAX_WRITES)}\n`);
       w(`${p}: changed since it was checked, so it was NOT switched. Boards above this line are done.`);
-      w('Each board is still on one formula. Fix the cause, then run this again.');
+      w('Each board is still on one formula. Fix the cause, then run --apply again.');
       return 1;
     }
   }
@@ -170,23 +245,22 @@ async function main(argv) {
     const s = await cutover.settleBoard(p, opts);
     w(`${p}: refreshed ${s.refreshed} of ${s.checked} athletes`);
   }
-  if (periods.some((p) => ageFs.liveBoards(nowMs).includes(p))) {
-    await ageFs.publishAll(nowMs);
-    w('Website and sex-filtered boards republished');
-  }
+  await ageFs.publishAll(nowMs);
+  w('Website and sex-filtered boards republished');
   w('\nChecking the result…\n');
-  const clean = (await previewAll()).every(cutover.isSettled);
+  const clean = (await previewAll(periods)).every(cutover.isSettled);
   w(`Verification: ${clean ? 'CLEAN' : 'NOT CLEAN. Run --verify again in a minute, as athletes may be training.'}`);
   return clean ? 0 : 1;
 }
 
-module.exports = { parseArgs, report };
+module.exports = { parseArgs, report, inventoryReport, RECOVERY, main };
 
 if (require.main === module) {
   main(process.argv.slice(2))
     .then((code) => process.exit(code))
     .catch((err) => {
       process.stderr.write(`\nCut-over failed: ${err && err.message}\n`);
+      process.stderr.write('Run --inventory to see what was saved. It is safe to run --apply again.\n');
       process.exit(2);
     });
 }

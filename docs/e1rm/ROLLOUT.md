@@ -1,5 +1,7 @@
 # Releasing the GoodLift E1RM: activation, migration and rollback
 
+> **Do not follow this guide yet.** The independent review found problems in its activation, rebuild and rollback steps. It will be rewritten once the corrections are finished (batch G on issue #12). Until then, some commands below no longer match the code. **Never put back functions from before the formula guard.** They can change completed months.
+
 **Nothing here has been run on production.** Deploying, each step with `--apply`, and the app release all need Richard's approval at the time. See [README.md](README.md) for how the formulas work.
 
 ## In short

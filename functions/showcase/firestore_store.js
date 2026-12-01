@@ -883,8 +883,7 @@ function rebuildIo(uid) {
       LEADERBOARD_FORMULA_VERSION: R.LEADERBOARD_FORMULA_VERSION,
     },
     async unit(expect, fn) {
-      let periods = [];
-      const committed = await db().runTransaction(async (tx) => {
+      return db().runTransaction(async (tx) => {
         const reader = transactionReader(tx);
         const snap = await tx.get(jobRef(uid));
         const job = snap.exists ? snap.data() : null;
@@ -902,11 +901,8 @@ function rebuildIo(uid) {
         }));
         await v2.flush();
         await lb.flush();
-        periods = lb.periodsNoted();
         return true;
       });
-      if (committed && periods.length) await lbFs.ensurePeriods(periods);
-      return committed;
     },
   };
 }

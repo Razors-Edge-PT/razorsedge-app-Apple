@@ -127,18 +127,11 @@ async function planAthlete(lbFs, reader, uid, nowMs) {
 }
 
 async function applyAthlete(db, lbFs, showcaseFs, uid, nowMs) {
-  let periods = [];
-  const plan = await db.runTransaction(async (tx) => {
+  return db.runTransaction(async (tx) => {
     const p = await planAthlete(lbFs, showcaseFs.transactionReader(tx), uid, nowMs);
-    periods = [];
-    if (p.status === 'set') {
-      await p.store.flush();
-      periods = p.store.periodsNoted();
-    }
+    if (p.status === 'set') await p.store.flush();
     return p;
   });
-  await lbFs.ensurePeriods(periods, nowMs);
-  return plan;
 }
 
 async function listAthletes(db, admin, options) {

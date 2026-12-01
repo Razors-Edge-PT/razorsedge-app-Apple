@@ -6,8 +6,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { parseArgs, report } = require('../scripts/cutover_leaderboard_formula');
-const { planAthlete, planBoard, isSettled, isClosedMonth, asOfKey } = require('../leaderboard/cutover');
+const {
+  parseArgs, report, inventoryReport, RECOVERY,
+} = require('../scripts/cutover_leaderboard_formula');
+const {
+  planAthlete, planBoard, isSettled, isClosedMonth, asOfKey,
+  proposedPeriods, boardProblems, recoveryState,
+} = require('../leaderboard/cutover');
+const { activationFrom, currentMonthKey, isBoardPeriod } = require('../leaderboard/board_formula');
 const { keepHeldAgeResult } = require('../leaderboard/age_firestore');
 const age = require('../leaderboard/age');
 const {
@@ -39,25 +45,35 @@ const ready = (uid, days, extra) => ({
 test('a dry run is the default, and unsafe or unknown options are refused', () => {
   assert.deepEqual(parseArgs([]), {
     projectId: 'goodlift-us-storage',
-    periods: [],
+    periods: null,
     apply: false,
     verify: false,
-    includeClosed: false,
-    dropUnscorable: false,
+    inventory: false,
     help: false,
   });
   assert.deepEqual(
-    parseArgs(['--period', '2026-11', '--period', 'all_time', '--period', '2026-11']).periods,
-    ['2026-11', 'all_time'],
+    parseArgs(['--apply', '--periods', 'all_time, 2026-12,2027-01,2026-12']).periods,
+    ['2026-12', '2027-01', 'all_time'],
   );
   for (const bad of [
     ['--apply', '--verify'],
+    ['--apply', '--inventory'],
+    ['--verify', '--inventory'],
     ['--force'],
-    ['--period'],
+    ['--periods'],
     ['--project', '--apply'],
-    ['--period', '2026-13'],
-    ['--period', '2026-11_male'],
-    ['--period', '../users'],
+    ['--periods', '2026-12,all_time'], // only an approval names boards
+    ['--verify', '--periods', '2026-12'],
+    ['--apply', '--periods', '2026-13'],
+    ['--apply', '--periods', '2026-11_male'],
+    ['--apply', '--periods', '../users'],
+    ['--apply', '--periods', '2026-12,'],
+    // PowerShell splits an unquoted list, so the rest must not be ignored.
+    ['--apply', '--periods', '2026-12', '2027-01', 'all_time'],
+    // A completed month can never be re-scored.
+    ['--include-closed'],
+    ['--drop-unscorable'],
+    ['--period', '2026-10'],
   ]) {
     assert.throws(() => parseArgs(bad), undefined, bad.join(' '));
   }
@@ -132,7 +148,6 @@ test('the board plan counts ranks and removals, and settles only when nothing is
     closed: false,
     live: true,
     asOf: '2026-12-05',
-    dropUnscorable: false,
     ...extra,
   });
   const plan = planBoard(P, input());
@@ -165,12 +180,120 @@ test('the board plan counts ranks and removals, and settles only when nothing is
   assert.equal(isSettled(unmarked), false);
 });
 
+// ── Approval and recovery ───────────────────────────────────────────────────
+
+const approval = (extra) => ({
+  formulaVersion: NOW_ON,
+  firstMonth: '2026-12',
+  periods: ['2026-12', '2027-01', 'all_time'],
+  approvedOn: '2026-12-05',
+  ...extra,
+});
+const board = (periodKey, kind, extra) => ({
+  periodKey, kind, marker: null, entries: { [OLD]: 3 }, ages: {}, medals: OLD, ...extra,
+});
+const onNew = { marker: NOW_ON, entries: { [NOW_ON]: 3 }, ages: { [NOW_ON]: 3 }, medals: NOW_ON };
+const inventory = (boards, saved) => ({
+  current: '2026-12', boards, approvalExists: !!saved, approval: saved || null,
+});
+
+test('an approval counts only when it is complete and covers no earlier month', () => {
+  assert.ok(activationFrom(approval()));
+  for (const bad of [
+    null, {},
+    approval({ formulaVersion: OLD }),
+    approval({ formulaVersion: undefined }),
+    approval({ firstMonth: undefined }),
+    approval({ firstMonth: 'all_time' }),
+    approval({ firstMonth: '2027-01' }), // it would then cover an earlier month
+    approval({ periods: undefined }),
+    approval({ periods: ['2026-12'] }),
+    approval({ periods: ['all_time'] }),
+    approval({ periods: ['2026-12', 'all_time', '2026-12_male'] }),
+    approval({ periods: ['2026-11', '2026-12', 'all_time'] }),
+  ]) {
+    assert.equal(activationFrom(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(isBoardPeriod('2026-12_male'), false);
+  // New Zealand decides which month is current.
+  assert.equal(currentMonthKey(Date.UTC(2026, 10, 30, 10)), '2026-11');
+  assert.equal(currentMonthKey(Date.UTC(2026, 10, 30, 12)), '2026-12');
+});
+
+test('the proposed boards are this month, the next, any later board and all time', () => {
+  assert.deepEqual(proposedPeriods(inventory([])), ['2026-12', '2027-01', 'all_time']);
+  assert.deepEqual(
+    proposedPeriods(inventory([
+      board('2026-11', 'completed'),
+      board('2026-12', 'current'),
+      board('2027-04', 'future', { entries: {} }),
+      board('all_time', 'all time'),
+    ])),
+    ['2026-12', '2027-01', '2027-04', 'all_time'],
+  );
+});
+
+test('a board is a problem only when it uses the new formula the wrong way', () => {
+  const ok = [
+    [board('2026-11', 'completed'), null],
+    [board('2026-11', 'completed', { entries: { [OLD]: 2, 'lb2-agg2-re3-e1rm1': 1, '(none)': 1 } }), approval()],
+    [board('2026-12', 'current', onNew), approval()],
+    [board('2027-03', 'future', { ...onNew, ages: {} }), approval()],
+    [board('2027-03', 'future', { ...onNew, entries: {}, ages: {}, medals: null }), approval()],
+  ];
+  for (const [b, a] of ok) assert.deepEqual(boardProblems(b, a), [], b.periodKey);
+
+  const wrong = [
+    [board('2026-12', 'current', onNew), null, /not approved/],
+    [board('2026-11', 'completed', onNew), approval(), /not approved/],
+    [board('2026-12', 'current', { entries: { [NOW_ON]: 1 } }), approval(), /not marked/],
+    [board('2026-12', 'current', { ages: { [NOW_ON]: 1 } }), approval(), /not marked/],
+    [board('2026-12', 'current', { medals: NOW_ON }), approval(), /not marked/],
+    [board('2026-12', 'current', { ...onNew, entries: { [NOW_ON]: 2, [OLD]: 1 } }), approval(), /entries are not/],
+    [board('2026-12', 'current', { ...onNew, entries: { [NOW_ON]: 2, '(none)': 1 } }), approval(), /entries are not/],
+    [board('2026-12', 'current', { ...onNew, ages: { [OLD]: 1 } }), approval(), /age entries are not/],
+    [board('2026-12', 'current', { ...onNew, medals: OLD }), approval(), /medals are not/],
+  ];
+  for (const [b, a, why] of wrong) assert.match(boardProblems(b, a).join('; '), why);
+});
+
+test('recovery depends on what the boards hold, and old functions are refused in every state', () => {
+  const old = [board('2026-11', 'completed'), board('2026-12', 'current'), board('all_time', 'all time')];
+  const start = recoveryState(inventory(old));
+  assert.equal(start.state, 'not-started');
+  assert.deepEqual(start.waiting, []);
+
+  const part = recoveryState(inventory([old[0], board('2026-12', 'current', onNew), old[2]], approval()));
+  assert.equal(part.state, 'part-way');
+  assert.deepEqual(part.waiting, ['2027-01', 'all_time']);
+
+  const all = [
+    old[0],
+    ...['2026-12', '2027-01', 'all_time'].map((p) => board(p, 'x', onNew)),
+  ];
+  assert.equal(recoveryState(inventory(all, approval())).state, 'switched');
+
+  const stray = recoveryState(inventory([board('2026-12', 'current', { entries: { [OLD]: 9, [NOW_ON]: 1 } })]));
+  assert.equal(stray.state, 'unclear', 'one unmarked score is enough');
+  assert.match(stray.refusals.join('; '), /mix formulas on 2026-12/);
+  const damaged = recoveryState({ ...inventory(old), approvalExists: true });
+  assert.equal(damaged.state, 'unclear');
+
+  for (const s of [start, part, stray, damaged, recoveryState(inventory([]))]) {
+    assert.ok(s.refusals.length > 0, s.state);
+    assert.ok(RECOVERY[s.state], s.state);
+  }
+  const text = inventoryReport(inventory([board('2026-12', 'current', { entries: { [NOW_ON]: 1 } })]), stray);
+  assert.match(text, /Approved: nothing/);
+  assert.match(text, /PROBLEM 2026-12: it uses the new formula, but is not approved for it/);
+});
+
 test('the report shows counts and hashes, never who', () => {
   const plan = planBoard('2026-12', {
     athletes: [ready('uid-secret', [day('2026-12-02', 5, OLD)], { dob: '1980-05-01' })],
     entries: new Map([['uid-secret', { uid: 'uid-secret', username: 'Name', totalPointsUnits: 5, formulaVersion: OLD }]]),
     ages: new Map(), board: null, ageBoard: null, medals: null,
-    closed: false, live: true, asOf: '2026-12-05', dropUnscorable: false,
+    closed: false, live: true, asOf: '2026-12-05',
   });
   const text = report(plan, 450);
   assert.match(text, /BLOCKED by 1/);

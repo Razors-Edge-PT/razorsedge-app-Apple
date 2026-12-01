@@ -240,6 +240,34 @@ test('public website snapshots are closed to every client (served only by the HT
   }
 });
 
+test('only the server can read or write a formula approval', async () => {
+  const path = 'leaderboardActivation/lb2-agg2-re5-e1rm2';
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(path).set({ firstMonth: '2026-12', periods: ['2026-12', 'all_time'] });
+  });
+  for (const db of [as(OWNER), as(SUPER), anon()]) {
+    await assertFails(db.doc(path).get());
+    await assertFails(db.collection('leaderboardActivation').get());
+    await assertFails(db.doc(path).set({ periods: ['2026-08'] }, { merge: true }));
+    await assertFails(db.doc('leaderboardActivation/other').set({ periods: [] }));
+    await assertFails(db.doc(path).delete());
+  }
+});
+
+test('a withdrawn completed result stays private, and its owner cannot change it', async () => {
+  const path = `users/${OWNER}/showcase/archivedEntries`;
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(path).set({ boards: { '2026-10': { entry: { uid: OWNER } } } });
+  });
+  await assertSucceeds(as(OWNER).doc(path).get());
+  await assertFails(as(OTHER).doc(path).get());
+  await assertFails(anon().doc(path).get());
+  for (const uid of [OWNER, OTHER]) {
+    await assertFails(as(uid).doc(path).set({ boards: {} }));
+    await assertFails(as(uid).doc(path).delete());
+  }
+});
+
 test('private demographics stay private: another athlete cannot read users/{uid}.dob', async () => {
   await env.withSecurityRulesDisabled(async (ctx) => {
     await ctx.firestore().doc(`users/${OTHER}`).set({ dob: '01-01-1950', sex: 'male' });

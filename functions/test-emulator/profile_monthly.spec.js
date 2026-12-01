@@ -12,6 +12,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
 
+const { activateScoring } = require('./helpers/activation');
+
 const BENCH = 'AmfUWbF1DH3I7qPAdh5k';
 const SQUAT = 'heeBViVINHO6tUScSd6y';
 const CHIN = 'XM9026peNIu0R8qh7UqY';
@@ -25,7 +27,7 @@ let EXCLUDED;
 let MONTH; // the real current month: the triggers use the real clock
 let NEXT;
 
-test.before(() => {
+test.before(async () => {
   assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'run through `npm run test:emulator`');
   if (!admin.apps.length) admin.initializeApp({ projectId: process.env.GCLOUD_PROJECT || 'rules-test' });
   showcase = require('../showcase/firestore_store');
@@ -34,6 +36,7 @@ test.before(() => {
   EXCLUDED = require('../leaderboard/eligibility').EXCLUDED_LEADERBOARD_UIDS;
   MONTH = lb.currentPeriodKey();
   NEXT = require('../leaderboard/monthly_performance').nextPeriodKey(MONTH);
+  await activateScoring();
 });
 
 const db = () => admin.firestore();

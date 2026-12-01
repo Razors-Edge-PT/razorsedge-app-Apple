@@ -2,9 +2,10 @@
 
 // One formula per board, against the Firestore emulator.
 //
-// Deploying a new formula must never mix formulas on a board, or change a
-// completed month. Only the authorised cut-over may change a board's formula:
-// the whole board at once, with its age entries, silver and medals.
+// Deploying a new formula must publish nothing, never mix formulas on a board
+// and never change a completed month. Only the authorised cut-over may approve
+// a formula and switch a board to it: the whole board at once, with its age
+// entries, silver and medals.
 //
 //   npm run test:emulator
 
@@ -13,6 +14,9 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const admin = require('firebase-admin');
+
+const { activateScoring } = require('./helpers/activation');
+const { nextPeriodKey } = require('../leaderboard/monthly_performance');
 
 const BENCH = 'AmfUWbF1DH3I7qPAdh5k';
 const SQUAT = 'heeBViVINHO6tUScSd6y';
@@ -27,7 +31,10 @@ let medalsFs;
 let cutover;
 let guard;
 let reducer;
+let archive;
 let LIVE;
+let NEXT;
+let LATER;
 
 test.before(() => {
   assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'run through `npm run test:emulator`');
@@ -41,13 +48,20 @@ test.before(() => {
   cutover = require('../leaderboard/cutover');
   guard = require('../leaderboard/board_formula');
   reducer = require('../leaderboard/reducer');
+  archive = require('../leaderboard/archive');
   LIVE = lb.currentPeriodKey();
+  NEXT = nextPeriodKey(LIVE);
+  LATER = nextPeriodKey(NEXT);
 });
 
 const db = () => admin.firestore();
 const NEW = () => reducer.LEADERBOARD_FORMULA_VERSION;
 
-/** The cut-over reads every account, so each test starts with none. */
+/**
+ * The cut-over reads every account, so each test starts with none. Scoring is
+ * live, so the athletes it creates have entries. makeOld() then turns that
+ * into what the last release left behind.
+ */
 async function reset() {
   const host = process.env.FIRESTORE_EMULATOR_HOST;
   const project = process.env.GCLOUD_PROJECT || 'rules-test';
@@ -56,7 +70,12 @@ async function reset() {
     { method: 'DELETE' },
   );
   assert.equal(res.status, 200, 'emulator data cleared');
-  guard.resetBoardFormulaCache();
+  await activateScoring();
+}
+
+/** Approves the proposed boards, as the first --apply does. */
+async function approveAll(options) {
+  return cutover.approve(cutover.proposedPeriods(await cutover.inventory(options)), options);
 }
 
 /** The emulator can close a transaction under contention. Production retries. */
@@ -106,7 +125,10 @@ const entriesOf = async (p) => {
 const formulasOn = async (p) =>
   [...new Set([...(await entriesOf(p)).values()].map((e) => e.formulaVersion))].sort();
 
-/** Puts [periods] back to how the last release left them. */
+/**
+ * Puts [periods] back to how the last release left them, with nothing approved
+ * for this formula: the moment after a deploy.
+ */
 async function makeOld(periods) {
   for (const p of periods) {
     for (const [uid, e] of await entriesOf(p)) {
@@ -121,8 +143,6 @@ async function makeOld(periods) {
         medalRankKeys: medalRankKeysOf(uid, units, e.categoryDateKeys),
       });
     }
-    // Merged, not updated: reset() removed the board document, but this
-    // process still remembers creating it. Production never deletes one.
     await lb.periodRef(p).set({
       periodKey: p,
       kind: p === 'all_time' ? 'allTime' : 'month',
@@ -131,7 +151,7 @@ async function makeOld(periods) {
       [guard.BOARD_FORMULA_FIELD]: admin.firestore.FieldValue.delete(),
     }, { merge: true });
   }
-  guard.resetBoardFormulaCache();
+  await guard.activationRef().delete();
   for (const p of periods) {
     assert.deepEqual(await formulasOn(p), [OLD]);
     await medalsFs.refreshMedals(p);
@@ -190,27 +210,238 @@ test('after a deploy, training and rebuilds change no standing, live or complete
   assert.equal((await lb.stateRef('amy').get()).get('formulaVersion'), NEW());
 });
 
-test('a new board starts on this formula and is marked', async () => {
+test('a deploy opens nothing: not a new month, an old one, an emptied board or an unlabelled one', async () => {
+  await reset();
+  await athlete('amy', 100);
+  await athlete('bea', 90);
+  await makeOld([LIVE, 'all_time', CLOSED]);
+
+  // Months that never had a board: one long over, and one still to come.
+  for (const p of ['2025-11', NEXT]) {
+    await log('amy', `${p}-03`, workout([BENCH, 120, 5]));
+    assert.ok((await dayTotal('amy', p)) > 0, `${p}: the private score is kept`);
+    assert.equal((await entriesOf(p)).size, 0, p);
+    assert.equal((await lb.periodRef(p).get()).exists, false, `${p}: no board is created`);
+  }
+
+  // An entry with no formula version, on a board whose document is missing.
+  await lb.entryRef(LATER, 'zed').set({ uid: 'zed', totalPointsUnits: 5 });
+  await log('amy', `${LATER}-04`, workout([BENCH, 120, 5]));
+  assert.deepEqual([...(await entriesOf(LATER)).keys()], ['zed']);
+  assert.equal((await lb.periodRef(LATER).get()).exists, false);
+
+  // The last athlete leaves both live boards, then one returns and trains.
+  for (const uid of ['amy', 'bea']) await setVisible(uid, false);
+  for (const p of [LIVE, 'all_time']) assert.equal((await entriesOf(p)).size, 0, `${p} is empty`);
+  await setVisible('amy', true);
+  await showcase.runRebuildFor('amy');
+  await log('amy', `${LIVE}-04`, workout([BENCH, 130, 5]));
+  await lb.reconcileDeps(Date.now()).openLiveBoards();
+  for (const p of [LIVE, 'all_time']) {
+    assert.equal((await entriesOf(p)).size, 0, `${p}: coming back adds nothing`);
+    assert.equal(await pointerOf(p), undefined, `${p} stays unmarked`);
+    await medalsFs.refreshMedals(p);
+    const medals = (await medalsFs.medalsRef(p).get()).data();
+    assert.equal(medals.formulaVersion, OLD, `${p}: an empty board keeps its medals' formula`);
+  }
+  assert.equal((await lb.stateRef('amy').get()).get('formulaVersion'), NEW(), 'and she is ready');
+
+  // Nothing here looks like a switch, and the cut-over still includes her.
+  const inv = await cutover.inventory();
+  assert.equal(cutover.recoveryState(inv).state, 'not-started');
+  await approveAll();
+  for (const p of [LIVE, NEXT, LATER, 'all_time']) {
+    assert.equal((await cutover.switchBoard(p)).applied, true, p);
+    assert.deepEqual([...(await entriesOf(p)).keys()], ['amy'], p);
+    assert.deepEqual(await formulasOn(p), [NEW()], p);
+  }
+  assert.equal((await entriesOf('2025-11')).size, 0, 'a completed month gains nothing');
+});
+
+test('a damaged approval opens nothing', async () => {
+  await reset();
+  await athlete('amy', 100);
+  await makeOld([LIVE, 'all_time']);
+  const good = { formulaVersion: NEW(), firstMonth: LIVE, periods: [LIVE, 'all_time'] };
+  for (const bad of [
+    { ...good, formulaVersion: OLD },
+    { ...good, firstMonth: 'all_time' },
+    { ...good, periods: 'all_time' },
+    { ...good, periods: [LIVE] },
+    { ...good, periods: ['all_time'] },
+    { ...good, periods: [CLOSED, LIVE, 'all_time'] },
+  ]) {
+    await guard.activationRef().set(bad);
+    assert.equal((await guard.boardStateOf(LATER)).state, 'held', JSON.stringify(bad));
+    await assert.rejects(() => cutover.switchBoard(LIVE), /not approved/);
+    await assert.rejects(() => cutover.approve([LIVE, NEXT, 'all_time']), /damaged/);
+    assert.equal(cutover.recoveryState(await cutover.inventory()).state, 'unclear');
+  }
+  assert.deepEqual(await formulasOn(LIVE), [OLD]);
+});
+
+test('nothing is remembered between transactions, so a later switch stops this code at once', async () => {
+  await reset();
+  await athlete('amy', 100);
+  assert.equal((await guard.boardStateOf(LIVE)).state, 'open');
+  const before = JSON.stringify([...(await entriesOf(LIVE))]);
+  // A later release switches the board while this instance is still running.
+  await lb.periodRef(LIVE).update({ [guard.BOARD_FORMULA_FIELD]: 'lb2-agg2-re6-e1rm3' });
+  await guard.activationRef().set({
+    formulaVersion: NEW(), firstMonth: '2000-01', periods: ['2000-01', LIVE, 'all_time'],
+  });
+  await log('amy', `${LIVE}-02`, workout([BENCH, 160, 5]));
+  assert.equal(JSON.stringify([...(await entriesOf(LIVE))]), before);
+});
+
+// ── Completed months ────────────────────────────────────────────────────────
+
+/** Saves the choice, then runs what leaderboardOnVisibilityWrite does. */
+async function setVisible(uid, visible, nowMs) {
+  const ref = db().collection('users').doc(uid);
+  const before = (await ref.get()).data();
+  await ref.update({ leaderboardVisible: visible });
+  return lb.handleVisibilityWrite(uid, before, (await ref.get()).data(), nowMs || Date.now());
+}
+
+/** Everything public about the completed month. */
+async function completedMonth() {
+  const all = await dump();
+  return Object.fromEntries(Object.entries(all).filter(([k]) => k.split('/')[1] === CLOSED));
+}
+
+/** The awards alone: a refresh may renumber and restamp the snapshot. */
+async function awards(p) {
+  return JSON.stringify((await medalsFs.medalsRef(p).get()).get('categories'));
+}
+
+test('a completed month never changes with training, on either side of the switch', async () => {
+  await reset();
+  await athlete('amy', 100);
+  await athlete('bea', 90);
+  await makeOld([LIVE, 'all_time', CLOSED]);
+  const before = await completedMonth();
+
+  const changeHistory = async (kg) => {
+    await log('bea', `${CLOSED}-05`, workout([BENCH, kg, 5])); // edited
+    await log('bea', `${CLOSED}-06`, workout([SQUAT, 200, 5])); // added late
+    await log('amy', `${CLOSED}-05`, workout()); // her only workout, deleted
+    assert.equal(await dayTotal('amy', CLOSED), 0, 'she has nothing left to score there');
+    for (const uid of ['amy', 'bea']) {
+      await showcase.requestRebuildFor(uid, { mode: 'full', reason: 'test' });
+      await showcase.runRebuildFor(uid);
+    }
+    await medalsFs.refreshMedals(CLOSED);
+  };
+  await changeHistory(150);
+  assert.deepEqual(await completedMonth(), before, 'after the deploy');
+
+  await approveAll();
+  for (const p of [LIVE, NEXT, 'all_time']) await cutover.switchBoard(p);
+  await changeHistory(170);
+  assert.deepEqual(await completedMonth(), before, 'after the switch');
+  assert.deepEqual(await formulasOn(LIVE), [NEW()]);
+});
+
+test('opting out leaves a completed month, and opting back in restores exactly what was there', async () => {
+  for (const stage of ['before the switch', 'after the switch']) {
+    await reset();
+    await athlete('amy', 100);
+    await athlete('bea', 90);
+    await makeOld([LIVE, 'all_time', CLOSED]);
+    // Her age score and silver, as that month ended.
+    await ageFs.ageEntryRef(CLOSED, 'amy').set({ uid: 'amy', adjustedTotalUnits: 777, silverEligible: true });
+    await ageFs.ageBoardRef(CLOSED).set({ silverUids: ['amy'] });
+    if (stage === 'after the switch') {
+      await approveAll();
+      for (const p of [LIVE, NEXT, 'all_time']) await cutover.switchBoard(p);
+    }
+    const before = await completedMonth();
+    const won = await awards(CLOSED);
+    assert.match(won, /amy/);
+
+    await setVisible('amy', false);
+    assert.deepEqual([...(await entriesOf(CLOSED)).keys()], ['bea'], stage);
+    assert.equal((await ageFs.ageEntryRef(CLOSED, 'amy').get()).exists, false);
+    assert.deepEqual((await ageFs.ageBoardRef(CLOSED).get()).get('silverUids'), []);
+    assert.doesNotMatch(JSON.stringify(await dump()), /amy/, `${stage}: nothing public names her`);
+
+    // While hidden she edits that month. Her original result still comes back.
+    await log('amy', `${CLOSED}-05`, workout([BENCH, 200, 5]));
+    assert.equal((await entriesOf(CLOSED)).has('amy'), false, 'hidden stays hidden');
+
+    await setVisible('amy', true);
+    await showcase.runRebuildFor('amy');
+    const after = await completedMonth();
+    const medals = `leaderboardMedals/${CLOSED}`;
+    assert.equal(await awards(CLOSED), won, `${stage}: the awards are the same`);
+    assert.equal(after[medals].formulaVersion, OLD);
+    delete after[medals];
+    delete before[medals];
+    assert.deepEqual(after, before, `${stage}: entry, age score and silver`);
+    assert.equal((await archive.savedRef('amy').get()).exists, false, 'the copy is gone');
+  }
+});
+
+test('a copy is never restored for someone hidden, or onto a board that has changed formula', async () => {
   await reset();
   await athlete('amy', 100);
   await makeOld([LIVE, 'all_time', CLOSED]);
-  await log('amy', '2025-11-03', workout([BENCH, 100, 5]));
-  assert.deepEqual(await formulasOn('2025-11'), [NEW()]);
-  assert.equal(await pointerOf('2025-11'), NEW());
+  await setVisible('amy', false);
+  assert.ok((await archive.savedRef('amy').get()).exists);
+  assert.deepEqual(await archive.restoreArchivedEntries('amy'), []);
+  assert.equal((await entriesOf(CLOSED)).size, 0);
+  assert.ok((await archive.savedRef('amy').get()).exists, 'and it is kept for later');
+
+  await lb.periodRef(CLOSED).update({ [guard.BOARD_FORMULA_FIELD]: OLDER });
+  await setVisible('amy', true);
+  assert.equal((await entriesOf(CLOSED)).size, 0);
 });
 
-test('a held board whose document is missing is never marked as switched', async () => {
+test('a late opt-out or deletion event never undoes a newer choice', async () => {
   await reset();
   await athlete('amy', 100);
-  // Never used by another test, so this instance has not created it yet.
-  const p = '2024-07';
-  await lb.entryRef(p, 'zed').set({ uid: 'zed', totalPointsUnits: 5, formulaVersion: OLD });
-  await log('amy', `${p}-04`, workout([BENCH, 100, 5]));
-  assert.equal((await lb.periodRef(p).get()).exists, true);
-  assert.equal(await pointerOf(p), undefined);
-  assert.ok((await dayTotal('amy', p)) > 0, 'this workout does score');
-  assert.deepEqual([...(await entriesOf(p)).keys()], ['zed'], 'but the board is held');
+  const before = await dump();
+  assert.equal(await lb.withdrawUser('amy', Date.now(), { skipPublish: true }), null);
+  const user = (await db().collection('users').doc('amy').get()).data();
+  assert.equal(await lb.handleVisibilityWrite('amy', user, null, Date.now()), 'ignored');
+  assert.deepEqual(await dump(), before);
 });
+
+test('deleting an account removes it from completed months too, and keeps no copy', async () => {
+  // The app deletes the workouts, then users/{uid}, then users_public/{uid}.
+  // Either of the last two events can be the first to arrive.
+  for (const first of ['private', 'public']) {
+    await reset();
+    await athlete('amy', 100);
+    await athlete('bea', 90);
+    await makeOld([LIVE, 'all_time', CLOSED]);
+    await archive.savedRef('amy').set({ boards: { '2026-07': { entry: { uid: 'amy' } } } });
+
+    const ref = db().collection('users').doc('amy');
+    for (const d of (await ref.collection('workouts').get()).docs) {
+      await d.ref.delete();
+      await showcase.applyWorkoutDayV2Transactionally('amy', d.id, null);
+      await lb.applyForWorkout('amy', d.id);
+    }
+    assert.ok((await entriesOf(CLOSED)).has('amy'), 'deleting workouts alone changes nothing there');
+    const user = (await ref.get()).data();
+    await ref.delete();
+    await db().collection('users_public').doc('amy').delete();
+
+    const result = first === 'private'
+      ? await lb.handleVisibilityWrite('amy', user, null, Date.now())
+      : await lb.handlePublicProfileWrite('amy', { username: 'amy' }, null);
+    assert.equal(result, 'deleted', first);
+    for (const p of [LIVE, 'all_time', CLOSED]) {
+      assert.deepEqual([...(await entriesOf(p)).keys()], ['bea'], `${first}: ${p}`);
+    }
+    assert.doesNotMatch(JSON.stringify(await dump()), /amy/, first);
+    assert.equal((await archive.savedRef('amy').get()).exists, false, `${first}: no copy`);
+  }
+});
+
+// ── Other effects of a held board ───────────────────────────────────────────
 
 test('opting out still removes every entry, and keeps everyone else\'s medals', async () => {
   await reset();
@@ -279,16 +510,20 @@ test('the nightly job prepares athletes on a held board once, not every night', 
   await athlete('bea', 90);
   await makeOld([LIVE, 'all_time']);
   await lb.stateRef('bea').set({ formulaVersion: OLD });
+  // An entry that names no formula must be found as well.
+  await lb.entryRef(LIVE, 'bea').update({ formulaVersion: admin.firestore.FieldValue.delete() });
+  await lb.entryRef('all_time', 'bea').update({ formulaVersion: admin.firestore.FieldValue.delete() });
   const stale = () => lb.reconcileDeps(Date.now()).listStaleUids(100);
   assert.deepEqual(await stale(), ['bea'], 'amy is already built');
   assert.deepEqual(
     (await guard.heldBoards([LIVE, 'all_time', '2025-11'])).map((b) => b.periodKey),
     [LIVE, 'all_time'],
+    'a completed month is never waiting',
   );
   await showcase.requestRebuildFor('bea', { mode: 'full', reason: 'stale-formula' });
   await showcase.runRebuildFor('bea');
   assert.deepEqual(await stale(), []);
-  assert.deepEqual(await formulasOn(LIVE), [OLD], 'being ready changes no standing');
+  assert.equal((await entriesOf(LIVE)).get('amy').formulaVersion, OLD, 'being ready changes no standing');
 });
 
 // ── The cut-over ────────────────────────────────────────────────────────────
@@ -305,6 +540,7 @@ test('one athlete who is not ready blocks the whole board, and nothing is writte
     await athlete('amy', 100);
     await athlete('idle', 80);
     await makeOld([LIVE, 'all_time']);
+    await approveAll();
     await breakIt('idle');
     const before = await dump();
 
@@ -335,6 +571,7 @@ test('a switch replaces entries, age, silver, medals and marker; a second run do
   await athlete('hidden', 200);
   await db().collection('users').doc('newbie').set({ sex: 'M' }); // never trained
   await makeOld([LIVE, 'all_time', CLOSED]);
+  await approveAll();
   // Opted out, but something left their entries behind.
   await db().collection('users').doc('hidden').update({ leaderboardVisible: false });
   // On the board, but their training is gone.
@@ -404,6 +641,7 @@ test('silver and age stay correct for an athlete over 60', async () => {
   await athlete('sage', 230, { dob: '1950-01-01' });
   for (let d = 2; d <= 9; d += 1) await log('sage', `${LIVE}-0${d}`, workout([BENCH, 230, 5], [SQUAT, 300, 5]));
   await makeOld([LIVE, 'all_time']);
+  await approveAll();
   // A set day. An age score is incomplete while any of its workouts is dated
   // after today, so on the real date this would fail until the 9th.
   const nowMs = liveDay('28');
@@ -425,6 +663,7 @@ test('a workout dated in the future leaves only the age score incomplete, as liv
   await athlete('sage', 230, { dob: '1950-01-01' });
   await log('sage', `${LIVE}-09`, workout([BENCH, 240, 5]));
   await makeOld([LIVE, 'all_time']);
+  await approveAll();
   for (const p of [LIVE, 'all_time']) {
     const plan = await cutover.switchBoard(p, { nowMs: liveDay('05') });
     assert.equal(plan.applied, true, 'it does not block the switch');
@@ -446,6 +685,7 @@ test('nobody reading a board during its switch ever sees two formulas', async ()
   await reset();
   for (let i = 0; i < 12; i += 1) await athlete(`r${i}`, 60 + i * 5);
   await makeOld([LIVE]);
+  await approveAll();
 
   const seen = new Set();
   const mixed = [];
@@ -481,6 +721,7 @@ test('training saved during the switch is never lost, with no settling pass', as
     const uids = ['amy', 'bea', 'cat'];
     for (const [i, uid] of uids.entries()) await athlete(uid, 80 + i * 10);
     await makeOld([LIVE]);
+    await approveAll();
     const [plan] = await Promise.all([
       (async () => {
         await new Promise((r) => setTimeout(r, round * 40));
@@ -516,6 +757,7 @@ test('an update that found the board held, then commits after the switch, is not
   await reset();
   await athlete('amy', 100);
   await makeOld([LIVE]);
+  await approveAll();
   await logWithoutScoring('amy', `${LIVE}-02`, workout([SQUAT, 210, 5]));
   const { applyRequest } = require('../leaderboard/store');
 
@@ -550,6 +792,7 @@ test('training saved after the switch has read it, but before it commits, is not
   await reset();
   await athlete('amy', 100);
   await makeOld([LIVE]);
+  await approveAll();
   await logWithoutScoring('amy', `${LIVE}-02`, workout([SQUAT, 210, 5]));
 
   let update = null;
@@ -593,6 +836,7 @@ test('someone who joins during the switch is added by the settling pass', async 
   await reset();
   await athlete('amy', 100);
   await makeOld([LIVE]);
+  await approveAll();
   await athlete('joined', 95); // the board was still held
   assert.equal((await lb.entryRef(LIVE, 'joined').get()).exists, false);
   // Switch as if they had signed up after the accounts were listed.
@@ -613,9 +857,9 @@ test('one late old entry cannot hold a switched board, and the nightly job finds
   await athlete('amy', 100);
   await athlete('bea', 90);
   await makeOld([LIVE, 'all_time']);
+  await approveAll();
   for (const p of [LIVE, 'all_time']) await cutover.switchBoard(p);
   await lb.entryRef(LIVE, 'bea').update({ formulaVersion: OLD });
-  guard.resetBoardFormulaCache(); // a new instance
 
   const was = await total(LIVE, 'amy');
   await log('amy', `${LIVE}-03`, workout([SQUAT, 190, 5]));
@@ -626,32 +870,178 @@ test('one late old entry cannot hold a switched board, and the nightly job finds
   assert.deepEqual(await formulasOn(LIVE), [NEW()]);
 });
 
-test('a completed month switches only when named; a deleted account\'s entry needs a choice', async () => {
+// ── Approval, future months and midnight ────────────────────────────────────
+
+test('only the proposed boards can be approved, and never a completed month', async () => {
+  await reset();
+  await athlete('amy', 100);
+  await makeOld([LIVE, 'all_time', CLOSED]);
+  const before = await dump();
+  const right = [LIVE, NEXT, 'all_time'];
+  assert.deepEqual(cutover.proposedPeriods(await cutover.inventory()), right);
+
+  for (const wrong of [[LIVE, 'all_time'], [LIVE, NEXT], [...right, LATER], [...right, CLOSED], [CLOSED]]) {
+    await assert.rejects(() => cutover.approve(wrong), /the boards to approve are/, wrong.join());
+  }
+  await assert.rejects(() => cutover.approve([...right, `${LIVE}_male`]), /not a leaderboard board/);
+  for (const p of [...right, CLOSED]) await assert.rejects(() => cutover.switchBoard(p), /not approved/);
+  assert.equal((await guard.activationRef().get()).exists, false);
+
+  assert.equal((await cutover.approve(right)).created, true);
+  assert.deepEqual(await dump(), before, 'approving changes no board');
+  assert.equal((await cutover.approve(right)).created, false, 'approving again changes nothing');
+  await assert.rejects(() => cutover.approve([LIVE, 'all_time']), /cannot be left out/);
+  await assert.rejects(() => cutover.approve([...right, CLOSED]), /completed month cannot be approved/);
+  await assert.rejects(() => cutover.switchBoard(CLOSED), /not approved/);
+  assert.deepEqual((await cutover.approve([...right, LATER])).added, [LATER], 'a later month can be added');
+  assert.deepEqual(await dump(), before);
+});
+
+/** Compares every monthly profile with the boards, as the runbook does. */
+async function monthlyProfileProblems(nowMs) {
+  const { run: verify } = require('../scripts/backfill_profile_monthly');
+  return (await verify({ verify: true, projectId: 'rules-test', nowMs }, () => {})).problems;
+}
+
+test('future months switch too, and a retry after midnight keeps to the approved list', async () => {
+  // Noon on the 10th, then just after midnight on the 1st, New Zealand time.
+  const during = Date.parse(`${LIVE}-10T00:00:00Z`);
+  const midnight = Date.parse(`${NEXT}-01T00:00:00Z`);
+  for (const stoppedAfter of [0, 1]) {
+    await reset();
+    await athlete('amy', 100);
+    await athlete('bea', 90);
+    // Devices ahead of New Zealand, and a wrong date, already scored here.
+    await log('amy', `${NEXT}-01`, workout([BENCH, 105, 5]));
+    await log('bea', `${LATER}-07`, workout([BENCH, 95, 5]));
+    await makeOld([LIVE, NEXT, LATER, 'all_time', CLOSED]);
+    const closed = await completedMonth();
+
+    const list = [LIVE, NEXT, LATER, 'all_time'];
+    assert.deepEqual((await approveAll({ nowMs: during })).approval.periods, list);
+    for (const p of list.slice(0, stoppedAfter)) await cutover.switchBoard(p, { nowMs: during });
+
+    // Interrupted. The month ends, and the run is repeated.
+    const inv = await cutover.inventory({ nowMs: midnight });
+    assert.equal(inv.boards.find((b) => b.periodKey === LIVE).kind, 'completed');
+    assert.equal(cutover.recoveryState(inv).state, 'part-way');
+    assert.deepEqual(cutover.recoveryState(inv).waiting, list.slice(stoppedAfter));
+    assert.deepEqual(inv.approval.periods, list, 'the list is the same');
+    assert.equal(inv.approval.firstMonth, LIVE);
+    await assert.rejects(() => cutover.approve([...list, CLOSED], { nowMs: midnight }), /completed month/);
+    for (const p of inv.approval.periods) {
+      const plan = await cutover.switchBoard(p, { nowMs: midnight });
+      assert.deepEqual(plan.blockers, [], p);
+      await cutover.settleBoard(p, { nowMs: midnight });
+    }
+
+    for (const p of list) {
+      assert.deepEqual(await formulasOn(p), [NEW()], p);
+      assert.equal(await pointerOf(p), NEW(), p);
+    }
+    for (const [p, uid] of [[LIVE, 'amy'], [LIVE, 'bea'], [NEXT, 'amy'], [LATER, 'bea']]) {
+      assert.equal(await total(p, uid), await dayTotal(uid, p), `${p} ${uid}`);
+    }
+    assert.deepEqual(await completedMonth(), closed, 'no completed month joined in');
+    const after = await cutover.inventory({ nowMs: midnight });
+    assert.equal(cutover.recoveryState(after).state, 'switched');
+    assert.deepEqual(after.boards.map((b) => b.periodKey).sort(), [CLOSED, ...list].sort(), 'no new boards');
+
+    // The new month is live. Its profile and board agree, and training counts.
+    for (const uid of ['amy', 'bea']) await lb.applyRequestForUser(uid, { monthly: true }, midnight);
+    assert.deepEqual(await monthlyProfileProblems(midnight), []);
+    const was = await total(NEXT, 'amy');
+    await log('amy', `${NEXT}-02`, workout([SQUAT, 190, 5]));
+    assert.ok((await total(NEXT, 'amy')) > was);
+  }
+});
+
+test('a later empty month opens by itself, and is marked with its very first score', async () => {
   await reset();
   await athlete('amy', 100);
   await athlete('bea', 90);
-  await makeOld([CLOSED]);
-  await lb.entryRef(CLOSED, 'deleted').set({
-    uid: 'deleted', periodKey: CLOSED, totalPointsUnits: 999, formulaVersion: OLDER,
-  });
-  const before = await dump();
+  await makeOld([LIVE, 'all_time']);
+  await approveAll();
+  for (const p of [LIVE, NEXT, 'all_time']) await cutover.switchBoard(p);
 
-  const blocked = await cutover.switchBoard(CLOSED);
-  assert.equal(blocked.closed, true);
-  assert.equal(blocked.applied, false);
-  assert.deepEqual(blocked.blockers.map((b) => b.uid), ['deleted']);
-  assert.deepEqual(await dump(), before);
+  // Two athletes open the same month at once.
+  await Promise.all(['amy', 'bea'].map((uid) =>
+    retrying(() => log(uid, `${LATER}-01`, workout([BENCH, 100, 5])))));
+  assert.deepEqual([...(await entriesOf(LATER)).keys()].sort(), ['amy', 'bea']);
+  assert.deepEqual(await formulasOn(LATER), [NEW()]);
+  const board = (await lb.periodRef(LATER).get()).data();
+  assert.equal(board[guard.BOARD_FORMULA_FIELD], NEW());
+  assert.equal(board.status, 'open');
+  assert.equal(board.kind, 'month');
 
-  const plan = await cutover.switchBoard(CLOSED, { dropUnscorable: true });
-  assert.equal(plan.applied, true);
-  assert.deepEqual([...(await entriesOf(CLOSED)).keys()].sort(), ['amy', 'bea']);
-  assert.deepEqual(await formulasOn(CLOSED), [NEW()]);
-  assert.equal((await lb.periodRef(CLOSED).get()).get('status'), 'closed');
-  assert.equal(
-    (await ageFs.ageBoardRef(CLOSED).collection('entries').get()).size, 0,
-    'a month with no age board does not gain one',
-  );
-  await assert.rejects(() => cutover.switchBoard(`${CLOSED}_male`), /not a leaderboard board/);
+  // One that already has an entry nobody approved waits, whatever it says.
+  for (const [i, entry] of [{ formulaVersion: OLD }, {}, { formulaVersion: NEW() }].entries()) {
+    let p = LATER;
+    for (let n = 0; n <= i; n += 1) p = nextPeriodKey(p);
+    await lb.entryRef(p, 'zed').set({ uid: 'zed', totalPointsUnits: 5, ...entry });
+    await log('amy', `${p}-01`, workout([BENCH, 100, 5]));
+    assert.deepEqual([...(await entriesOf(p)).keys()], ['zed'], p);
+    assert.equal((await guard.boardStateOf(p)).state, 'held');
+  }
+});
+
+test('the nightly job opens an approved empty month, and nothing that is not approved', async () => {
+  await reset();
+  await athlete('amy', 100);
+  await makeOld([LIVE, 'all_time']);
+  const open = (nowMs) => lb.reconcileDeps(nowMs).openLiveBoards();
+  assert.equal(await open(Date.now()), 0, 'nothing is approved yet');
+  await approveAll();
+  assert.equal(await open(Date.now()), 0, 'the approved boards wait for their switch');
+  for (const p of [LIVE, NEXT, 'all_time']) await cutover.switchBoard(p);
+  assert.equal(await open(Date.now()), 0, 'both live months are already open');
+
+  const next = Date.parse(`${NEXT}-05T00:00:00Z`);
+  assert.equal(await open(next), 1);
+  assert.equal(await pointerOf(LATER), NEW());
+  assert.equal(await open(next), 0);
+});
+
+// ── Recovery ────────────────────────────────────────────────────────────────
+
+test('the inventory trusts the entries, so a missing marker never makes a rollback look safe', async () => {
+  const stateOf = async () => cutover.recoveryState(await cutover.inventory());
+  await reset();
+  await athlete('amy', 100);
+  await makeOld([LIVE, 'all_time', CLOSED]);
+  await lb.entryRef(CLOSED, 'old').set({ uid: 'old', totalPointsUnits: 1, formulaVersion: OLDER });
+  await lb.entryRef(CLOSED, 'none').set({ uid: 'none', totalPointsUnits: 1 });
+
+  const start = await stateOf();
+  assert.equal(start.state, 'not-started', 'a mixture of earlier formulas is not a problem');
+  assert.deepEqual(start.problems, []);
+  assert.deepEqual(start.refusals, [
+    'they publish new scores without an approval',
+    'they could change 1 completed month(s)',
+  ]);
+
+  // One new-formula score is enough: unmarked, or with no board document.
+  for (const p of [LIVE, CLOSED, '2025-01', LATER]) {
+    const ref = lb.entryRef(p, 'stray');
+    await ref.set({ uid: 'stray', totalPointsUnits: 1, formulaVersion: NEW() });
+    const s = await stateOf();
+    assert.equal(s.state, 'unclear', p);
+    assert.ok(s.problems.some((x) => x.periodKey === p), p);
+    assert.ok(s.refusals.some((r) => r.includes('mix formulas') && r.includes(p)), p);
+    await ref.delete();
+  }
+  // The same goes for its medals or its age scores.
+  await ageFs.ageEntryRef(LIVE, 'stray').set({ uid: 'stray', leaderboardFormulaVersion: NEW() });
+  assert.equal((await stateOf()).state, 'unclear');
+  await ageFs.ageEntryRef(LIVE, 'stray').delete();
+  assert.equal((await stateOf()).state, 'not-started');
+
+  await approveAll();
+  assert.equal((await stateOf()).state, 'part-way');
+  for (const p of [LIVE, NEXT]) await cutover.switchBoard(p);
+  assert.deepEqual((await stateOf()).waiting, ['all_time']);
+  await cutover.switchBoard('all_time');
+  assert.equal((await stateOf()).state, 'switched');
 });
 
 // ── The command an operator runs ────────────────────────────────────────────
@@ -667,53 +1057,82 @@ function run(...args) {
   return { code: res.status, out: `${res.stdout}${res.stderr}` };
 }
 
-test('the script: dry run, blocked, apply, verify and completed months, with no identities', async () => {
+test('the script: inventory, dry run, blocked, approval, apply and verify, with no identities', async () => {
   assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'never against a real project');
   await reset();
   await athlete('uid-amy-secret', 100);
   await athlete('uid-idle-secret', 80);
   await makeOld([LIVE, 'all_time', CLOSED]);
   const secrets = /uid-amy-secret|uid-idle-secret|1980-05-01/;
+  const list = `${LIVE},${NEXT},all_time`;
+
+  const inv = run('--inventory');
+  assert.equal(inv.code, 0, inv.out);
+  assert.match(inv.out, /State: not-started/);
+  assert.match(inv.out, /before the formula guard: REFUSED\n {2}they publish/);
+  assert.match(inv.out, /they could change 1 completed month/);
+  assert.doesNotMatch(inv.out, secrets);
 
   await lb.stateRef('uid-idle-secret').set({ formulaVersion: OLD });
   const before = await dump();
-  const blocked = run('--apply');
+  const blocked = run('--apply', '--periods', list);
   assert.equal(blocked.code, 1, blocked.out);
   assert.match(blocked.out, /NOT READY\. Nothing was changed/);
   assert.match(blocked.out, /[0-9a-f]{8}: not rebuilt on/);
   assert.doesNotMatch(blocked.out, secrets);
   assert.deepEqual(await dump(), before);
+  assert.equal((await guard.activationRef().get()).exists, false, 'and nothing was approved');
 
   await lb.stateRef('uid-idle-secret').set({ formulaVersion: NEW() });
   const dry = run();
   assert.equal(dry.code, 0, dry.out);
   assert.match(dry.out, /READY\. This was a dry run/);
   assert.match(dry.out, new RegExp(`entries now:\\s+{"${OLD}":2}`));
+  assert.ok(dry.out.includes(`--apply --periods "${list}"`), dry.out);
   assert.deepEqual(await dump(), before);
   const early = run('--verify');
   assert.equal(early.code, 1);
-  assert.match(early.out, /NOT CLEAN/);
+  assert.match(early.out, /NOT CLEAN \(this formula is not approved\)/);
 
-  const refused = run('--apply', '--period', CLOSED);
-  assert.equal(refused.code, 1);
-  assert.match(refused.out, /need --include-closed/);
+  // The first run must name exactly the boards in the dry run.
+  for (const [args, why] of [
+    [[], /The first run must name the boards/],
+    [['--periods', `${LIVE},all_time`], /the boards to approve are/],
+    [['--periods', `${CLOSED},${list}`], /the boards to approve are/],
+  ]) {
+    const refused = run('--apply', ...args);
+    assert.equal(refused.code, 1, refused.out);
+    assert.match(refused.out, /NOT APPROVED\. Nothing was changed/);
+    assert.match(refused.out, why);
+  }
   assert.deepEqual(await dump(), before);
+  assert.equal((await guard.activationRef().get()).exists, false);
 
-  const applied = run('--apply');
+  const applied = run('--apply', '--periods', list);
   assert.equal(applied.code, 0, applied.out);
+  assert.match(applied.out, /APPROVED/);
   assert.match(applied.out, /Verification: CLEAN/);
   assert.doesNotMatch(applied.out, secrets);
-  guard.resetBoardFormulaCache();
   for (const p of [LIVE, 'all_time']) assert.deepEqual(await formulasOn(p), [NEW()]);
+  assert.equal(await pointerOf(NEXT), NEW(), 'the empty next month is ready');
   assert.deepEqual(await formulasOn(CLOSED), [OLD], 'the completed month is untouched');
   const site = (await db().collection('leaderboardPublic').get()).docs;
   assert.ok(site.length > 0, 'the website boards were republished');
 
   assert.equal(run('--verify').code, 0);
-  assert.match(run('--apply').out, /already on this formula, nothing to change/);
+  assert.match(run('--inventory').out, /State: switched/);
+  const again = run('--apply');
+  assert.equal(again.code, 0, again.out);
+  assert.match(again.out, /Using the list approved on/);
+  assert.match(again.out, /already on this formula, nothing to change/);
 
-  const closed = run('--apply', '--period', CLOSED, '--include-closed');
-  assert.equal(closed.code, 0, closed.out);
-  assert.match(closed.out, /COMPLETED MONTH/);
-  assert.deepEqual(await formulasOn(CLOSED), [NEW()]);
+  // A problem on a board that is not being switched stops everything.
+  await lb.entryRef(CLOSED, 'stray').set({ uid: 'stray', totalPointsUnits: 1, formulaVersion: NEW() });
+  const unclear = run('--inventory');
+  assert.equal(unclear.code, 1, unclear.out);
+  assert.match(unclear.out, /STOP and treat this as switched/);
+  const stopped = run('--apply');
+  assert.equal(stopped.code, 1);
+  assert.match(stopped.out, /NOT READY\. Nothing was changed\. Settle the problems above/);
+  assert.equal(run('--verify').code, 1);
 });

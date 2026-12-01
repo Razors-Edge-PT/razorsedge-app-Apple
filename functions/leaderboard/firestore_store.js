@@ -8,6 +8,7 @@
 //   leaderboards/{periodKey}                   { periodKey, kind, status,
 //                                                entryFormulaVersion, ... }
 //   leaderboards/{periodKey}/entries/{uid}     public ranked entry
+//   leaderboardActivation/{formulaVersion}     approval of one formula (board_formula.js)
 //   leaderboardRecalcQueue/{uid}               private retry queue (server only)
 //   users_showcase_monthly/{uid}               friend-gated monthly profile
 //                                              (monthly_performance.js)
@@ -32,16 +33,18 @@
 // by the withdrawal the opt-out triggers) or sees the opt-out and writes no
 // entry. No job, retry, backfill or out-of-order event can republish a hidden
 // athlete. Their private rePointDays keep being maintained, so opting back in
-// rebuilds every board from data that is still there.
+// rebuilds every live board from data that is still there. Completed months
+// get back the exact entries that were removed (archive.js).
 //
 // The monthly profile follows PROFILE visibility, not this choice: it is kept
 // up to date for a hidden or excluded athlete too. It is written only to its
 // own friend-gated document, never to users_public.
 //
 // ── One formula per board ───────────────────────────────────────────────────
-// setEntry is the only writer of a score. It never adds an entry of this
-// code's formula to a board that still holds another formula's entries. See
-// board_formula.js, and cutover.js for how a board changes formula.
+// setEntry is the only writer of a score. It publishes only to a board that is
+// open to this code's formula, which needs an approval. Deploying opens
+// nothing, not even an empty board. A completed result changes only for
+// privacy. See board_formula.js, and cutover.js for how a board switches.
 
 'use strict';
 
@@ -51,7 +54,6 @@ const logger = require('firebase-functions/logger');
 const admin = require('firebase-admin');
 
 const showcaseFs = require('../showcase/firestore_store');
-const { localDateKey } = require('../coach/coverage');
 const {
   BODYWEIGHT_TZ,
   bodyweightCutoffMillis,
@@ -62,12 +64,19 @@ const { canonicalJson } = require('../showcase/store');
 const {
   LEADERBOARD_FORMULA_VERSION,
   ALL_TIME_PERIOD,
-  isMonthPeriod,
   identityOf,
   sameIdentity,
 } = require('./reducer');
-const { liveWindow } = require('./monthly_performance');
-const { BOARD_FORMULA_FIELD, heldFormulaOf, heldBoards } = require('./board_formula');
+const { liveWindow, nextPeriodKey } = require('./monthly_performance');
+const {
+  BoardState,
+  boardStateOf,
+  currentMonthKey,
+  heldBoards,
+  isBoardPeriod,
+  openBoard,
+} = require('./board_formula');
+const archive = require('./archive');
 const { isBuilt, applyRequest, refreshAllTime } = require('./store');
 const { runReconciliation, requestsOfItem, mergeQueueItem } = require('./reconcile');
 const medalsFs = require('./medals_firestore');
@@ -125,23 +134,23 @@ function serverTime() {
  * uses its own dateKey.
  */
 function currentPeriodKey(nowMs) {
-  return localDateKey(new Date(nowMs || Date.now()), BODYWEIGHT_TZ).slice(0, 7);
+  return currentMonthKey(nowMs);
 }
 
 /**
  * Buffered leaderboard store for one athlete. V2 contributions, weigh-ins and
  * sex are read through the showcase V2 store (same queries, same rules as the
  * profile); writes are queued and handed over by flush(). [nowMs] (default:
- * now) only decides the months the monthly profile snapshot covers.
+ * now) decides the months the monthly profile snapshot covers and, until this
+ * formula is approved, which months are already completed.
  */
 function leaderboardStore(uid, reader, nowMs) {
   const v2 = showcaseFs.bufferedStore(uid, reader, showcaseFs.LAYOUT_V2);
   const pending = new Map();
-  const noted = new Set();
   let profile;
   let visible; // undefined until read: setEntry refuses to publish before
   let showcaseV2;
-  const queueSet = (ref, data) => pending.set(ref.path, { ref, data, op: 'set' });
+  const queueSet = (ref, data, options) => pending.set(ref.path, { ref, data, op: 'set', options });
   const queueDelete = (ref) => pending.set(ref.path, { ref, op: 'delete' });
   const docs = (q) => q.docs.map((d) => d.data());
 
@@ -233,12 +242,18 @@ function leaderboardStore(uid, reader, nowMs) {
         queueDelete(entryRef(p, uid));
         return;
       }
-      // After the removals above, which must always happen. A held board keeps
-      // the entry it has until its cut-over (board_formula.js).
-      if (await heldFormulaOf(p, reader)) return;
+      // After the removals above, which must always happen. A held or archived
+      // board keeps the entry it has (board_formula.js).
+      const { state, open } = await boardStateOf(p, reader, nowMs);
+      if (state !== BoardState.OPEN) return;
+      if (open) queueSet(periodRef(p), open, { merge: true });
       queueSet(entryRef(p, uid), Object.assign({}, entry, { updatedAt: serverTime() }));
     },
+    // A hidden or excluded athlete is removed from any board. Having nothing
+    // left to score never changes a completed result.
     async deleteEntry(p) {
+      const shown = isLeaderboardEligibleUid(uid) && (await this.getLeaderboardVisible());
+      if (shown && (await boardStateOf(p, reader, nowMs)).state === BoardState.ARCHIVED) return;
       queueDelete(entryRef(p, uid));
     },
     liveMonths: () => liveWindow(currentPeriodKey(nowMs)),
@@ -250,12 +265,6 @@ function leaderboardStore(uid, reader, nowMs) {
     async setMonthlySnapshot(next) {
       queueSet(monthlyRef(uid), Object.assign({}, next, { updatedAtMs: Date.now() }));
     },
-    notePeriods(list) {
-      for (const p of list) noted.add(p);
-    },
-    periodsNoted() {
-      return [...noted];
-    },
     async flush() {
       const ops = [...pending.values()];
       pending.clear();
@@ -263,40 +272,6 @@ function leaderboardStore(uid, reader, nowMs) {
       await v2.flush();
     },
   };
-}
-
-/** Period documents already known to exist in this instance. */
-const knownPeriods = new Set();
-
-/**
- * Creates each period document once (create-if-absent, outside any
- * transaction, so a hot shared document never enters a per-athlete
- * transaction). A month already over is created closed.
- */
-async function ensurePeriods(periodKeys, nowMs) {
-  const current = currentPeriodKey(nowMs);
-  for (const p of periodKeys) {
-    if (knownPeriods.has(p)) continue;
-    const month = isMonthPeriod(p);
-    // A board created here starts on this formula, unless only its document
-    // was missing and it still holds another formula's entries.
-    const held = await heldFormulaOf(p);
-    try {
-      await periodRef(p).create({
-        periodKey: p,
-        kind: month ? 'month' : 'allTime',
-        status: month && p < current ? 'closed' : 'open',
-        formulaVersion: LEADERBOARD_FORMULA_VERSION,
-        ...(held ? {} : { [BOARD_FORMULA_FIELD]: LEADERBOARD_FORMULA_VERSION }),
-        openedAt: serverTime(),
-        updatedAt: serverTime(),
-        ...(month && p < current ? { closedAt: serverTime() } : {}),
-      });
-    } catch (err) {
-      if (!(err && (err.code === 6 || err.code === 'already-exists'))) throw err;
-    }
-    knownPeriods.add(p);
-  }
 }
 
 /**
@@ -308,19 +283,15 @@ async function ensurePeriods(periodKeys, nowMs) {
  */
 async function applyRequestForUser(uid, request, nowMs) {
   const req = request || {};
-  let periods = [];
-  const result = await db().runTransaction(async (tx) => {
+  return db().runTransaction(async (tx) => {
     const store = leaderboardStore(uid, showcaseFs.transactionReader(tx), nowMs);
     const job = await store.getRebuildJob();
     const { isActive } = require('../showcase/rebuild_job');
     if (isActive(job)) return { path: 'job-active', days: [], periods: [] };
     const r = await applyRequest(store, req);
     await store.flush();
-    periods = store.periodsNoted();
     return r;
   });
-  await ensurePeriods(periods);
-  return result;
 }
 
 /** Queues a recomputation (merged with anything already queued). */
@@ -432,8 +403,15 @@ async function handlePublicProfileWrite(uid, before, after) {
     return 'excluded';
   }
   if (!after) {
-    // The public profile is gone (account deletion): withdraw the live
-    // entries. Closed months keep their historical snapshot.
+    // The whole account is gone, so it is removed from completed months too.
+    // Deleting the workouts used to do that, but a completed month no longer
+    // changes when training does (archive.js).
+    if (!(await userRef(uid).get()).exists) {
+      await withdrawUser(uid, undefined, { deleted: true });
+      return 'deleted';
+    }
+    // Only the public profile is gone: withdraw the live entries. Closed
+    // months keep their historical snapshot.
     const batch = db().batch();
     batch.delete(entryRef(ALL_TIME_PERIOD, uid));
     batch.delete(entryRef(currentPeriodKey(), uid));
@@ -474,15 +452,12 @@ async function refreshCurrentIdentity(uid) {
  * athlete's visibility choice. A stale snapshot is queued for a full rebuild.
  */
 async function refreshAllTimeForUser(uid, reason) {
-  let periods = [];
   const res = await db().runTransaction(async (tx) => {
     const store = leaderboardStore(uid, showcaseFs.transactionReader(tx));
     const r = await refreshAllTime(store);
     await store.flush();
-    periods = store.periodsNoted();
     return r;
   });
-  await ensurePeriods(periods);
   if (res === 'stale') await enqueueRecalc(uid, { full: true }, reason);
   return res;
 }
@@ -556,22 +531,10 @@ function medalSnapshotNames(snapshot, uid) {
     Array.isArray(winners) && winners.some((w) => w && w.uid === uid));
 }
 
-/** A root document id that holds entries: a month or all time (never `_male`). */
-function isBoardPeriod(id) {
-  return id === ALL_TIME_PERIOD || isMonthPeriod(id);
-}
-
-async function commitInChunks(ops) {
-  for (let i = 0; i < ops.length; i += 400) {
-    const batch = db().batch();
-    for (const op of ops.slice(i, i + 400)) op(batch);
-    await batch.commit();
-  }
-}
-
 /**
  * Withdraws every PUBLIC projection of [uid] — idempotent, bounded by the
- * number of boards (one per month plus all time):
+ * number of boards (one per month plus all time). In one transaction
+ * (archive.js), which saves what it removes from completed months:
  *   * raw entries on every month, open or closed, and all time;
  *   * age entries on every board, and the athlete's silver flags;
  *   * the queued recalculation;
@@ -579,58 +542,59 @@ async function commitInChunks(ops) {
  * athletes move up) and republishes the live website and sex-filtered
  * snapshots at once rather than at the next hourly run.
  *
- * Never touches rePointDays, the showcase, workouts or anything else private —
- * so a recalculation that was still queued, which those depend on, is handed
- * to the rebuild job (it publishes nothing for a hidden athlete).
- * listDocuments() is used so a board whose root document is missing is still
- * covered.
+ * Never touches rePointDays, the showcase records, workouts or anything else
+ * private — so a recalculation that was still queued, which those depend on,
+ * is handed to the rebuild job (it publishes nothing for a hidden athlete).
+ * With [options.deleted] the account is gone: no copy is kept and there is
+ * nothing to rebuild.
+ *
+ * Returns null, changing nothing, if the athlete is visible again (or the
+ * deleted account exists).
  */
 async function withdrawUser(uid, nowMs, options) {
   const opts = options || {};
-  const ageCol = db().collection(ageFs.AGE_COLLECTION);
-  const boards = (await db().collection('leaderboards').listDocuments()).map((r) => r.id).filter(isBoardPeriod);
-  const ageBoards = (await ageCol.listDocuments()).map((r) => r.id).filter(isBoardPeriod);
-  const get = async (refs) => (refs.length ? db().getAll(...refs) : []);
-
-  const entrySnaps = await get(boards.map((p) => entryRef(p, uid)));
-  const ageSnaps = await get(ageBoards.map((p) => ageFs.ageEntryRef(p, uid)));
-  const ageBoardSnaps = await get(ageBoards.map((p) => ageFs.ageBoardRef(p)));
-  const medalSnaps = await get(boards.map((p) => medalsFs.medalsRef(p)));
-
-  const removed = boards.filter((p, i) => entrySnaps[i].exists);
-  const removedAge = ageBoards.filter((p, i) => ageSnaps[i].exists);
-  const silver = ageBoards.filter((p, i) => {
-    const d = ageBoardSnaps[i].exists ? ageBoardSnaps[i].data() : null;
-    return !!(d && Array.isArray(d.silverUids) && d.silverUids.includes(uid));
-  });
-  const ops = [
-    ...removed.map((p) => (b) => b.delete(entryRef(p, uid))),
-    ...removedAge.map((p) => (b) => b.delete(ageFs.ageEntryRef(p, uid))),
-    ...silver.map((p) => (b) => b.set(ageFs.ageBoardRef(p),
-      { silverUids: admin.firestore.FieldValue.arrayRemove(uid) }, { merge: true })),
-    (b) => b.delete(queueRef(uid)),
-  ];
-  if ((await queueRef(uid).get()).exists) {
+  const at = nowMs || Date.now();
+  if (!opts.deleted && (await queueRef(uid).get()).exists) {
     await showcaseFs.requestRebuildFor(uid, { mode: 'leaderboard', reason: 'withdrawn' });
   }
-  await commitInChunks(ops);
+  const removed = await archive.removeFromBoards(uid, {
+    nowMs: at,
+    deleted: !!opts.deleted,
+    alsoDelete: [queueRef(uid)],
+  });
+  if (!removed) return null;
 
   // Medals are re-derived from the remaining entries; a podium that named the
   // athlete is reallocated even if the entry was already gone.
-  const medalBoards = boards.filter((p, i) => removed.includes(p) ||
+  const { boards } = removed;
+  const medalSnaps = boards.length
+    ? await db().getAll(...boards.map((p) => medalsFs.medalsRef(p)))
+    : [];
+  const medalBoards = boards.filter((p, i) => removed.entries.includes(p) ||
     (medalSnaps[i].exists && medalSnapshotNames(medalSnaps[i].data(), uid)));
+  const failures = await refreshMedalBoards(medalBoards, 'withdraw');
+  if (!opts.skipPublish) await ageFs.publishAll(at);
+  if (failures.length) throw new Error(`medal refresh failed: ${failures.join(', ')}`);
+  return {
+    entries: removed.entries,
+    ageEntries: removed.ageEntries,
+    silver: removed.silver,
+    medals: medalBoards,
+  };
+}
+
+/** Refreshes each board's medals. One that fails is left for the daily job. */
+async function refreshMedalBoards(periodKeys, reason) {
   const failures = [];
-  for (const p of medalBoards) {
+  for (const p of periodKeys) {
     try {
       await medalsFs.refreshMedals(p);
     } catch (err) {
       failures.push(p);
-      await medalsFs.markMedalBoardDirty(p, 'withdraw');
+      await medalsFs.markMedalBoardDirty(p, reason);
     }
   }
-  if (!opts.skipPublish) await ageFs.publishAll(nowMs || Date.now());
-  if (failures.length) throw new Error(`medal refresh failed: ${failures.join(', ')}`);
-  return { entries: removed, ageEntries: removedAge, silver, medals: medalBoards };
+  return failures;
 }
 
 /**
@@ -640,18 +604,25 @@ async function withdrawUser(uid, nowMs, options) {
  * off → on → off sequence all converge on whatever the athlete saved last:
  *   hidden  → withdrawUser
  *   visible → a bounded leaderboard rebuild from the athlete's existing
- *             private day scores (no new workout needed)
+ *             private day scores (no new workout needed), and their original
+ *             entries back on completed months (archive.js)
+ *   deleted → withdrawUser, keeping no copy
  */
 async function handleVisibilityWrite(uid, before, after, nowMs) {
+  if (before && !after) {
+    const gone = await withdrawUser(uid, nowMs, { deleted: true });
+    return gone ? 'deleted' : 'ignored';
+  }
   if (isLeaderboardVisible(before) === isLeaderboardVisible(after)) return 'ignored';
   if (!isLeaderboardEligibleUid(uid)) return 'excluded';
   const [snap] = await db().getAll(userRef(uid), { fieldMask: [LEADERBOARD_VISIBLE_FIELD] });
   if (!isLeaderboardVisible(snap.exists ? snap.data() : null)) {
     const res = await withdrawUser(uid, nowMs);
-    logger.info('leaderboard visibility: withdrawn', { uid, boards: res.entries.length });
+    logger.info('leaderboard visibility: withdrawn', { uid, boards: res ? res.entries.length : 0 });
     return 'withdrawn';
   }
   await showcaseFs.requestRebuildFor(uid, { mode: 'leaderboard', reason: 'visible' });
+  await refreshMedalBoards(await archive.restoreArchivedEntries(uid, nowMs), 'restore');
   logger.info('leaderboard visibility: rebuild requested', { uid });
   return 'rebuild';
 }
@@ -724,14 +695,14 @@ function reconcileDeps(nowMs) {
       const out = new Set();
       const onHeld = new Set();
       for (const p of [currentPeriodKey(nowMs), ALL_TIME_PERIOD]) {
-        const held = await heldFormulaOf(p);
-        const q = await periodRef(p)
-          .collection('entries')
-          .where('formulaVersion', '!=', LEADERBOARD_FORMULA_VERSION)
-          // A held board lists every athlete, built or not.
-          .limit(held ? 10000 : limit)
-          .get();
-        for (const d of q.docs) (held ? onHeld : out).add(d.id);
+        const { state } = await boardStateOf(p, null, nowMs);
+        // Compared here, not in the query: a `!=` query skips an entry that
+        // has no formula version at all.
+        const q = await periodRef(p).collection('entries').select('formulaVersion').limit(10000).get();
+        for (const d of q.docs) {
+          if (d.get('formulaVersion') === LEADERBOARD_FORMULA_VERSION) continue;
+          (state === BoardState.OPEN ? out : onHeld).add(d.id);
+        }
       }
       // A rebuild cannot move an entry on a held board; only its cut-over can.
       // So the only athletes left to rebuild there are the ones not built yet.
@@ -808,6 +779,14 @@ function reconcileDeps(nowMs) {
       );
     },
     rollMonthlySnapshots: (limit) => rollMonthlySnapshots(nowMs, limit),
+    // Only approved, empty months open. Everything else is left alone.
+    async openLiveBoards() {
+      let opened = 0;
+      for (const p of liveWindow(currentPeriodKey(nowMs))) {
+        if (await openBoard(p, nowMs)) opened += 1;
+      }
+      return opened;
+    },
     allTimePeriodKey: ALL_TIME_PERIOD,
     refreshMedals: (periodKey) => medalsFs.refreshMedals(periodKey),
     listDirtyMedalBoards: (limit) => medalsFs.listDirtyMedalBoards(limit),
@@ -828,7 +807,10 @@ async function runDailyLeaderboardMaintenance(nowMs, deps) {
   const d = deps || {
     raw: (at) => runReconciliation(reconcileDeps(at)),
     age: (at) => ageFs.runDailyAgeMaintenance(at),
-    held: (at) => heldBoards([currentPeriodKey(at), ALL_TIME_PERIOD]),
+    held: (at) => {
+      const month = currentPeriodKey(at);
+      return heldBoards([month, nextPeriodKey(month), ALL_TIME_PERIOD], at);
+    },
   };
   const out = { raw: null, age: null, errors: [] };
   // Only a report: live standings stay frozen until someone runs the cut-over.
@@ -906,7 +888,6 @@ module.exports = {
   applyForWeighIn,
   applyForRange,
   enqueueRecalc,
-  ensurePeriods,
   currentPeriodKey,
   reconcileDeps,
   weighInRange,

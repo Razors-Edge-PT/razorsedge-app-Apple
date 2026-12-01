@@ -12,6 +12,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
 
+const { activateScoring } = require('./helpers/activation');
+
 const BENCH = 'AmfUWbF1DH3I7qPAdh5k';
 const SQUAT = 'heeBViVINHO6tUScSd6y';
 const SUMO = '10pEctikt6PP8eAg9Eip';
@@ -20,7 +22,7 @@ let showcase;
 let lb;
 let reCoefficient;
 
-test.before(() => {
+test.before(async () => {
   assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'run through `npm run test:emulator`');
   if (!admin.apps.length) {
     admin.initializeApp({ projectId: process.env.GCLOUD_PROJECT || 'rules-test' });
@@ -28,6 +30,7 @@ test.before(() => {
   showcase = require('../showcase/firestore_store');
   lb = require('../leaderboard/firestore_store');
   reCoefficient = require('../showcase/re_points').reCoefficient;
+  await activateScoring();
 });
 
 const db = () => admin.firestore();
@@ -194,10 +197,13 @@ test('ranked query: server ordering, deterministic ties, pagination', async () =
   }
 });
 
-test('identity change updates the current month and all time only; deletion withdraws live entries', async () => {
+test('identity change updates the current month and all time only; losing just the public profile withdraws live entries', async () => {
   const uid = freshUid();
   const current = lb.currentPeriodKey();
   try {
+    // The account still exists. Deleting the whole account also removes
+    // completed months: see leaderboard_formula_cutover.spec.js.
+    await db().collection('users').doc(uid).set({ sex: 'M' });
     await lb.entryRef(current, uid).set({ uid, username: 'old', totalPointsUnits: 10 });
     await lb.entryRef('2026-08', uid).set({ uid, username: 'old', totalPointsUnits: 10 });
     await db().collection('users_public').doc(uid).set({ username: 'new', photoURL: 'https://p/n.jpg' });
@@ -206,7 +212,7 @@ test('identity change updates the current month and all time only; deletion with
     assert.equal((await lb.entryRef('2026-08', uid).get()).data().username, 'old', 'history keeps its snapshot');
 
     await db().collection('users_public').doc(uid).delete();
-    await firePublic(uid, { username: 'new' }, null);
+    assert.equal(await firePublic(uid, { username: 'new' }, null), 'withdrawn');
     assert.equal((await lb.entryRef(current, uid).get()).exists, false);
     assert.equal((await lb.entryRef('all_time', uid).get()).exists, false);
     assert.equal((await lb.entryRef('2026-08', uid).get()).exists, true);

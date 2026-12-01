@@ -15,6 +15,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
 
+const { activateScoring } = require('./helpers/activation');
+
 const BENCH = 'AmfUWbF1DH3I7qPAdh5k';
 const SQUAT = 'heeBViVINHO6tUScSd6y';
 const SUMO = '10pEctikt6PP8eAg9Eip';
@@ -26,7 +28,7 @@ let medalsFs;
 let M;
 let backfill;
 
-test.before(() => {
+test.before(async () => {
   assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'run through `npm run test:emulator`');
   if (!admin.apps.length) {
     admin.initializeApp({ projectId: process.env.GCLOUD_PROJECT || 'rules-test' });
@@ -36,6 +38,7 @@ test.before(() => {
   medalsFs = require('../leaderboard/medals_firestore');
   M = require('../leaderboard/medals');
   backfill = require('../scripts/backfill_leaderboard_medals');
+  await activateScoring();
 });
 
 const db = () => admin.firestore();

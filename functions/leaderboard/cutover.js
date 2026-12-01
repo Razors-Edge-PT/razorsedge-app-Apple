@@ -1,7 +1,22 @@
-// The authorised cut-over: moves a whole leaderboard board to this code's
-// scoring formula, all at once. board_formula.js explains why boards are held
-// until then. Run it with scripts/cutover_leaderboard_formula.js, following
-// docs/e1rm/ROLLOUT.md. No trigger or schedule ever calls it.
+// The authorised cut-over: approves this code's scoring formula, then moves
+// each approved board to it, one whole board at a time. board_formula.js
+// explains why nothing is scored until then. Run it with
+// scripts/cutover_leaderboard_formula.js, following docs/e1rm/ROLLOUT.md. No
+// trigger or schedule ever calls it.
+//
+// ── Approval ────────────────────────────────────────────────────────────────
+// approve() saves the exact boards to switch, in leaderboardActivation:
+//   * the current New Zealand month and all time;
+//   * the next month, which every monthly profile already covers;
+//   * any later month that already has a board. Otherwise it would stay on the
+//     old formula after its month began.
+// Later months without a board are covered too: each opens empty on this
+// formula. Completed months are never approved, and nothing here can re-score
+// one that was over before the approval.
+//
+// The list is saved before the first switch, so a retry uses the same one,
+// even after midnight on the 1st. The approved month is then finished, because
+// it was the current month when it was approved.
 //
 // ── What one switch does ────────────────────────────────────────────────────
 // ONE transaction per board reads every athlete's private, already rebuilt
@@ -10,7 +25,8 @@
 //   * leaderboardsAge/{p}/entries     the age-adjusted entries, and silver
 //   * leaderboardMedals/{p}           the category medals
 //   * leaderboards/{p}.entryFormulaVersion, which opens the board again
-// A reader therefore sees the old board or the new one, never a mixture. The
+// That transaction also reads the approval, and refuses a board not on it. A
+// reader therefore sees the old board or the new one, never a mixture. The
 // triggers these writes fire find nothing left to change.
 //
 // It scores nothing itself. Entries come from the same functions as every live
@@ -21,10 +37,6 @@
 // this formula, a rebuild still running or failed, or a source still on
 // another formula. Inactive athletes are read like everyone else, so none can
 // be left behind on the old scale.
-//
-// On a completed month, an entry whose account is gone cannot be re-scored.
-// That also blocks the switch unless dropUnscorable accepts removing it.
-// (Deleted accounts are already withdrawn from the live boards.)
 
 'use strict';
 
@@ -38,7 +50,7 @@ const lbFs = require('./firestore_store');
 const ageFs = require('./age_firestore');
 const medalsFs = require('./medals_firestore');
 const age = require('./age');
-const { allocateMedals, medalSnapshot } = require('./medals');
+const { MEDALS_COLLECTION, allocateMedals, medalSnapshot } = require('./medals');
 const {
   ALL_TIME_PERIOD,
   CATEGORY_KEYS,
@@ -53,7 +65,16 @@ const {
   isLeaderboardVisible,
   LEADERBOARD_VISIBLE_FIELD,
 } = require('./eligibility');
-const { BOARD_FORMULA_FIELD, boardRef } = require('./board_formula');
+const {
+  BOARD_FORMULA_FIELD,
+  activationFrom,
+  activationRef,
+  boardRef,
+  currentMonthKey,
+  isBoardPeriod,
+  readActivation,
+} = require('./board_formula');
+const { liveWindow } = require('./monthly_performance');
 
 /** Kept well inside one Firestore commit. A bigger board needs a new design. */
 const MAX_WRITES = 450;
@@ -67,14 +88,14 @@ function serverTime() {
 }
 
 function assertBoard(periodKey) {
-  if (periodKey !== ALL_TIME_PERIOD && !isMonthPeriod(periodKey)) {
+  if (!isBoardPeriod(periodKey)) {
     throw new Error(`not a leaderboard board: ${periodKey}`);
   }
 }
 
 /** True for a month that has ended. Such a board is a completed competition. */
 function isClosedMonth(periodKey, nowMs) {
-  return isMonthPeriod(periodKey) && periodKey < lbFs.currentPeriodKey(nowMs);
+  return isMonthPeriod(periodKey) && periodKey < currentMonthKey(nowMs);
 }
 
 /** Today, or the month's last day, so a closed board keeps its own silver. */
@@ -155,7 +176,7 @@ function ranksOf(entries) {
  * The whole board's replacement (pure).
  *
  * input: { athletes, entries: Map(uid → stored), ages: Map(uid → stored),
- *          board, ageBoard, medals, closed, live, asOf, dropUnscorable }
+ *          board, ageBoard, medals, closed, live, asOf }
  */
 function planBoard(periodKey, input) {
   const { athletes, entries, ages, closed } = input;
@@ -174,9 +195,6 @@ function planBoard(periodKey, input) {
       if (withAge) nextAge.set(a.uid, planAge(periodKey, a, p.entry, input.asOf));
     } else {
       none[p.none] = (none[p.none] || 0) + 1;
-      if (closed && p.none === 'no-account' && entries.has(a.uid) && !input.dropUnscorable) {
-        blockers.push({ uid: a.uid, reason: 'this account is gone, so its entry cannot be re-scored' });
-      }
     }
   }
 
@@ -259,6 +277,200 @@ function isSettled(plan) {
   return plan.blockers.length === 0 && plan.writes === 0;
 }
 
+// ── Inventory and approval ──────────────────────────────────────────────────
+
+const NO_VERSION = '(none)';
+
+/** { formula: count }. A document that names no formula counts as '(none)'. */
+function countBy(docs, field) {
+  const out = {};
+  for (const d of docs) {
+    const v = d.get(field);
+    const key = typeof v === 'string' && v ? v : NO_VERSION;
+    out[key] = (out[key] || 0) + 1;
+  }
+  return out;
+}
+
+/**
+ * What every board actually holds, read from its entries, age entries, medals
+ * and marker. Read-only. It includes a board whose own document is missing or
+ * unmarked, so no score can be overlooked.
+ */
+async function inventory(options) {
+  const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
+  const ids = new Set();
+  for (const name of ['leaderboards', ageFs.AGE_COLLECTION, MEDALS_COLLECTION]) {
+    for (const ref of await db().collection(name).listDocuments()) {
+      if (isBoardPeriod(ref.id)) ids.add(ref.id);
+    }
+  }
+  const current = currentMonthKey(nowMs);
+  const boards = [];
+  for (const periodKey of [...ids].sort()) {
+    const [board, entries, ages, medals] = await Promise.all([
+      boardRef(periodKey).get(),
+      boardRef(periodKey).collection('entries').select('formulaVersion').get(),
+      ageFs.ageBoardRef(periodKey).collection('entries').select('leaderboardFormulaVersion').get(),
+      medalsFs.medalsRef(periodKey).get(),
+    ]);
+    let kind = 'all time';
+    if (isMonthPeriod(periodKey)) {
+      kind = periodKey < current ? 'completed' : periodKey === current ? 'current' : 'future';
+    }
+    boards.push({
+      periodKey,
+      kind,
+      marker: (board.exists && board.get(BOARD_FORMULA_FIELD)) || null,
+      entries: countBy(entries.docs, 'formulaVersion'),
+      ages: countBy(ages.docs, 'leaderboardFormulaVersion'),
+      medals: (medals.exists && medals.get('formulaVersion')) || null,
+    });
+  }
+  const snap = await activationRef().get();
+  return {
+    current,
+    boards,
+    approvalExists: snap.exists,
+    approval: activationFrom(snap.exists ? snap.data() : null),
+  };
+}
+
+/** The boards to approve now (pure): see the top of this file. */
+function proposedPeriods(inv) {
+  const months = new Set(liveWindow(inv.current));
+  for (const b of inv.boards) if (b.kind === 'future') months.add(b.periodKey);
+  return [...months].sort().concat(ALL_TIME_PERIOD);
+}
+
+/** Whether anything on board [b] already uses this code's formula (pure). */
+function usesThisFormula(b) {
+  return b.marker === LEADERBOARD_FORMULA_VERSION ||
+    b.medals === LEADERBOARD_FORMULA_VERSION ||
+    !!b.entries[LEADERBOARD_FORMULA_VERSION] ||
+    !!b.ages[LEADERBOARD_FORMULA_VERSION];
+}
+
+/** What is wrong with how one board uses this code's formula (pure). */
+function boardProblems(b, approval) {
+  if (!usesThisFormula(b)) return [];
+  const out = [];
+  const approved = !!approval && (approval.periods.includes(b.periodKey) ||
+    (isMonthPeriod(b.periodKey) && b.periodKey > approval.firstMonth));
+  if (!approved) out.push('it uses the new formula, but is not approved for it');
+  if (b.marker !== LEADERBOARD_FORMULA_VERSION) {
+    out.push('it uses the new formula, but is not marked with it');
+    return out;
+  }
+  const others = (counts) => Object.keys(counts).some((v) => v !== LEADERBOARD_FORMULA_VERSION);
+  if (others(b.entries)) out.push('some of its entries are not on the new formula');
+  if (others(b.ages)) out.push('some of its age entries are not on the new formula');
+  if (b.medals && b.medals !== LEADERBOARD_FORMULA_VERSION) {
+    out.push('its medals are not on the new formula');
+  }
+  return out;
+}
+
+/**
+ * Where a release is, and how to recover from there (pure). Works from what
+ * the boards hold, so a missing marker can never make a rollback look safe:
+ *   not-started  nothing is approved, and no board uses this formula
+ *   part-way     approved, but some approved boards have not switched
+ *   switched     every approved board has switched
+ *   unclear      something does not add up. Treat it as switched.
+ *
+ * `problems` is [{ periodKey, problem }]. A mixture of earlier formulas is not
+ * one: a completed month can hold it already, and it stays as it is.
+ *
+ * Functions from before this guard are never safe to restore, in any state.
+ * `refusals` says why. They publish to every month an athlete has, so one
+ * rebuild, or one opt-in, could change a completed result.
+ */
+function recoveryState(inv) {
+  const problems = [];
+  for (const b of inv.boards) {
+    for (const problem of boardProblems(b, inv.approval)) {
+      problems.push({ periodKey: b.periodKey, problem });
+    }
+  }
+  const damaged = inv.approvalExists && !inv.approval;
+  if (damaged) problems.push({ periodKey: null, problem: 'the saved approval is damaged' });
+  const markerOf = new Map(inv.boards.map((b) => [b.periodKey, b.marker]));
+  const waiting = (inv.approval ? inv.approval.periods : [])
+    .filter((p) => markerOf.get(p) !== LEADERBOARD_FORMULA_VERSION);
+  let state = 'not-started';
+  if (problems.length) state = 'unclear';
+  else if (inv.approval) state = waiting.length ? 'part-way' : 'switched';
+
+  const refusals = ['they publish new scores without an approval'];
+  const onThis = inv.boards.filter(usesThisFormula).map((b) => b.periodKey);
+  if (onThis.length) refusals.push(`they would mix formulas on ${onThis.join(', ')}`);
+  const completed = inv.boards.filter((b) => b.kind === 'completed' && Object.keys(b.entries).length);
+  if (completed.length) refusals.push(`they could change ${completed.length} completed month(s)`);
+  return { state, waiting, problems, refusals };
+}
+
+/**
+ * Runs [fn] in a transaction. When it returns { refused: why }, throws an
+ * error with `refused` set, and nothing has been written.
+ *
+ * It refuses by returning, not by throwing inside the transaction. The script
+ * exits as soon as it has an answer, which could leave the lock behind and
+ * make a corrected retry wait for it.
+ */
+async function transactionOrRefuse(fn) {
+  const result = await db().runTransaction(fn);
+  if (!result.refused) return result;
+  throw Object.assign(new Error(result.refused), { refused: true });
+}
+
+/**
+ * Saves the approval of exactly [periods], or confirms the saved one. Returns
+ * { approval, created, added }, or throws an error with `refused` set.
+ *
+ * The first approval must match proposedPeriods(), so it cannot miss a board
+ * or include a completed month. After that the list never changes by itself.
+ * Naming a longer one can only add months that are not over.
+ */
+async function approve(periods, options) {
+  const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
+  const wanted = [...new Set(periods)].sort();
+  wanted.forEach(assertBoard);
+  const inv = await inventory({ nowMs });
+  const proposed = proposedPeriods(inv);
+  return transactionOrRefuse(async (tx) => {
+    const snap = await tx.get(activationRef());
+    if (snap.exists) {
+      const saved = activationFrom(snap.data());
+      if (!saved) return { refused: 'the saved approval is damaged' };
+      const missing = saved.periods.filter((p) => !wanted.includes(p));
+      if (missing.length) {
+        return { refused: `already approved, so it cannot be left out: ${missing.join(', ')}` };
+      }
+      const added = wanted.filter((p) => !saved.periods.includes(p));
+      const over = added.filter((p) => p < saved.firstMonth || isClosedMonth(p, nowMs));
+      if (over.length) return { refused: `a completed month cannot be approved: ${over.join(', ')}` };
+      if (added.length) {
+        tx.update(activationRef(), { periods: wanted, extendedAt: serverTime() });
+      }
+      return { approval: Object.assign({}, saved, { periods: wanted }), created: false, added };
+    }
+    if (canonicalJson(wanted) !== canonicalJson([...proposed].sort())) {
+      return { refused: `the boards to approve are ${proposed.join(',')} and not ${wanted.join(',')}` };
+    }
+    const approval = {
+      formulaVersion: LEADERBOARD_FORMULA_VERSION,
+      firstMonth: inv.current,
+      periods: wanted,
+      approvedOn: ageFs.todayKeyOf(nowMs),
+    };
+    tx.create(activationRef(), Object.assign({ createdAt: serverTime() }, approval));
+    return { approval, created: true, added: [] };
+  });
+}
+
+// ── Reading and switching one board ─────────────────────────────────────────
+
 /** Every account, plus anyone the board still lists. */
 async function candidateUids(periodKey) {
   const [users, entries, ages] = await Promise.all([
@@ -327,7 +539,6 @@ async function planInTransaction(tx, periodKey, uids, opts) {
     closed: isClosedMonth(periodKey, opts.nowMs),
     live: ageFs.liveBoards(opts.nowMs).includes(periodKey),
     asOf: asOfKey(periodKey, opts.nowMs),
-    dropUnscorable: !!opts.dropUnscorable,
   });
 }
 
@@ -381,6 +592,7 @@ async function previewBoard(periodKey, options) {
 /**
  * Switches [periodKey] in one transaction. Returns the plan with `applied`:
  * false when it was blocked, too large, or already settled. Safe to run again.
+ * Throws, before reading any scores, unless the board is approved.
  *
  * `beforeCommit` lets a test make a competing change after the reads.
  */
@@ -388,7 +600,11 @@ async function switchBoard(periodKey, options) {
   assertBoard(periodKey);
   const opts = Object.assign({ nowMs: Date.now() }, options);
   const uids = await candidateUids(periodKey);
-  return db().runTransaction(async (tx) => {
+  return transactionOrRefuse(async (tx) => {
+    const approval = await readActivation(tx);
+    if (!approval || !approval.periods.includes(periodKey)) {
+      return { refused: `${periodKey} is not approved for ${LEADERBOARD_FORMULA_VERSION}` };
+    }
     const plan = await planInTransaction(tx, periodKey, uids, opts);
     if (plan.blockers.length || plan.writes > MAX_WRITES || isSettled(plan)) {
       return Object.assign(plan, { applied: false });
@@ -428,6 +644,11 @@ module.exports = {
   isSettled,
   isClosedMonth,
   asOfKey,
+  inventory,
+  proposedPeriods,
+  boardProblems,
+  recoveryState,
+  approve,
   previewBoard,
   switchBoard,
   settleBoard,

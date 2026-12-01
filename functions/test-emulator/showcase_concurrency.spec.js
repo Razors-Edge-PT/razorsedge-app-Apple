@@ -28,13 +28,15 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
 
+const { activateScoring } = require('./helpers/activation');
+
 const BENCH = 'AmfUWbF1DH3I7qPAdh5k';
 const SQUAT = 'heeBViVINHO6tUScSd6y';
 const DEADLIFT = 'MsGl7e9yanDeEnYX0e4X';
 
 let store;
 
-test.before(() => {
+test.before(async () => {
   assert.ok(
     process.env.FIRESTORE_EMULATOR_HOST,
     'FIRESTORE_EMULATOR_HOST must be set — run through `npm run test:emulator`',
@@ -46,6 +48,7 @@ test.before(() => {
   // but requiring it earlier would still be fine — this only keeps the order
   // obvious to a reader.
   store = require('../showcase/firestore_store');
+  await activateScoring();
 });
 
 function workout(exerciseId, sets) {

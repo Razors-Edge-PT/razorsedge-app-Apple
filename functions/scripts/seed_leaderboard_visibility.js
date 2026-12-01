@@ -215,7 +215,9 @@ async function main() {
   if (now.get(FIELD) === false) {
     const lb = require('../leaderboard/firestore_store');
     const res = await lb.withdrawUser(options.uid, Date.now());
-    process.stdout.write(`Withdrawn: ${res.entries.length} entries, ${res.ageEntries.length} age entries, ${res.medals.length} medal boards refreshed; website snapshots republished.\n`);
+    process.stdout.write(res
+      ? `Withdrawn: ${res.entries.length} entries, ${res.ageEntries.length} age entries, ${res.medals.length} medal boards refreshed; website snapshots republished.\n`
+      : 'Nothing withdrawn: the athlete has just chosen to be visible.\n');
   }
   process.stdout.write('Run again with --verify once the entry-write triggers have settled.\n');
   return 0;

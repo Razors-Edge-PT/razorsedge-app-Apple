@@ -15,6 +15,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
 
+const { activateScoring } = require('./helpers/activation');
+
 const BENCH = 'AmfUWbF1DH3I7qPAdh5k';
 const SQUAT = 'heeBViVINHO6tUScSd6y';
 const CLOSED = '2043-02';
@@ -29,7 +31,7 @@ let seed;
 let migrate;
 let EXCLUDED;
 
-test.before(() => {
+test.before(async () => {
   assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'run through `npm run test:emulator`');
   if (!admin.apps.length) admin.initializeApp({ projectId: process.env.GCLOUD_PROJECT || 'rules-test' });
   showcase = require('../showcase/firestore_store');
@@ -39,6 +41,7 @@ test.before(() => {
   seed = require('../scripts/seed_leaderboard_visibility');
   migrate = require('../scripts/migrate_profile_showcase_private');
   EXCLUDED = require('../leaderboard/eligibility').EXCLUDED_LEADERBOARD_UIDS;
+  await activateScoring();
 });
 
 const db = () => admin.firestore();

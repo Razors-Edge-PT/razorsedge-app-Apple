@@ -39,7 +39,7 @@ const {
   entryWriteAffectsMedals,
 } = require('./medals');
 const { LEADERBOARD_FORMULA_VERSION, ALL_TIME_PERIOD } = require('./reducer');
-const { heldFormulaOf } = require('./board_formula');
+const { BoardState, boardStateOf } = require('./board_formula');
 const { RE_POINTS_FORMULA_VERSION } = require('../showcase/re_points');
 
 function db() {
@@ -73,22 +73,26 @@ const entryOf = (d) => Object.assign({ uid: d.id }, d.data());
 
 /**
  * The formulas [periodKey]'s medals are awarded under: the ones its entries
- * use. On a board held on an earlier formula (board_formula.js), this code's
- * formula would match no entry and erase every medal, for example when one
- * athlete opts out of a completed month.
+ * use. On a board that is not open to this code's formula (board_formula.js),
+ * that formula would match no entry and erase every medal, for example when
+ * one athlete opts out of a completed month. Null when such a board has
+ * neither medals nor an entry that names its formula.
  */
 async function medalFormulas(periodKey, tx, prev) {
-  const held = await heldFormulaOf(periodKey, tx);
-  if (!held) {
+  const { state } = await boardStateOf(periodKey, tx);
+  if (state === BoardState.OPEN) {
     return { formulaVersion: LEADERBOARD_FORMULA_VERSION, rePointsFormulaVersion: RE_POINTS_FORMULA_VERSION };
   }
   // The published awards name their formula. It is the right one even if an
   // old entry (such as a deleted account's) was left on an earlier formula.
-  if (prev && typeof prev.formulaVersion === 'string' && prev.formulaVersion !== LEADERBOARD_FORMULA_VERSION) {
+  if (prev && typeof prev.formulaVersion === 'string') {
     return { formulaVersion: prev.formulaVersion, rePointsFormulaVersion: prev.rePointsFormulaVersion || null };
   }
-  const re = /-re(\d+)-/.exec(held);
-  return { formulaVersion: held, rePointsFormulaVersion: re ? Number(re[1]) : null };
+  const any = await tx.get(entriesCol(periodKey).limit(1));
+  const formulaVersion = any.empty ? null : any.docs[0].get('formulaVersion');
+  if (typeof formulaVersion !== 'string') return null;
+  const re = /-re(\d+)-/.exec(formulaVersion);
+  return { formulaVersion, rePointsFormulaVersion: re ? Number(re[1]) : null };
 }
 
 /**
@@ -104,6 +108,7 @@ async function refreshMedals(periodKey, change) {
     const prevSnap = await tx.get(ref);
     const prev = prevSnap.exists ? prevSnap.data() : null;
     const formulas = await medalFormulas(periodKey, tx, prev);
+    if (!formulas) return { path: 'unchanged', revision: prev && prev.revision };
     if (change && !entryWriteAffectsMedals(change.before, change.after, prev, formulas.formulaVersion)) {
       return { path: 'unaffected' };
     }
