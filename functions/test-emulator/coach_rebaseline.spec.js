@@ -259,6 +259,54 @@ test('if the first rebuild fails, training before the next one still counts as n
   assert.match((await reportOf(uid)).draftIfPrevCopied, /New E1RM PB of 130kg/);
 });
 
+// CR06. See the same case in test/coach_provenance.test.js.
+test('a weigh-in corrected during or after a rebuild never praises old training', async () => {
+  const chins = (...sets) => workout([CHIN, ...sets.map(([w, reps], i) => [w, reps, { setIndex: i }])]);
+  for (const at of ['scanned', 'deleted', 'built', 'draining', 'after']) {
+    const uid = await athlete({ [ago(20)]: chins([0, 18]), [TODAY]: chins([70, 1]) });
+    await weighIn(uid, ago(40), 80);
+    // What its trigger does for each day with a chin-up.
+    const correct = async () => {
+      await weighIn(uid, ago(40), 85);
+      for (const day of [ago(20), TODAY]) {
+        await retrying(() => coach.applyOrDefer(uid, [day], async () => {
+          const store = coach.firestoreStore(uid, coach.mayApply);
+          await applyWorkoutDay(store, day,
+            (await user(uid).collection('workouts').doc(day).get()).data());
+          await store.flush();
+        }));
+      }
+    };
+    const runId = await coach.claimBootstrap(uid, { maintenanceWasOff: false });
+    if (at === 'draining') assert.equal(await log(uid, ago(50), workout([BENCH, [90, 5]])), 'defer');
+    let done = at === 'after';
+    await coach.runBootstrap(uid, runId, {
+      onStep: async (name) => {
+        if (name !== at || done) return;
+        done = true;
+        await correct();
+      },
+    });
+    assert.ok(done, at);
+    if (at === 'after') await correct();
+    await assertCurrent(uid, at);
+
+    const report = await reportOf(uid);
+    const pb = report.events.find((ev) => ev.type === 'e1rmPB' && ev.dateKey === TODAY);
+    assert.deepEqual([pb.weightKg, pb.bodyweightKg, pb.formulaOnly], [155, 85, true], at);
+    for (const text of [report.draftIfPrevCopied, report.draftIfPrevNotCopied]) {
+      assert.doesNotMatch(text, /E1RM/, at);
+      assert.match(text, /\+70kg/, `${at}: it is still the heaviest weight`);
+    }
+
+    // Better work later the same day is praised.
+    assert.equal(await log(uid, TODAY, chins([70, 1], [80, 1])), 'apply');
+    const later = await reportOf(uid);
+    assert.ok(!later.events.some((ev) => ev.formulaOnly && ev.dateKey === TODAY), at);
+    assert.match(later.draftIfPrevCopied, /\+80kg/, at);
+  }
+});
+
 test('a first build, or a rebuild on the same formula, records no change', async () => {
   for (const extra of [
     { e1rmFormulaVersion: E1RM_FORMULA_VERSION, analyticsVersion: 1 },

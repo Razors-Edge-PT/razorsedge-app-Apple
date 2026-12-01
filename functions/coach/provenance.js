@@ -12,12 +12,17 @@
 //     atKey             the date of the change
 //     fromKey           the first date covered (BASELINE_DAYS earlier)
 //     days              { dateKey: { exerciseId: [set] } }, as typed
-//     bestBefore        { dateKey: { exerciseId: E1RM } }: the best on any
-//                       earlier day, under the previous formula
+//     previousPbs       the same shape: the sets that were E1RM PBs under the
+//                       previous formula
 //
 // `days` is read in the SAME transaction that claims the rebuild, so a set
 // saved one moment later is already new. If a rebuild fails and is claimed
 // again, the first record stays, or training done in between would look old.
+//
+// `previousPbs` is worked out once, from the workouts, weigh-ins and exercise
+// types that one rebuild used. It is never worked out again. A bodyweight set's
+// total load changes whenever a weigh-in is corrected. Comparing its NEW total
+// with a best from the OLD weigh-ins could turn an old set into a PB (CR06).
 //
 // ── The rule ────────────────────────────────────────────────────────────────
 // After a change, an E1RM PB counts as a real achievement when:
@@ -26,13 +31,16 @@
 //   * its set was also a PB under the previous formula, so the change did not
 //     create it.
 // Any other is marked `formulaOnly`. So is one that cannot be decided: it is
-// from before `fromKey`, or the previous formula is unknown. Coaches still see
+// from before `fromKey`, the previous formula is unknown, or its load, or an
+// earlier set's, was unknown because no weigh-in had been recorded. Coaches see
 // it, but it is never added to a client draft (draft.js). Heaviest-weight and
 // rep PBs do not use the formula and are never affected.
 
 'use strict';
 
-const { approxEqual, canonicalExerciseId, strictlyGreater } = require('./pb_engine');
+const {
+  approxEqual, canonicalExerciseId, strictlyGreater, summarizeWorkoutDay,
+} = require('./pb_engine');
 const { e1rmUnder } = require('./e1rm_versions');
 const { addDaysKey } = require('./coverage');
 const { setLoadBasis, typedAddedKg } = require('../showcase/bodyweight');
@@ -84,41 +92,77 @@ function isSameSet(event, s) {
 }
 
 /**
- * For each day from [fromKey], each exercise's best E1RM on any earlier day
- * under [version]. [histories] is { exerciseId: { dateKey: day summary } }.
- * A day's `bestByReps` holds its heaviest set at every rep count, so the best
- * of those is exact. Returns {} when the version is unknown.
+ * The recorded sets, from [fromKey] on, that were E1RM PBs under [version]:
+ * better than every set on an earlier day. Returned as typed, by day and
+ * exercise (see [recordedSets]). Returns {} when the version is unknown.
+ *
+ * [entries] is the whole history, as [dateKey, workout]. [optionsFor] gives the
+ * options one rebuild passed to summarizeWorkoutDay for a day. Each set's load
+ * comes from that same function, so both sides of every comparison use the same
+ * weigh-ins, and these can never be different loads from the rebuild's own.
+ *
+ * When an earlier set's load isn't known, nothing after it can be decided.
  */
-function bestBeforeEachDay(histories, version, fromKey) {
+function previousPbs(entries, optionsFor, version, fromKey) {
   const out = {};
   if (e1rmUnder(version, 100, 1) === null) return out;
-  for (const [exerciseId, history] of Object.entries(histories)) {
-    let best = 0;
-    for (const dateKey of Object.keys(history).sort()) {
-      if (dateKey >= fromKey) (out[dateKey] = out[dateKey] || {})[exerciseId] = best;
-      for (const [reps, weight] of Object.entries(history[dateKey].bestByReps || {})) {
-        const e1rm = e1rmUnder(version, Number(weight), Number(reps));
-        if (strictlyGreater(e1rm, best)) best = e1rm;
+  const best = new Map();
+  const undecided = new Set();
+  const byDate = [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const [dateKey, data] of byDate) {
+    const options = optionsFor(dateKey) || {};
+    const today = [];
+    const unknownToday = [];
+    for (const row of Array.isArray(data && data.exercises) ? data.exercises : []) {
+      for (const s of row && Array.isArray(row.sets) ? row.sets : []) {
+        const one = { exercises: [{ ...row, sets: [s] }] };
+        const [[exerciseId, [set]] = [null, [null]]] = Object.entries(recordedSets(one));
+        if (!set) continue;
+        const read = summarizeWorkoutDay(one, options)[exerciseId];
+        if (read) {
+          today.push([exerciseId, set, e1rmUnder(version, read.bestWeight, read.bestWeightReps)]);
+        } else if (summarizeWorkoutDay(one, { exerciseTypes: options.exerciseTypes })[exerciseId]) {
+          unknownToday.push(exerciseId); // it was lifted, but its load isn't known
+        }
       }
     }
+    for (const [exerciseId, set, e1rm] of today) {
+      if (dateKey < fromKey || undecided.has(exerciseId)) continue;
+      if (!strictlyGreater(e1rm, best.get(exerciseId) || 0)) continue;
+      const day = (out[dateKey] = out[dateKey] || {});
+      (day[exerciseId] = day[exerciseId] || []).push(set);
+    }
+    for (const [exerciseId, , e1rm] of today) {
+      if (strictlyGreater(e1rm, best.get(exerciseId) || 0)) best.set(exerciseId, e1rm);
+    }
+    for (const exerciseId of unknownToday) undecided.add(exerciseId);
   }
   return out;
+}
+
+/** Whether two recorded sets were typed the same. */
+function typedTheSame(a, b) {
+  const added = typeof a.a === 'number' && typeof b.a === 'number'
+    ? approxEqual(a.a, b.a)
+    : a.a === b.a;
+  return a.r === b.r && approxEqual(a.w, b.w) && added;
 }
 
 /** Whether [baseline] is the finished record of the change to [formulaVersion]. */
 function isUsable(baseline, formulaVersion) {
   return !!baseline && baseline.formulaVersion === formulaVersion &&
-    typeof baseline.fromKey === 'string' && !!baseline.days && !!baseline.bestBefore;
+    typeof baseline.fromKey === 'string' && !!baseline.days && !!baseline.previousPbs;
 }
 
 /** Whether E1RM PB [event] exists only because of the change. See the rule. */
 function isFormulaOnly(event, baseline) {
   if (event.dateKey < baseline.fromKey) return true;
-  const at = (map) => (map[event.dateKey] || {})[event.exerciseId];
-  if (!(at(baseline.days) || []).some((s) => isSameSet(event, s))) return false;
-  const before = at(baseline.bestBefore);
-  const previously = e1rmUnder(baseline.previousVersion, event.weightKg, event.reps);
-  return typeof before !== 'number' || previously === null || !strictlyGreater(previously, before);
+  const at = (map) => (map[event.dateKey] || {})[event.exerciseId] || [];
+  // What was typed identifies the set. Its load now may differ from its load
+  // when the answer was saved, so it is never compared again.
+  const recorded = at(baseline.days).filter((s) => isSameSet(event, s));
+  if (!recorded.length) return false;
+  return !recorded.some((s) => at(baseline.previousPbs).some((pb) => typedTheSame(s, pb)));
 }
 
 /**
@@ -148,7 +192,7 @@ module.exports = {
   BASELINE_DAYS,
   recordedSets,
   isSameSet,
-  bestBeforeEachDay,
+  previousPbs,
   isUsable,
   isFormulaOnly,
   eventsForReport,

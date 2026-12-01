@@ -631,12 +631,12 @@ async function runBootstrap(athleteUid, runId, { onStep } = {}) {
     }
     await step('deleted');
     const store = firestoreStore(athleteUid, owns);
-    let histories = {};
+    let optionsFor = null;
     const exerciseCount = await bulkRebuild(store, entries, {
-      onHistories: (h) => { histories = h; },
+      onOptions: (f) => { optionsFor = f; },
     });
     await store.flush();
-    await finishE1rmBaseline(athleteUid, owns, histories);
+    await finishE1rmBaseline(athleteUid, owns, entries, optionsFor);
     await step('built');
 
     // 3) Drain writes that raced the scan, then complete atomically.
@@ -698,18 +698,19 @@ async function runBootstrap(athleteUid, runId, { onStep } = {}) {
 }
 
 /**
- * Adds each day's best E1RM under the previous formula to the record of a
- * formula change, which makes it usable (provenance.js). Only once: a later
- * rebuild must not move it.
+ * Adds the sets that were E1RM PBs under the previous formula to the record of
+ * a formula change, which makes it usable (provenance.js). They are worked out
+ * from exactly the workouts, weigh-ins and types this rebuild used. Only once:
+ * a later rebuild must not change them.
  */
-async function finishE1rmBaseline(athleteUid, owns, histories) {
+async function finishE1rmBaseline(athleteUid, owns, entries, optionsFor) {
   const ref = e1rmBaselineRef(athleteUid);
   const snap = await ref.get();
   const baseline = snap.exists ? snap.data() : null;
-  if (!baseline || baseline.formulaVersion !== E1RM_FORMULA_VERSION || baseline.bestBefore) return;
-  const bestBefore = provenance.bestBeforeEachDay(
-    histories, baseline.previousVersion, baseline.fromKey);
-  await commitAllowed(athleteUid, owns, [(tx) => tx.update(ref, { bestBefore })]);
+  if (!baseline || baseline.formulaVersion !== E1RM_FORMULA_VERSION || baseline.previousPbs) return;
+  const previousPbs = provenance.previousPbs(
+    entries, optionsFor, baseline.previousVersion, baseline.fromKey);
+  await commitAllowed(athleteUid, owns, [(tx) => tx.update(ref, { previousPbs })]);
 }
 
 async function deleteCollection(colRef, athleteUid, allowed) {

@@ -34,8 +34,7 @@ function eventsOf(id, workouts, bodyweights = {}) {
 }
 
 /** The finished record of a change on [AT], made when these workouts existed. */
-function baselineOf(id, workouts, { bodyweights, previousVersion = 1, fromKey = '2026-10-21' } = {}) {
-  const { history } = eventsOf(id, workouts, bodyweights);
+function baselineOf(_id, workouts, { bodyweights, previousVersion = 1, fromKey = '2026-10-21' } = {}) {
   const days = {};
   for (const [dateKey, w] of Object.entries(workouts)) {
     if (dateKey >= fromKey) days[dateKey] = p.recordedSets(w);
@@ -47,7 +46,8 @@ function baselineOf(id, workouts, { bodyweights, previousVersion = 1, fromKey = 
     atKey: AT,
     fromKey,
     days,
-    bestBefore: p.bestBeforeEachDay({ [id]: history }, previousVersion, fromKey),
+    previousPbs: p.previousPbs(Object.entries(workouts),
+      (d) => ({ bodyweightKg: (bodyweights || {})[d] || null }), previousVersion, fromKey),
   }));
 }
 
@@ -166,7 +166,6 @@ test('the same set must beat the previous formula, not just another set that day
 // ── Bodyweight exercises ────────────────────────────────────────────────────
 
 test('a corrected weigh-in never makes an old bodyweight set look new', () => {
-  const added = (i, weight, reps) => ({ setIndex: i, weight, reps });
   const workouts = {
     '2026-11-10': workout(CHIN, added(0, 0, 25)),
     [AT]: workout(CHIN, added(0, 80, 1)),
@@ -181,6 +180,116 @@ test('a corrected weigh-in never makes an old bodyweight set look new', () => {
   }
   const more = { ...workouts, [AT]: workout(CHIN, added(0, 80, 1), added(1, 85, 1)) };
   assert.deepEqual(marked(report(eventsOf(chin, more, at(85)).events, baseline).events), []);
+});
+
+const added = (i, weight, reps) => ({ setIndex: i, weight, reps });
+const NOV = '2026-11-10';
+
+// The reviewer's case. Under the previous formula, 80 kg x 18 is 151.6 kg, so
+// +70 x 1 (150 kg) was never a PB. At 85 kg, +70 x 1 is 155 kg. That is above
+// 151.6, but 85 kg x 18 is 161.1, so it still isn't one.
+test('correcting a weigh-in never praises unchanged training (CR06)', () => {
+  const workouts = {
+    [NOV]: workout(CHIN, added(0, 0, 18)),
+    [AT]: workout(CHIN, added(0, 70, 1)),
+  };
+  const baseline = baselineOf(chin, workouts, { bodyweights: { [NOV]: 80, [AT]: 80 } });
+  assert.deepEqual(baseline.previousPbs, { [NOV]: { [chin]: [{ r: 18, w: 0, a: 0 }] } });
+  let pbs = 0;
+  for (const nov of [70, 75, 79.9, 80, 82, 85, 95]) {
+    for (const dec of [70, 75, 79.9, 80, 82, 85, 95]) {
+      const now = { [NOV]: nov, [AT]: dec };
+      const { events } = eventsOf(chin, workouts, now);
+      const pb = events.find((e) => e.type === 'e1rmPB' && e.dateKey === AT);
+      if (pb) pbs += 1;
+      const r = report(events, baseline);
+      assert.deepEqual(marked(r.events), pb ? [pb.id] : [], `${nov} and ${dec} kg`);
+      const text = draft(r);
+      assert.doesNotMatch(text, /E1RM/, `${nov} and ${dec} kg`);
+      // It is still the heaviest weight, whichever formula is used.
+      if (events.some((e) => e.type === 'maxWeightPB' && e.dateKey === AT)) {
+        assert.match(text, /\+70kg/);
+      }
+
+      // Better work from later the same day is still praised.
+      const more = { ...workouts, [AT]: workout(CHIN, added(0, 70, 1), added(1, 110, 1)) };
+      const later = report(eventsOf(chin, more, now).events, baseline);
+      assert.deepEqual(marked(later.events), []);
+      assert.match(draft(later), /\+110kg/);
+    }
+  }
+  assert.ok(pbs >= 20, `the new formula made it a PB ${pbs} times`);
+  const both = { [NOV]: 85, [AT]: 85 };
+  const { events } = eventsOf(chin, workouts, both);
+  assert.match(draft({ events, e1rmPraiseFloorKey: null }), /New E1RM PB of \+70kg/,
+    'what the draft says when nothing is marked');
+});
+
+test('a set that was already a PB is still praised after a weigh-in is corrected', () => {
+  const workouts = {
+    [NOV]: workout(CHIN, added(0, 0, 5)),
+    [AT]: workout(CHIN, added(0, 20, 5)),
+  };
+  const baseline = baselineOf(chin, workouts, { bodyweights: { [NOV]: 80, [AT]: 80 } });
+  for (const kg of [60, 80, 85, 100]) {
+    const { events } = eventsOf(chin, workouts, { [NOV]: kg, [AT]: kg });
+    assert.ok(events.some((e) => e.type === 'e1rmPB' && e.dateKey === AT));
+    const r = report(events, baseline);
+    assert.deepEqual(marked(r.events), [], `${kg} kg`);
+    assert.match(draft(r), /New E1RM PB/);
+  }
+});
+
+test('a set whose load, or an earlier one, was unknown is never called a PB', () => {
+  const workouts = {
+    [NOV]: workout(CHIN, added(0, 0, 18)),
+    [AT]: workout(CHIN, added(0, 70, 1)),
+  };
+  // The missing weigh-in is added after the rebuild.
+  for (const bodyweights of [{ [AT]: 85 }, { [NOV]: 85 }, {}]) {
+    const baseline = baselineOf(chin, workouts, { bodyweights });
+    assert.equal((baseline.previousPbs[AT] || {})[chin], undefined);
+    const now = { [NOV]: 85, [AT]: 85 };
+    const { events } = eventsOf(chin, workouts, now);
+    const pb = events.find((e) => e.type === 'e1rmPB');
+    const r = report(events, baseline);
+    assert.deepEqual(marked(r.events), [pb.id], JSON.stringify(bodyweights));
+    assert.doesNotMatch(draft(r), /E1RM/);
+
+    const more = { ...workouts, [AT]: workout(CHIN, added(0, 70, 1), added(1, 90, 1)) };
+    const later = report(eventsOf(chin, more, now).events, baseline);
+    assert.match(draft(later), /New E1RM PB of \+90kg/, 'later work is still praised');
+  }
+
+  // One exercise's unknown load says nothing about another's.
+  const withBench = {
+    [NOV]: { exercises: [...workouts[NOV].exercises, ...workout(BENCH, [100, 5]).exercises] },
+    [AT]: workout(BENCH, [110, 5]),
+  };
+  assert.deepEqual(baselineOf(bench, withBench).previousPbs[AT], { [bench]: [{ r: 5, w: 110 }] });
+});
+
+test('the saved PBs use the loads the rebuild itself used', () => {
+  const custom = 'CustomDips';
+  const id = custom.toLowerCase();
+  const types = { [NOV]: { [id]: 'Body Weight' }, [AT]: { [id]: 'Body Weight' } };
+  const options = (d) => ({ bodyweightKg: 80, exerciseTypes: types[d] });
+  const pbs = (nov, dec, optionsFor) => p.previousPbs(
+    // Their order must not matter.
+    [[AT, workout(custom, ...dec)], [NOV, workout(custom, ...nov)]], optionsFor, 1, NOV)[AT];
+
+  // An old total of 95, then +20 (100). As stored, 20 would be less than 95.
+  assert.deepEqual(pbs([[95, 1]], [added(0, 20, 1)], options), { [id]: [{ r: 1, w: 20, a: 20 }] });
+  assert.equal(pbs([[95, 1]], [added(0, 20, 1)], () => ({ bodyweightKg: 80 })), undefined);
+  // An old total with its typed added load: 80 + 25, not the 95 it stored.
+  assert.equal(pbs([{ weight: 95, reps: 1, weightAdded: 25 }], [added(0, 20, 1)], options), undefined);
+  // Every set that beats the earlier days counts, but an equal one doesn't.
+  assert.deepEqual(
+    pbs([added(0, 20, 1)], [added(0, 20, 1), added(1, 25, 1), added(2, 22.5, 1)], options),
+    { [id]: [{ r: 1, w: 25, a: 25 }, { r: 1, w: 22.5, a: 22.5 }] });
+  for (const bad of [null, {}, { exercises: 'x' }, { exercises: [null, { sets: [null, 5] }] }]) {
+    assert.deepEqual(p.previousPbs([[AT, bad]], () => undefined, 1, NOV), {});
+  }
 });
 
 test('sets are recorded exactly as typed, and bad ones are left out', () => {
@@ -216,14 +325,14 @@ test('what cannot be decided is never praised', () => {
   const both = { '2026-11-10': workout(BENCH, [100, 5]), '2026-12-01': workout(BENCH, [110, 5]) };
   const recorded = eventsOf(bench, both).events.find((e) => e.type === 'e1rmPB');
   const unknown = baselineOf(bench, both, { previousVersion: 99 });
-  assert.deepEqual(unknown.bestBefore, {});
+  assert.deepEqual(unknown.previousPbs, {});
   assert.equal(p.isFormulaOnly(recorded, unknown), true, 'an unknown previous formula');
 });
 
 test('without a usable record, praise starts the day after the change', () => {
   const { events } = eventsOf(bench, HISTORY);
   const good = baselineOf(bench, HISTORY);
-  const { bestBefore, ...unfinished } = good;
+  const { previousPbs, ...unfinished } = good;
   for (const baseline of [null, undefined, {}, unfinished, { ...good, formulaVersion: 1 }, { ...good, days: null }]) {
     const r = report(events, baseline);
     assert.equal(r.e1rmPraiseFloorKey, '2026-12-03');
