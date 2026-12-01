@@ -24,9 +24,13 @@
 //   (default)    dry run
 //   --inventory  what every board holds, and how to recover from there
 //   --apply      check every board, save the approval, switch the boards,
-//                refresh the website, verify
-//   --verify     check that each approved board is on this formula and matches
-//                its sources
+//                settle them, publish the website and app snapshots, verify
+//   --verify     check that every step is done, that each approved board is
+//                on this formula and matches its sources, and that every
+//                stored website and app snapshot matches its board
+//
+// If it stops part-way, --inventory and --verify name the steps that are left,
+// and running --apply again does them.
 //
 // Exit codes: 0 done or ready   1 not ready, not verified or unclear   2 could not run
 
@@ -122,6 +126,20 @@ function workoutReport({ checked, problems }) {
   return lines.join('\n');
 }
 
+/** The result of cutover.checkLive. */
+function publishedReport(problems) {
+  if (problems.length) {
+    return ['Published snapshots: NOT RIGHT',
+      ...problems.map((x) => `  ${x.periodKey}: ${x.problem}`),
+      '  They follow new training every hour. To publish them now, run --apply again.'].join('\n');
+  }
+  return [
+    'Published snapshots: every website and app snapshot stored on the server matches its board.',
+    '  Copies elsewhere can be older. A running function keeps one for up to 10 minutes, and',
+    '  Cloudflare and browsers for up to an hour each. Check the website and app separately.',
+  ].join('\n');
+}
+
 /** What every board holds, then anything that does not add up. */
 function inventoryReport(inv, recovery) {
   const lines = [`Every board (the New Zealand month is ${inv.current}):`];
@@ -134,7 +152,7 @@ function inventoryReport(inv, recovery) {
   lines.push(`Approved: ${inv.approval
     ? `${inv.approval.periods.join(', ')} (on ${inv.approval.approvedOn})`
     : 'nothing'}`);
-  if (recovery.waiting.length) lines.push(`Still to switch: ${recovery.waiting.join(', ')}`);
+  if (recovery.waiting.length) lines.push(`Still to do: ${recovery.waiting.join(', ')}`);
   lines.push(`State: ${recovery.state}`);
   for (const x of recovery.problems) lines.push(`  PROBLEM ${x.periodKey || 'approval'}: ${x.problem}`);
   return lines.join('\n');
@@ -157,7 +175,6 @@ async function main(argv) {
   const admin = require('firebase-admin');
   if (!admin.apps.length) admin.initializeApp({ projectId: options.projectId });
   const cutover = require('../leaderboard/cutover');
-  const ageFs = require('../leaderboard/age_firestore');
   const { LEADERBOARD_FORMULA_VERSION } = require('../leaderboard/reducer');
 
   const nowMs = Date.now();
@@ -208,10 +225,18 @@ async function main(argv) {
   const workouts = await cutover.checkAgainstWorkouts(periods, opts);
   w(`${workoutReport(workouts)}\n`);
   if (options.verify) {
-    const clean = plans.every(cutover.isSettled) && recovery.state === 'switched' &&
-      workouts.problems.length === 0;
-    w(`Verification: ${clean ? 'CLEAN' : 'NOT CLEAN'}`);
-    return clean ? 0 : 1;
+    const published = await cutover.checkLive(opts);
+    w(`${publishedReport(published)}\n`);
+    const failed = [
+      recovery.state !== 'switched' && `the state is ${recovery.state}`,
+      ...recovery.waiting.map((step) => `still to do: ${step}`),
+      ...plans.filter((p) => !cutover.isSettled(p)).map((p) => `${p.periodKey} does not match its sources`),
+      workouts.problems.length && 'some scores do not match the workouts',
+      published.length && 'some published snapshots are not right',
+    ].filter(Boolean);
+    for (const why of failed) w(`  ${why}`);
+    w(`Verification: ${failed.length ? 'NOT CLEAN' : 'CLEAN'}`);
+    return failed.length ? 1 : 0;
   }
   const ready = plans.every((p) => p.blockers.length === 0 && p.writes <= cutover.MAX_WRITES);
   if (!ready) {
@@ -263,15 +288,20 @@ async function main(argv) {
     const s = await cutover.settleBoard(p, opts);
     w(`${p}: refreshed ${s.refreshed} of ${s.checked} athletes`);
   }
-  await ageFs.publishAll(nowMs);
-  w('Website and sex-filtered boards republished');
+  await cutover.publishLive(opts);
+  w('Website and app snapshots published');
   w('\nChecking the result…\n');
-  const clean = (await previewAll(periods)).every(cutover.isSettled);
-  w(`Verification: ${clean ? 'CLEAN' : 'NOT CLEAN. Run --verify again in a minute, as athletes may be training.'}`);
+  const settled = (await previewAll(periods)).every(cutover.isSettled);
+  const published = await cutover.checkLive(opts);
+  w(`${publishedReport(published)}\n`);
+  const clean = settled && published.length === 0;
+  w(`Verification: ${clean ? 'CLEAN' : 'NOT CLEAN. Athletes may be training: run --apply again, which is safe.'}`);
   return clean ? 0 : 1;
 }
 
-module.exports = { parseArgs, report, workoutReport, inventoryReport, RECOVERY, main };
+module.exports = {
+  parseArgs, report, workoutReport, publishedReport, inventoryReport, RECOVERY, main,
+};
 
 if (require.main === module) {
   main(process.argv.slice(2))

@@ -164,17 +164,47 @@ test('the board plan counts ranks and removals, and settles only when nothing is
     entries: new Map([...plan.next].map(([k, v]) => [k, { ...v, updatedAt: 1 }])),
     ages: new Map([...plan.nextAge].map(([k, v]) => [k, { ...v, updatedAt: 1 }])),
     board: { entryFormulaVersion: NOW_ON },
-    ageBoard: { ageModelVersion: age.AGE_MODEL_VERSION, silverUids: [] },
+    ageBoard: {
+      ageModelVersion: age.AGE_MODEL_VERSION, silverUids: [], rankedCount: 0, incompleteCount: 2,
+    },
     medals: plan.medals,
   }));
   assert.equal(settled.writes, 0);
   assert.equal(isSettled(settled), true);
 
+  // Each count matters, even when every row is right (N05).
+  for (const [counts, left] of [
+    [{ rankedCount: 999, incompleteCount: 2 }, 1],
+    [{ rankedCount: 0, incompleteCount: 999 }, 1],
+    [{ rankedCount: 999, incompleteCount: 999 }, 1],
+    [{}, 1],
+  ]) {
+    const p = planBoard(P, input({
+      entries: plan.next,
+      ages: plan.nextAge,
+      board: { entryFormulaVersion: NOW_ON },
+      ageBoard: { ageModelVersion: age.AGE_MODEL_VERSION, silverUids: [], ...counts },
+      medals: plan.medals,
+    }));
+    assert.equal(p.writes, left, JSON.stringify(counts));
+    assert.deepEqual(p.ageBoard, { silverUids: [], rankedCount: 0, incompleteCount: 2 });
+    assert.deepEqual([p.changed, p.ageChanged, p.medals], [[], [], null], 'rows and medals stay');
+  }
+  // An empty live board must say zero.
+  const empty = (ageBoard) => planBoard(P, input({
+    athletes: [], entries: new Map(), board: { entryFormulaVersion: NOW_ON }, medals: plan.medals, ageBoard,
+  })).ageBoard;
+  const zero = { silverUids: [], rankedCount: 0, incompleteCount: 0 };
+  assert.deepEqual(empty({ ageModelVersion: age.AGE_MODEL_VERSION, silverUids: [], rankedCount: 1 }), zero);
+  assert.equal(empty({ ageModelVersion: age.AGE_MODEL_VERSION, ...zero }), null);
+
   // Right entries are not enough: until it is marked, the board stays held for
   // any instance that still finds an old entry.
   const unmarked = planBoard(P, input({
     entries: plan.next, ages: plan.nextAge, medals: plan.medals,
-    ageBoard: { ageModelVersion: age.AGE_MODEL_VERSION, silverUids: [] },
+    ageBoard: {
+      ageModelVersion: age.AGE_MODEL_VERSION, silverUids: [], rankedCount: 0, incompleteCount: 2,
+    },
   }));
   assert.equal(unmarked.writes, 1);
   assert.equal(isSettled(unmarked), false);
@@ -189,6 +219,8 @@ const approval = (extra) => ({
   approvedOn: '2026-12-05',
   ...extra,
 });
+const settledAll = { '2026-12': 1, '2027-01': 1, all_time: 1 };
+const DONE = { settled: settledAll, published: 1 };
 const board = (periodKey, kind, extra) => ({
   periodKey, kind, marker: null, entries: { [OLD]: 3 }, ages: {}, medals: OLD, ...extra,
 });
@@ -265,13 +297,26 @@ test('recovery depends on what the boards hold, and old functions are refused in
 
   const part = recoveryState(inventory([old[0], board('2026-12', 'current', onNew), old[2]], approval()));
   assert.equal(part.state, 'part-way');
-  assert.deepEqual(part.waiting, ['2027-01', 'all_time']);
+  assert.deepEqual(part.waiting, [
+    'switch 2027-01', 'switch all_time',
+    'settle 2026-12', 'settle 2027-01', 'settle all_time', 'publish',
+  ]);
 
   const all = [
     old[0],
     ...['2026-12', '2027-01', 'all_time'].map((p) => board(p, 'x', onNew)),
   ];
-  assert.equal(recoveryState(inventory(all, approval())).state, 'switched');
+  assert.equal(recoveryState(inventory(all, approval({ phases: DONE }))).state, 'switched');
+  // Every score is right, but a later step stopped.
+  for (const [phases, left] of [
+    [undefined, ['settle 2026-12', 'settle 2027-01', 'settle all_time', 'publish']],
+    [{ settled: { '2026-12': 1, '2027-01': 1 }, published: 1 }, ['settle all_time']],
+    [{ settled: settledAll }, ['publish']],
+  ]) {
+    const s = recoveryState(inventory(all, approval({ phases })));
+    assert.equal(s.state, 'part-way', JSON.stringify(phases));
+    assert.deepEqual(s.waiting, left);
+  }
 
   const stray = recoveryState(inventory([board('2026-12', 'current', { entries: { [OLD]: 9, [NOW_ON]: 1 } })]));
   assert.equal(stray.state, 'unclear', 'one unmarked score is enough');

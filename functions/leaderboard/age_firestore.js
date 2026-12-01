@@ -10,6 +10,7 @@
 //   leaderboards/{periodKey}_{male|female}       filtered app raw snapshot
 //   leaderboardsAge/{periodKey}_{male|female}    filtered app age snapshot
 //   leaderboardPublic/{periodKey}               public website snapshot        (server only)
+//   leaderboardPublication/{periodKey}          which read was last published  (server only)
 // periodKey is the current Auckland month 'YYYY-MM' or 'all_time'. Every one
 // is DERIVED from the raw entries, the raw day scores and the private birth
 // date, and can be deleted and rebuilt at any time. Raw entries, day scores,
@@ -58,11 +59,13 @@ const {
   isLeaderboardVisible,
   LEADERBOARD_VISIBLE_FIELD,
 } = require('./eligibility');
+const { BOARD_FORMULA_FIELD, boardRef } = require('./board_formula');
 const { canonicalJson } = require('../showcase/store');
 const { localDateKey } = require('../coach/coverage');
 
 const AGE_COLLECTION = 'leaderboardsAge';
 const PUBLIC_COLLECTION = 'leaderboardPublic';
+const PUBLICATION_COLLECTION = 'leaderboardPublication';
 const TZ = 'Pacific/Auckland';
 const MEDALS_COLLECTION = 'leaderboardMedals';
 
@@ -80,6 +83,9 @@ function ageEntryRef(periodKey, uid) {
 }
 function publicRef(periodKey) {
   return db().collection(PUBLIC_COLLECTION).doc(periodKey);
+}
+function publicationRef(periodKey) {
+  return db().collection(PUBLICATION_COLLECTION).doc(periodKey);
 }
 function serverTime() {
   return admin.firestore.FieldValue.serverTimestamp();
@@ -338,16 +344,33 @@ async function runDailyAgeMaintenance(nowMs) {
   return { counts, failures };
 }
 
-// ── Public website feed ───────────────────────────────────────────────────
+// ── Published snapshots ─────────────────────────────────────────────────────
+//
+// One board publishes 10 documents: the website's raw and age top 20 for
+// everyone, men and women, and the app's raw and age boards for men and women.
+// It also updates the age board's two counts. Several callers can publish the
+// same board at once: the hourly job, an opt-out, the cut-over and scripts.
+//
+// 1. Everything is read at ONE moment, in a read-only transaction. It takes no
+//    locks, so it never holds up anyone's training.
+// 2. One short transaction writes it all, or nothing:
+//      * If a newer read has already been published, it writes nothing. A slow
+//        publisher can never put back an older ranking.
+//      * If the board's formula, its medals, its silver, or the choice of
+//        anyone it would show has changed since the read, it starts again. A
+//        withdrawn athlete or an old formula can never reappear.
+// leaderboardPublication/{periodKey}.readTime is the moment last published.
+
+const MAX_PUBLISH_ATTEMPTS = 5;
 
 /** Page through the full server order; a sex's top 20 can lie below rank 20. */
-async function rankedEntries(query) {
+async function rankedEntries(tx, query) {
   const entries = [];
   let last;
   for (;;) {
     let pageQuery = query.limit(300);
     if (last) pageQuery = pageQuery.startAfter(last);
-    const page = await pageQuery.get();
+    const page = await tx.get(pageQuery);
     entries.push(...page.docs.map(d => Object.assign({}, d.data(), { uid: d.id }))
       .filter(e => isLeaderboardEligibleUid(e.uid)));
     if (page.size < 300) break;
@@ -356,103 +379,252 @@ async function rankedEntries(query) {
   return entries;
 }
 
-async function publishBoard(periodKey, nowMs) {
-  const [rawsAll, adjustedAll] = await Promise.all([
-    rankedEntries(db().collection('leaderboards').doc(periodKey).collection('entries')
-      .where('totalPointsUnits', '>', 0)
-      .orderBy('totalPointsUnits', 'desc').orderBy('tieBreakDateKey').orderBy('uid')),
-    rankedEntries(ageBoardRef(periodKey).collection('entries')
-      .where('ageModelVersion', '==', age.AGE_MODEL_VERSION).where('ageComplete', '==', true)
-      .orderBy('adjustedTotalUnits', 'desc').orderBy('tieBreakDateKey').orderBy('uid')),
-  ]);
-  const uids = [...new Set([...rawsAll, ...adjustedAll].map(e => e.uid))];
-  const sexes = new Map();
-  const hidden = new Set();
-  // Only the explicit profile choice is used. Unknown and "Yes." stay in All.
+/** Only these fields of each user are read. Returns uid → data (or null). */
+async function readFields(tx, collection, uids, fieldMask) {
+  const out = new Map();
   for (let i = 0; i < uids.length; i += 300) {
-    const snaps = await db().getAll(...uids.slice(i, i + 300).map(uid => db().collection('users').doc(uid)), { fieldMask: ['sex', LEADERBOARD_VISIBLE_FIELD] });
-    for (const snap of snaps) {
-      const data = snap.exists ? snap.data() : null;
-      sexes.set(snap.id, sexFilterOf(data ? data.sex : null));
-      if (!isLeaderboardVisible(data)) hidden.add(snap.id);
+    const refs = uids.slice(i, i + 300).map(uid => db().collection(collection).doc(uid));
+    for (const snap of await tx.getAll(...refs, { fieldMask })) {
+      out.set(snap.id, snap.exists ? snap.data() : null);
     }
   }
+  return out;
+}
+
+/** What a publisher must not have missed: formula, medals and silver. */
+function stateOf(board, medals, ageBoard) {
+  const { ageModelVersion, silverUids } = ageBoard.exists ? ageBoard.data() : {};
+  const current = ageModelVersion === age.AGE_MODEL_VERSION && Array.isArray(silverUids);
+  return {
+    formula: (board.exists && board.get(BOARD_FORMULA_FIELD)) || null,
+    medals: medals.exists ? medals.get('categories') || null : null,
+    silver: current ? [...silverUids].sort() : [],
+  };
+}
+
+const stateRefs = (periodKey) => [
+  boardRef(periodKey), db().collection(MEDALS_COLLECTION).doc(periodKey), ageBoardRef(periodKey),
+];
+
+/** Everything a board's snapshots are built from. [tx] must be read-only. */
+async function readBoardSources(tx, periodKey) {
+  const stateSnaps = await tx.getAll(...stateRefs(periodKey));
+  const ages = ageBoardRef(periodKey).collection('entries')
+    .where('ageModelVersion', '==', age.AGE_MODEL_VERSION);
+  const [rawsAll, adjustedAll, incompleteAll] = await Promise.all([
+    rankedEntries(tx, db().collection('leaderboards').doc(periodKey).collection('entries')
+      .where('totalPointsUnits', '>', 0)
+      .orderBy('totalPointsUnits', 'desc').orderBy('tieBreakDateKey').orderBy('uid')),
+    rankedEntries(tx, ages.where('ageComplete', '==', true)
+      .orderBy('adjustedTotalUnits', 'desc').orderBy('tieBreakDateKey').orderBy('uid')),
+    tx.get(ages.where('ageComplete', '==', false).select()),
+  ]);
+  const incompleteUids = incompleteAll.docs.map(d => d.id).filter(isLeaderboardEligibleUid);
+  const uids = [...new Set([...rawsAll, ...adjustedAll].map(e => e.uid).concat(incompleteUids))];
+  const users = await readFields(tx, 'users', uids, ['sex', LEADERBOARD_VISIBLE_FIELD]);
+  // Only the explicit profile choice is used. Unknown and "Yes." stay in All.
+  const sexes = new Map([...users].map(([uid, u]) => [uid, sexFilterOf(u ? u.sex : null)]));
   // Opted-out athletes are dropped BEFORE ranking, so everyone below moves
   // up and every top 20 is refilled from the next eligible athlete.
-  const raws = rawsAll.filter(e => !hidden.has(e.uid));
-  const adjusted = adjustedAll.filter(e => !hidden.has(e.uid));
+  const shows = (uid) => isLeaderboardVisible(users.get(uid));
+  const raws = rawsAll.filter(e => shows(e.uid));
+  const adjusted = adjustedAll.filter(e => shows(e.uid));
   const groups = SEX_FILTERS.map(sex => ({ sex,
     raw: selectSexEntries(raws, sexes, sex, feed.PUBLIC_MAX_ROWS),
     age: selectSexEntries(adjusted, sexes, sex, feed.PUBLIC_MAX_ROWS) }));
-  const profiles = new Map();
   const shownUids = [...new Set(groups.flatMap(g => [...g.raw, ...g.age].map(e => e.uid)))];
-  for (let i = 0; i < shownUids.length; i += 300) {
-    const snaps = await db().getAll(...shownUids.slice(i, i + 300).map(uid => db().collection('users_public').doc(uid)), { fieldMask: ['username'] });
-    for (const snap of snaps) profiles.set(snap.id, snap.exists ? { username: snap.get('username') } : null);
-  }
-  const period = periodKey === ALL_TIME_PERIOD ? 'all_time' : 'current';
-  const keys = groups.flatMap(g => ['raw', 'age'].map(view => feed.snapshotKeyFor(period, periodKey, view, g.sex)));
-  const [medalSnap, boardSnap, ...previous] = await db().getAll(
-    db().collection(MEDALS_COLLECTION).doc(periodKey), ageBoardRef(periodKey), ...keys.map(publicRef));
-  const board = boardSnap.exists ? boardSnap.data() : {};
-  const silverUids = board.ageModelVersion === age.AGE_MODEL_VERSION && Array.isArray(board.silverUids) ? board.silverUids : [];
-  const generatedAt = new Date(nowMs || Date.now()).toISOString();
-  const medalSnapshot = medalSnap.exists ? medalSnap.data() : null;
-  const col = ageBoardRef(periodKey).collection('entries').where('ageModelVersion', '==', age.AGE_MODEL_VERSION);
-  const [ranked, incomplete] = await Promise.all([
-    col.where('ageComplete', '==', true).count().get(),
-    col.where('ageComplete', '==', false).count().get(),
-  ]);
-  const completeUids = new Set(adjusted.map(e => e.uid));
-  const batch = db().batch();
-  const results = [];
-  let slot = 0;
-  for (const group of groups) {
-    const rankedCount = group.sex === 'all' ? ranked.data().count
-      : adjusted.filter(e => sexes.get(e.uid) === group.sex).length;
-    const incompleteCount = group.sex === 'all' ? incomplete.data().count
-      : raws.filter(e => sexes.get(e.uid) === group.sex && !completeUids.has(e.uid)).length;
-    const isEligible = (uid) => isLeaderboardEligibleUid(uid) && !hidden.has(uid);
-    const next = feed.buildPublicSnapshot({ periodKey, rawEntries: group.raw, publicProfiles: profiles,
-      medalSnapshot, silverUids: new Set(silverUids), generatedAt, isEligible });
-    const nextAge = feed.buildPublicAgeSnapshot({ periodKey, ageEntries: group.age, publicProfiles: profiles,
-      medalSnapshot, generatedAt, ageModelVersion: age.AGE_MODEL_VERSION, rankedCount,
-      incompleteCount, isEligible });
-    const changes = [];
-    for (const snapshot of [next, nextAge]) {
-      // The group is a board-level selector; no row-level sex/private fields.
-      if (group.sex !== 'all') snapshot.sexFilter = group.sex;
-      const prev = previous[slot].exists ? previous[slot].data() : null;
-      const unchanged = prev && canonicalJson({ ...prev, generatedAt: null }) === canonicalJson({ ...snapshot, generatedAt: null });
-      if (unchanged) batch.update(publicRef(keys[slot]), { generatedAt });
-      else batch.set(publicRef(keys[slot]), snapshot);
-      changes.push(!unchanged);
-      slot += 1;
-    }
-    if (group.sex !== 'all') {
-      for (const view of ['raw', 'age']) {
-        const snapshot = appSexBoard({ periodKey, sex: group.sex, view,
-          entries: group[view], generatedAt, ageModelVersion: age.AGE_MODEL_VERSION });
-        // Existing signed-in board rules cover these derived root documents.
-        // No indexes, profile permissions or raw entries are changed.
-        const ref = db().collection(view === 'age' ? AGE_COLLECTION : 'leaderboards').doc(`${periodKey}_${group.sex}`);
-        batch.set(ref, snapshot);
-      }
-    }
-    results.push({ sex: group.sex, rows: next.entries.length, changed: changes[0],
-      ageRows: nextAge.entries.length, ageChanged: changes[1] });
-  }
-  batch.set(ageBoardRef(periodKey), { periodKey, ageModelVersion: age.AGE_MODEL_VERSION,
-    rankedCount: ranked.data().count, incompleteCount: incomplete.data().count,
-    countsUpdatedAt: serverTime() }, { merge: true });
-  await batch.commit();
-  return { periodKey, ...results[0], groups: results.slice(1) };
+  return {
+    periodKey,
+    readTime: stateSnaps[0].readTime,
+    state: stateOf(...stateSnaps),
+    ageBoard: stateSnaps[2].exists ? stateSnaps[2].data() : {},
+    raws,
+    adjusted,
+    sexes,
+    groups,
+    shownUids,
+    profiles: await readFields(tx, 'users_public', shownUids, ['username']),
+    counts: {
+      rankedCount: adjusted.length,
+      incompleteCount: incompleteUids.filter(shows).length,
+    },
+  };
 }
 
-/** Both live boards (current Auckland month — rollover included — and all time). */
-async function publishAll(nowMs) {
+/** Every document a board publishes, from [src] (pure): [{ key, ref, data }]. */
+function buildSnapshots(src, generatedAt) {
+  const { periodKey, raws, adjusted, sexes } = src;
+  const period = periodKey === ALL_TIME_PERIOD ? 'all_time' : 'current';
+  const completeUids = new Set(adjusted.map(e => e.uid));
   const out = [];
-  for (const p of liveBoards(nowMs)) out.push(await publishBoard(p, nowMs));
+  for (const group of src.groups) {
+    const all = group.sex === 'all';
+    const common = { periodKey, publicProfiles: src.profiles, generatedAt,
+      medalSnapshot: { categories: src.state.medals }, isEligible: isLeaderboardEligibleUid };
+    const web = {
+      raw: feed.buildPublicSnapshot({ ...common, rawEntries: group.raw, silverUids: new Set(src.state.silver) }),
+      age: feed.buildPublicAgeSnapshot({ ...common, ageEntries: group.age, ageModelVersion: age.AGE_MODEL_VERSION,
+        rankedCount: all ? src.counts.rankedCount
+          : adjusted.filter(e => sexes.get(e.uid) === group.sex).length,
+        incompleteCount: all ? src.counts.incompleteCount
+          : raws.filter(e => sexes.get(e.uid) === group.sex && !completeUids.has(e.uid)).length }),
+    };
+    for (const view of ['raw', 'age']) {
+      // The group is a board-level selector; no row-level sex/private fields.
+      if (!all) web[view].sexFilter = group.sex;
+      const key = feed.snapshotKeyFor(period, periodKey, view, group.sex);
+      out.push({ key: `website ${key}`, sex: group.sex, view, ref: publicRef(key), data: web[view] });
+      if (all) continue;
+      // Existing signed-in board rules cover these derived root documents.
+      // No indexes, profile permissions or raw entries are changed.
+      const ref = db().collection(view === 'age' ? AGE_COLLECTION : 'leaderboards')
+        .doc(`${periodKey}_${group.sex}`);
+      out.push({ key: `app ${view} ${ref.id}`, ref,
+        data: appSexBoard({ periodKey, sex: group.sex, view, entries: group[view], generatedAt,
+          ageModelVersion: age.AGE_MODEL_VERSION }) });
+    }
+  }
+  return out;
+}
+
+const readTogether = (periodKey) =>
+  db().runTransaction((tx) => readBoardSources(tx, periodKey), { readOnly: true });
+
+/** Whether [stored] is [data], apart from when it was generated. */
+function sameSnapshot(stored, data) {
+  return !!stored &&
+    canonicalJson({ ...stored, generatedAt: null }) === canonicalJson({ ...data, generatedAt: null });
+}
+
+function isBefore(a, b) {
+  return a.seconds !== b.seconds ? a.seconds < b.seconds : a.nanoseconds < b.nanoseconds;
+}
+
+/**
+ * Writes [snapshots] and the counts together, or nothing (see above). Returns
+ * { outcome: 'published' | 'superseded' | 'changed', changed: Set of keys }.
+ */
+async function commitSnapshots(src, snapshots) {
+  return db().runTransaction(async (tx) => {
+    const [last, ...stateSnaps] = await tx.getAll(publicationRef(src.periodKey), ...stateRefs(src.periodKey));
+    const lastRead = last.exists ? last.get('readTime') : null;
+    // A damaged time must not stop every later publish.
+    const known = lastRead instanceof admin.firestore.Timestamp;
+    if (known && !isBefore(lastRead, src.readTime)) return { outcome: 'superseded', changed: new Set() };
+    if (canonicalJson(stateOf(...stateSnaps)) !== canonicalJson(src.state)) {
+      return { outcome: 'changed', changed: new Set() };
+    }
+    const users = await readFields(tx, 'users', src.shownUids, [LEADERBOARD_VISIBLE_FIELD]);
+    if (src.shownUids.some(uid => !isLeaderboardVisible(users.get(uid)))) {
+      return { outcome: 'changed', changed: new Set() };
+    }
+    const stored = await tx.getAll(...snapshots.map(s => s.ref));
+    const changed = new Set(snapshots
+      .filter((s, i) => !sameSnapshot(stored[i].exists ? stored[i].data() : null, s.data))
+      .map(s => s.key));
+    for (const s of snapshots) tx.set(s.ref, s.data);
+    tx.set(ageBoardRef(src.periodKey), { periodKey: src.periodKey,
+      ageModelVersion: age.AGE_MODEL_VERSION, ...src.counts, countsUpdatedAt: serverTime() }, { merge: true });
+    tx.set(publicationRef(src.periodKey), { periodKey: src.periodKey, readTime: src.readTime,
+      [BOARD_FORMULA_FIELD]: src.state.formula, publishedAt: serverTime() });
+    return { outcome: 'published', changed };
+  });
+}
+
+/**
+ * Publishes one board. When it returns, its snapshots reflect a read made
+ * after this call began: this one, or (outcome 'superseded') a newer one.
+ * `beforeCommit` lets a test make a competing change after the read.
+ */
+async function publishBoard(periodKey, nowMs, options) {
+  const generatedAt = new Date(nowMs || Date.now()).toISOString();
+  for (let attempt = 1; attempt <= MAX_PUBLISH_ATTEMPTS; attempt += 1) {
+    const src = await readTogether(periodKey);
+    const snapshots = buildSnapshots(src, generatedAt);
+    if (options && options.beforeCommit) await options.beforeCommit(attempt, periodKey);
+    const { outcome, changed } = await commitSnapshots(src, snapshots);
+    if (outcome === 'changed') continue;
+    const results = src.groups.map(({ sex, raw, age: aged }) => {
+      const of = (view) => snapshots.find(s => s.sex === sex && s.view === view);
+      return { sex, rows: raw.length, changed: changed.has(of('raw').key),
+        ageRows: aged.length, ageChanged: changed.has(of('age').key) };
+    });
+    return { periodKey, outcome, attempts: attempt, ...results[0], groups: results.slice(1) };
+  }
+  throw new Error(`${periodKey} kept changing while it was being published`);
+}
+
+/**
+ * What is wrong with a board's stored snapshots and counts, compared with the
+ * board at this moment. Read-only. Empty means that the website's origin and
+ * the app's boards match it exactly. It says nothing about copies still held
+ * by a phone, a browser, Cloudflare or a running function (PUBLIC_FEED.md).
+ */
+async function checkPublished(periodKey, nowMs) {
+  const now = nowMs || Date.now();
+  return db().runTransaction(async (tx) => {
+    const src = await readBoardSources(tx, periodKey);
+    const snapshots = buildSnapshots(src, new Date(now).toISOString());
+    const [last, ...stored] = await tx.getAll(publicationRef(periodKey), ...snapshots.map(s => s.ref));
+    const problems = [];
+    if (!last.exists) problems.push('has never been published by this release');
+    else if ((last.get(BOARD_FORMULA_FIELD) || null) !== src.state.formula) {
+      problems.push('was last published before its formula changed');
+    }
+    snapshots.forEach((s, i) => {
+      const have = stored[i].exists ? stored[i].data() : null;
+      if (!have) problems.push(`${s.key} is missing`);
+      else if (!sameSnapshot(have, s.data)) problems.push(`${s.key} does not match the board`);
+      else if (!(now - Date.parse(have.generatedAt) <= MAX_SNAPSHOT_AGE_MS)) problems.push(`${s.key} is too old to be served`);
+    });
+    for (const [field, want] of Object.entries(src.counts)) {
+      if (src.ageBoard[field] !== want) {
+        problems.push(`${field} is ${src.ageBoard[field]}, but the board has ${want}`);
+      }
+    }
+    return problems;
+  }, { readOnly: true });
+}
+
+/**
+ * Deletes the leftover snapshots of [periodKeys], which must be completed
+ * months. Nothing reads them once a month is over (the app and website refuse
+ * them after 150 minutes), but they still name the athletes who were in the
+ * top 20. Called when someone leaves those months. The results themselves are
+ * in the entries, which this does not touch.
+ */
+async function deleteSnapshots(periodKeys) {
+  for (const periodKey of periodKeys) {
+    const keys = SEX_FILTERS.flatMap(sex =>
+      ['raw', 'age'].map(view => feed.snapshotKeyFor('current', periodKey, view, sex)));
+    const batch = db().batch();
+    for (const key of keys) batch.delete(publicRef(key));
+    for (const sex of SEX_FILTERS.filter(s => s !== 'all')) {
+      batch.delete(db().collection('leaderboards').doc(`${periodKey}_${sex}`));
+      batch.delete(db().collection(AGE_COLLECTION).doc(`${periodKey}_${sex}`));
+    }
+    await batch.commit();
+  }
+}
+
+// ── Public website feed ─────────────────────────────────────────────────────
+
+/**
+ * Both live boards (current Auckland month — rollover included — and all time).
+ * If one fails, the other is still published before this throws. Someone who
+ * has just left must not stay on a board that could have been updated.
+ */
+async function publishAll(nowMs, options) {
+  const out = [];
+  const failures = [];
+  for (const p of liveBoards(nowMs)) {
+    try {
+      out.push(await publishBoard(p, nowMs, options));
+    } catch (err) {
+      failures.push(`${p}: ${(err && err.message) || err}`);
+    }
+  }
+  if (failures.length) throw new Error(`leaderboard publish failed for ${failures.join('; ')}`);
   return out;
 }
 
@@ -546,6 +718,9 @@ module.exports = {
   runAgeReconciliation,
   publishBoard,
   publishAll,
+  checkPublished,
+  deleteSnapshots,
+  publicationRef,
   handlePublicRequest,
   leaderboardAgeOnEntryWrite,
   runDailyAgeMaintenance,

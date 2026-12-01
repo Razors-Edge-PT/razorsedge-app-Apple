@@ -105,12 +105,17 @@ async function athlete(uid, bench, extra) {
   await log(uid, `${LIVE}-01`, workout([BENCH, bench, 5], [SQUAT, bench + 40, 3]));
 }
 
-/** Saves the choice, then runs what leaderboardOnVisibilityWrite does. */
+/**
+ * Saves the choice, then runs what leaderboardOnVisibilityWrite does. Like the
+ * trigger, a retry gets the SAME event. (Saving the choice again would look
+ * like no change, so an interrupted withdrawal would never finish.)
+ */
 async function setVisible(uid, visible, nowMs) {
   const ref = db().collection('users').doc(uid);
   const before = (await ref.get()).data();
   await ref.update({ leaderboardVisible: visible });
-  return lb.handleVisibilityWrite(uid, before, (await ref.get()).data(), nowMs || Date.now());
+  const after = (await ref.get()).data();
+  return retrying(() => lb.handleVisibilityWrite(uid, before, after, nowMs || Date.now()));
 }
 
 const entriesOf = async (p) => {

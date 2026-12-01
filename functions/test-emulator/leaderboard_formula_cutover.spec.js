@@ -750,15 +750,20 @@ test('future months switch too, and a retry after midnight keeps to the approved
     const inv = await cutover.inventory({ nowMs: midnight });
     assert.equal(inv.boards.find((b) => b.periodKey === LIVE).kind, 'completed');
     assert.equal(cutover.recoveryState(inv).state, 'part-way');
-    assert.deepEqual(cutover.recoveryState(inv).waiting, list.slice(stoppedAfter));
+    assert.deepEqual(
+      cutover.recoveryState(inv).waiting.filter((step) => step.startsWith('switch')),
+      list.slice(stoppedAfter).map((p) => `switch ${p}`),
+    );
     assert.deepEqual(inv.approval.periods, list, 'the list is the same');
     assert.equal(inv.approval.firstMonth, LIVE);
     await assert.rejects(() => cutover.approve([...list, CLOSED], { nowMs: midnight }), /completed month/);
     for (const p of inv.approval.periods) {
       const plan = await cutover.switchBoard(p, { nowMs: midnight });
       assert.deepEqual(plan.blockers, [], p);
-      await cutover.settleBoard(p, { nowMs: midnight });
     }
+    for (const p of inv.approval.periods) await cutover.settleBoard(p, { nowMs: midnight });
+    await cutover.publishLive({ nowMs: midnight });
+    assert.deepEqual(await cutover.checkLive({ nowMs: midnight }), [], 'the new month is published');
 
     for (const p of list) {
       assert.deepEqual(await formulasOn(p), [NEW()], p);
@@ -864,8 +869,12 @@ test('the inventory trusts the entries, so a missing marker never makes a rollba
   await approveAll();
   assert.equal((await stateOf()).state, 'part-way');
   for (const p of [LIVE, NEXT]) await cutover.switchBoard(p);
-  assert.deepEqual((await stateOf()).waiting, ['all_time']);
+  assert.equal((await stateOf()).waiting[0], 'switch all_time');
   await cutover.switchBoard('all_time');
+  assert.equal((await stateOf()).state, 'part-way', 'switching is not the last step');
+  for (const p of [LIVE, NEXT, 'all_time']) await cutover.settleBoard(p);
+  assert.deepEqual((await stateOf()).waiting, ['publish']);
+  await cutover.publishLive();
   assert.equal((await stateOf()).state, 'switched');
 });
 

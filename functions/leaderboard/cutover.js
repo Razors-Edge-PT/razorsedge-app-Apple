@@ -18,6 +18,15 @@
 // even after midnight on the 1st. The approved month is then finished, because
 // it was the current month when it was approved.
 //
+// ── Steps ───────────────────────────────────────────────────────────────────
+// An approved run has three steps, and a stop can come between any two:
+//   switch    each board, one transaction each (its marker records it)
+//   settle    settleBoard() for each board  → phases.settled.{periodKey}
+//   publish   the website and app snapshots → phases.published
+// Each step is recorded on the approval once it is done, and is safe to
+// repeat. Until all are done the state is 'part-way', even if every score is
+// right. Running --apply again does whatever is left.
+//
 // ── What one switch does ────────────────────────────────────────────────────
 // ONE transaction per board reads every athlete's private, already rebuilt
 // sources and replaces, together:
@@ -225,11 +234,16 @@ function planBoard(periodKey, input) {
 
   const silverUids = [...nextAge.values()].filter((e) => e.silverEligible).map((e) => e.uid).sort();
   const storedSilver = [...((input.ageBoard && input.ageBoard.silverUids) || [])].sort();
-  const complete = [...nextAge.values()].filter((e) => e.ageComplete).length;
+  const rankedCount = [...nextAge.values()].filter((e) => e.ageComplete).length;
+  const incompleteCount = nextAge.size - rankedCount;
+  const storedAge = input.ageBoard || {};
   const ageBoardChanged = withAge && (
     ageChanged.length > 0 || ageRemoved.length > 0 ||
     canonicalJson(silverUids) !== canonicalJson(storedSilver) ||
-    (input.ageBoard || {}).ageModelVersion !== age.AGE_MODEL_VERSION
+    storedAge.ageModelVersion !== age.AGE_MODEL_VERSION ||
+    // Even when every row is right. An empty board must say zero.
+    storedAge.rankedCount !== rankedCount ||
+    storedAge.incompleteCount !== incompleteCount
   );
 
   const from = {};
@@ -267,7 +281,7 @@ function planBoard(periodKey, input) {
     ageChanged,
     ageRemoved,
     ageBoard: ageBoardChanged
-      ? { silverUids, rankedCount: complete, incompleteCount: nextAge.size - complete }
+      ? { silverUids, rankedCount, incompleteCount }
       : null,
     medals,
     rankChanges,
@@ -377,12 +391,25 @@ function boardProblems(b, approval) {
   return out;
 }
 
+/** The steps of the approved run that are not done yet, in order (pure). */
+function unfinishedSteps(inv) {
+  if (!inv.approval) return [];
+  const { periods, phases } = inv.approval;
+  const markerOf = new Map(inv.boards.map((b) => [b.periodKey, b.marker]));
+  const settled = (phases && phases.settled) || {};
+  return [
+    ...periods.filter((p) => markerOf.get(p) !== LEADERBOARD_FORMULA_VERSION).map((p) => `switch ${p}`),
+    ...periods.filter((p) => !settled[p]).map((p) => `settle ${p}`),
+    ...(phases && phases.published ? [] : ['publish']),
+  ];
+}
+
 /**
  * Where a release is, and how to recover from there (pure). Works from what
  * the boards hold, so a missing marker can never make a rollback look safe:
  *   not-started  nothing is approved, and no board uses this formula
- *   part-way     approved, but some approved boards have not switched
- *   switched     every approved board has switched
+ *   part-way     approved, but a step of the run is not done (`waiting`)
+ *   switched     every step is done
  *   unclear      something does not add up. Treat it as switched.
  *
  * `problems` is [{ periodKey, problem }]. A mixture of earlier formulas is not
@@ -401,9 +428,7 @@ function recoveryState(inv) {
   }
   const damaged = inv.approvalExists && !inv.approval;
   if (damaged) problems.push({ periodKey: null, problem: 'the saved approval is damaged' });
-  const markerOf = new Map(inv.boards.map((b) => [b.periodKey, b.marker]));
-  const waiting = (inv.approval ? inv.approval.periods : [])
-    .filter((p) => markerOf.get(p) !== LEADERBOARD_FORMULA_VERSION);
+  const waiting = unfinishedSteps(inv);
   let state = 'not-started';
   if (problems.length) state = 'unclear';
   else if (inv.approval) state = waiting.length ? 'part-way' : 'switched';
@@ -650,14 +675,29 @@ async function switchBoard(periodKey, options) {
   });
 }
 
+/** Throws unless [periodKey] is approved and has switched to this formula. */
+async function assertSwitched(periodKey) {
+  const [approval, board] = await Promise.all([readActivation(), boardRef(periodKey).get()]);
+  if (!approval || !approval.periods.includes(periodKey) ||
+      !board.exists || board.get(BOARD_FORMULA_FIELD) !== LEADERBOARD_FORMULA_VERSION) {
+    throw Object.assign(new Error(`${periodKey} has not been approved and switched`), { refused: true });
+  }
+}
+
+/** Records on the approval that a step is done. Fails if there is no approval. */
+function recordStep(...path) {
+  return activationRef().update(new admin.firestore.FieldPath('phases', ...path), serverTime());
+}
+
 /**
- * After a switch, runs each athlete's ordinary update for [periodKey] once. It
- * picks up anyone who joined while the switch was being prepared, and changes
- * nothing for anyone else. Athletes who are not ready are left to their own
- * rebuild, which now finds the board open.
+ * After a switch, runs each athlete's ordinary update for [periodKey] once,
+ * then records the step. It picks up anyone who joined while the switch was
+ * being prepared, and changes nothing for anyone else. Athletes who are not
+ * ready are left to their own rebuild, which now finds the board open.
  */
 async function settleBoard(periodKey, options) {
   assertBoard(periodKey);
+  await assertSwitched(periodKey);
   const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
   const uids = (await candidateUids(periodKey)).filter(isLeaderboardEligibleUid);
   const results = await inBatches(uids, READ_CONCURRENCY, (uid) =>
@@ -669,7 +709,34 @@ async function settleBoard(periodKey, options) {
       await store.flush();
       return 'refreshed';
     }));
+  await recordStep('settled', periodKey);
   return { refreshed: results.filter((r) => r === 'refreshed').length, checked: uids.length };
+}
+
+/**
+ * Publishes the live website and app snapshots, then records the step. Only
+ * after every approved board has switched.
+ */
+async function publishLive(options) {
+  const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
+  const approval = await readActivation();
+  for (const p of approval ? approval.periods : [ALL_TIME_PERIOD]) await assertSwitched(p);
+  const results = await ageFs.publishAll(nowMs);
+  await recordStep('published');
+  return results;
+}
+
+/**
+ * Compares every live snapshot and count with its board. Read-only. Returns
+ * [{ periodKey, problem }]. See ageFs.checkPublished for what it cannot see.
+ */
+async function checkLive(options) {
+  const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
+  const out = [];
+  for (const periodKey of ageFs.liveBoards(nowMs)) {
+    for (const problem of await ageFs.checkPublished(periodKey, nowMs)) out.push({ periodKey, problem });
+  }
+  return out;
 }
 
 module.exports = {
@@ -682,10 +749,13 @@ module.exports = {
   inventory,
   proposedPeriods,
   boardProblems,
+  unfinishedSteps,
   recoveryState,
   approve,
   previewBoard,
   checkAgainstWorkouts,
   switchBoard,
   settleBoard,
+  publishLive,
+  checkLive,
 };

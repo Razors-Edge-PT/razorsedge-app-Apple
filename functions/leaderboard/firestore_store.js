@@ -64,6 +64,7 @@ const { canonicalJson } = require('../showcase/store');
 const {
   LEADERBOARD_FORMULA_VERSION,
   ALL_TIME_PERIOD,
+  isMonthPeriod,
   identityOf,
   sameIdentity,
 } = require('./reducer');
@@ -539,8 +540,9 @@ function medalSnapshotNames(snapshot, uid) {
  *   * age entries on every board, and the athlete's silver flags;
  *   * the queued recalculation;
  * then refreshes the medals of each board the athlete was on (so the next
- * athletes move up) and republishes the live website and sex-filtered
- * snapshots at once rather than at the next hourly run.
+ * athletes move up), deletes the leftover snapshots of those completed months,
+ * and republishes the live website and sex-filtered snapshots at once rather
+ * than at the next hourly run.
  *
  * Never touches rePointDays, the showcase records, workouts or anything else
  * private — so a recalculation that was still queued, which those depend on,
@@ -573,7 +575,10 @@ async function withdrawUser(uid, nowMs, options) {
   const medalBoards = boards.filter((p, i) => removed.entries.includes(p) ||
     (medalSnaps[i].exists && medalSnapshotNames(medalSnaps[i].data(), uid)));
   const failures = await refreshMedalBoards(medalBoards, 'withdraw');
-  if (!opts.skipPublish) await ageFs.publishAll(at);
+  const listed = [...new Set([...removed.entries, ...removed.ageEntries])];
+  await ageFs.deleteSnapshots(listed.filter((p) => isMonthPeriod(p) && p < currentPeriodKey(at)));
+  // Read the clock again: a new month may have started since [at].
+  if (!opts.skipPublish) await ageFs.publishAll(nowMs || Date.now());
   if (failures.length) throw new Error(`medal refresh failed: ${failures.join(', ')}`);
   return {
     entries: removed.entries,

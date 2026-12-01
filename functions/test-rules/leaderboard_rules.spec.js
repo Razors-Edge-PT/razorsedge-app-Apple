@@ -254,6 +254,17 @@ test('only the server can read or write a formula approval', async () => {
   }
 });
 
+test('only the server can read or write which snapshots were published', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('leaderboardPublication/2026-12').set({ periodKey: '2026-12' });
+  });
+  for (const db of [as(OWNER), as(SUPER), anon()]) {
+    await assertFails(db.doc('leaderboardPublication/2026-12').get());
+    await assertFails(db.doc('leaderboardPublication/2026-12').set({ readTime: 1 }));
+    await assertFails(db.doc('leaderboardPublication/2026-12').delete());
+  }
+});
+
 test('a withdrawn completed result stays private, and its owner cannot change it', async () => {
   const path = `users/${OWNER}/showcase/archivedEntries`;
   await env.withSecurityRulesDisabled(async (ctx) => {
