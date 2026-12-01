@@ -4,6 +4,15 @@
 // slow publisher must never put back an older ranking, an old formula or
 // someone who has left, and verification must check what is really stored.
 //
+// Three different things can go wrong, and one never proves another:
+//   1. SOURCE READS: everything is read at one moment. This emulator cannot
+//      show that, because its read-only transactions can mix versions, even
+//      with no app code (docs/e1rm/MANAGED_REHEARSAL.md).
+//   2. ATOMIC OUTPUT: every output of one publish is written in one commit. See
+//      "Atomic output" below. Ten WRONG snapshots can also share one commit.
+//   3. CORRECT RESULTS: what is stored is right for the board. assertRight()
+//      and the exact-content tests check that.
+//
 //   npm run test:emulator
 
 const test = require('node:test');
@@ -73,11 +82,133 @@ function snapshotRefs(p) {
 }
 const stored = async (p) =>
   Object.fromEntries((await db().getAll(...snapshotRefs(p))).map((s) => [s.ref.path, s.data()]));
+
+// ── Atomic output ───────────────────────────────────────────────────────────
+
+/** All ten variants, written out, so that leaving one out cannot go unseen. */
+const variantPaths = (p) => [
+  `leaderboardPublic/${p}`, `leaderboardPublic/${p}_age`,
+  `leaderboardPublic/${p}_male`, `leaderboardPublic/${p}_age_male`,
+  `leaderboardPublic/${p}_female`, `leaderboardPublic/${p}_age_female`,
+  `leaderboards/${p}_male`, `leaderboardsAge/${p}_male`,
+  `leaderboards/${p}_female`, `leaderboardsAge/${p}_female`,
+];
+/** Written in the same commit: the board's counts, and the publish record. */
+const markerPaths = (p) => [`leaderboardsAge/${p}`, ageFs.publicationRef(p).path];
+const outputPaths = (p) => [...variantPaths(p), ...markerPaths(p)];
+
+/** Every output as it is stored now: its version, and when it was committed. */
+async function outputsOf(p) {
+  const snaps = await db().getAll(...outputPaths(p).map((path) => db().doc(path)));
+  return snaps.map((s, i) => ({
+    path: s.ref.path,
+    version: i < variantPaths(p).length && s.exists ? s.get('generatedAt') || 'none' : null,
+    committed: s.exists ? `${s.updateTime.seconds}.${s.updateTime.nanoseconds}` : null,
+  }));
+}
+
+/**
+ * Fails unless [outputs] came from ONE publish: every output is there, all ten
+ * variants have the version [expected] (when given, or else the same one), and
+ * everything was committed at one time.
+ */
+function assertOnePublish(p, outputs, expected) {
+  assert.deepEqual(outputs.map((o) => o.path), outputPaths(p));
+  assert.deepEqual(outputs.filter((o) => !o.committed).map((o) => o.path), [], 'missing');
+  const versions = new Set(outputs.slice(0, variantPaths(p).length).map((o) => o.version));
+  assert.equal(versions.size, 1, `more than one version: ${[...versions]}`);
+  assert.ok(!versions.has('none'), 'a variant has no version');
+  if (expected) assert.deepEqual([...versions], [expected]);
+  assert.equal(new Set(outputs.map((o) => o.committed)).size, 1, 'more than one commit');
+}
+
+/**
+ * While [body] runs, only one write transaction runs at a time. After each one
+ * that writes a variant or publish record, every output is read before any
+ * other can start. So a split is seen however short it is.
+ *
+ * For a control, [change] alters what one commit writes. It is given the list
+ * of writes, [{ ref, args }], and returns the ones to leave out. If [later] is
+ * true, those are written in a second commit straight after. It must only be
+ * used with transactions that do nothing but set(), as publishing does.
+ *
+ * Returns what was seen, in order: [{ period, outputs }].
+ */
+async function watchCommits(body, { change, later } = {}) {
+  const firestore = db();
+  const { runTransaction } = firestore;
+  const seen = [];
+  let last = Promise.resolve();
+  const look = async (writes) => {
+    const touched = new Set(writes.map((w) => w.ref.path));
+    for (const p of [LIVE, 'all_time']) {
+      if ([...variantPaths(p), ageFs.publicationRef(p).path].some((path) => touched.has(path))) {
+        seen.push({ period: p, outputs: await outputsOf(p) });
+      }
+    }
+  };
+  const commit = async (fn, options) => {
+    let writes;
+    let left;
+    const result = await runTransaction.call(firestore, async (tx) => {
+      writes = []; // again for each attempt
+      const watched = new Proxy(tx, {
+        get(target, name) {
+          const value = target[name];
+          if (name !== 'set') return typeof value === 'function' ? value.bind(target) : value;
+          return (ref, ...args) => {
+            writes.push({ ref, args });
+            // Held back only for a control. Otherwise the order must not change.
+            if (!change) target.set(ref, ...args);
+            return watched;
+          };
+        },
+      });
+      const out = await fn(watched);
+      left = change ? change(writes) : [];
+      if (change) for (const w of writes) if (!left.includes(w)) tx.set(w.ref, ...w.args);
+      return out;
+    }, options);
+    await look(writes);
+    if (later && left.length) {
+      await runTransaction.call(firestore, async (tx) => {
+        for (const w of left) tx.set(w.ref, ...w.args);
+      });
+      await look(left);
+    }
+    return result;
+  };
+  firestore.runTransaction = (fn, options) => {
+    if (options && options.readOnly) return runTransaction.call(firestore, fn, options);
+    const run = last.then(() => commit(fn, options));
+    last = run.catch(() => {});
+    return run;
+  };
+  try {
+    await body();
+  } finally {
+    await last;
+    firestore.runTransaction = runTransaction;
+  }
+  return seen;
+}
+
+/** A version no other publish can have. It always changes every variant. */
+let versions = 0;
+function newVersion() {
+  versions += 1;
+  const ms = Date.now() + 1000 * versions;
+  return { ms, text: new Date(ms).toISOString() };
+}
 const websiteRows = async (key) => (await ageFs.publicRef(key).get()).data().entries.map((e) => e.username);
 
 async function assertRight(message) {
   assert.deepEqual(await cutover.checkLive(), [], message);
 }
+
+// Other specs share this emulator. An approval or an old board left behind would
+// rightly make the guard hold theirs.
+test.after(() => reset());
 
 // ── Slow publishers ─────────────────────────────────────────────────────────
 
@@ -222,37 +353,98 @@ test('a damaged publication record never stops later publishes', async () => {
 test('publishers, training and people leaving at once always end up right', async () => {
   await team();
   await ageFs.publishAll();
-  const generations = [];
-  let running = true;
-  const watch = (async () => {
-    while (running) {
-      const snaps = await db().runTransaction((tx) => tx.getAll(...snapshotRefs(LIVE)), { readOnly: true });
-      generations.push(new Set(snaps.map((s) => s.get('generatedAt'))).size);
-    }
-  })();
-  try {
-    await Promise.all([
-      ...[0, 1, 2, 3].map(async (i) => {
-        for (let round = 0; round < 3; round += 1) {
-          await new Promise((r) => setTimeout(r, i * 30));
-          await retrying(() => ageFs.publishBoard(LIVE, Date.now() + i * 1000 + round));
-        }
-      }),
-      (async () => {
-        await log('amy', `${LIVE}-02`, workout([BENCH, 150, 5]));
-        await log('amy', `${LIVE}-03`, workout([SQUAT, 200, 5]));
-      })(),
-      setVisible('cat', false),
-    ]);
-  } finally {
-    running = false;
-    await watch;
-  }
-  assert.deepEqual([...new Set(generations)], [1], 'all 10 documents always change together');
+  assert.deepEqual(snapshotRefs(LIVE).map((r) => r.path).sort(), variantPaths(LIVE).sort());
+  const published = [];
+  const seen = await watchCommits(() => Promise.all([
+    ...[0, 1, 2, 3].map(async (i) => {
+      for (let round = 0; round < 3; round += 1) {
+        await new Promise((r) => setTimeout(r, i * 30));
+        const version = newVersion();
+        const result = await retrying(() => ageFs.publishBoard(LIVE, version.ms));
+        if (result.outcome === 'published') published.push(version.text);
+        else assert.equal(result.outcome, 'superseded');
+      }
+    }),
+    (async () => {
+      await log('amy', `${LIVE}-02`, workout([BENCH, 150, 5]));
+      await log('amy', `${LIVE}-03`, workout([SQUAT, 200, 5]));
+    })(),
+    setVisible('cat', false),
+  ]));
+
+  // Every publish that committed was seen whole, with its own version.
+  assert.ok(published.length >= 1);
+  for (const { period, outputs } of seen) assertOnePublish(period, outputs);
+  const live = seen.filter((s) => s.period === LIVE).map((s) => s.outputs[0].version);
+  assert.equal(new Set(live).size, live.length, 'each commit has its own version');
+  assert.deepEqual(published.filter((v) => !live.includes(v)), []);
+  assert.ok(seen.some((s) => s.period === 'all_time'), 'leaving publishes both boards');
+
   assert.deepEqual(await publicTraces(db(), 'cat'), NO_TRACES);
   await settleTriggers();
   await ageFs.publishAll();
   await assertRight();
+});
+
+test('each publish writes all ten variants, the counts and its record in one commit', async () => {
+  await team();
+  for (const p of [LIVE, 'all_time']) {
+    for (let round = 0; round < 2; round += 1) {
+      const version = newVersion();
+      const seen = await watchCommits(async () => {
+        assert.equal((await ageFs.publishBoard(p, version.ms)).outcome, 'published');
+      });
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].period, p);
+      assertOnePublish(p, seen[0].outputs, version.text);
+    }
+  }
+});
+
+// Controls: the same checks must FAIL when the real publisher's writes are
+// split or incomplete.
+
+test('control: two commits are always caught, even though the versions end up the same', async () => {
+  for (const firstPublish of [true, false]) {
+    for (const half of [0, 1]) {
+      await team();
+      if (!firstPublish) assert.equal((await ageFs.publishBoard(LIVE, newVersion().ms)).outcome, 'published');
+      const version = newVersion();
+      const seen = await watchCommits(async () => {
+        assert.equal((await ageFs.publishBoard(LIVE, version.ms)).outcome, 'published');
+      }, {
+        later: true,
+        change: (writes) => writes.filter((w) =>
+          variantPaths(LIVE).indexOf(w.ref.path) >= 0
+          && Math.floor(variantPaths(LIVE).indexOf(w.ref.path) / 5) === half),
+      });
+      assert.equal(seen.length, 2, 'it was looked at after each commit');
+      // Between the two commits, some variants are missing or older.
+      assert.throws(() => assertOnePublish(LIVE, seen[0].outputs),
+        firstPublish ? /missing/ : /more than one version/);
+      // After both, every version is the same. Only the commit times differ.
+      assert.deepEqual([...new Set(seen[1].outputs.slice(0, 10).map((o) => o.version))], [version.text]);
+      assert.throws(() => assertOnePublish(LIVE, seen[1].outputs, version.text), /more than one commit/);
+    }
+  }
+});
+
+test('control: leaving out any one output is always caught', async () => {
+  for (const firstPublish of [true, false]) {
+    for (const path of outputPaths(LIVE)) {
+      await reset();
+      await athlete('amy', 100, { sex: 'F' });
+      if (firstPublish) await db().doc(path).delete();
+      else assert.equal((await ageFs.publishBoard(LIVE, newVersion().ms)).outcome, 'published');
+      const version = newVersion();
+      const seen = await watchCommits(async () => {
+        assert.equal((await ageFs.publishBoard(LIVE, version.ms)).outcome, 'published');
+      }, { change: (writes) => writes.filter((w) => w.ref.path === path) });
+      assert.equal(seen.length, 1, path);
+      assert.throws(() => assertOnePublish(LIVE, seen[0].outputs, version.text),
+        firstPublish ? /missing/ : /more than one (version|commit)/, path);
+    }
+  }
 });
 
 test('leaving also clears the leftover snapshots of completed months, and nothing else', async () => {

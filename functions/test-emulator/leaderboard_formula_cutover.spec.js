@@ -25,6 +25,10 @@ const {
 /** Midday in Auckland on [day] ('01' to '28') of the live month. */
 const liveDay = (day) => Date.parse(`${LIVE}-${day}T00:00:00Z`);
 
+// Other specs share this emulator. An approval or an old board left behind would
+// rightly make the guard hold theirs.
+test.after(() => reset());
+
 // ── Holding ─────────────────────────────────────────────────────────────────
 
 test('after a deploy, training and rebuilds change no standing, live or completed', async () => {

@@ -166,6 +166,10 @@ for (const stage of ['before any switch', 'part-way through the switch', 'after 
   });
 }
 
+// Other specs share this emulator. An approval or an old board left behind would
+// rightly make the guard hold theirs.
+test.after(() => reset());
+
 // ── Finding and repairing damage ────────────────────────────────────────────
 
 test('a changed month is found and repaired, without bringing anyone back', async () => {
