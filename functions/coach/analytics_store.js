@@ -266,9 +266,10 @@ async function applyWorkoutDay(store, dateKey, workoutData) {
  * first (deterministic wholesale rebuild).
  *
  * @param entries iterable of [dateKey, workoutData]
+ * @param onHistories optional: receives { exerciseId: { dateKey: day } }
  * @returns number of exercises built
  */
-async function bulkRebuild(store, entries) {
+async function bulkRebuild(store, entries, { onHistories } = {}) {
   const list = [...entries];
   // One type resolution pass over the whole history. The adapter's resolver
   // caches per exercise id, so a multi-year rebuild reads each exercise
@@ -294,6 +295,8 @@ async function bulkRebuild(store, entries) {
       (histories[exerciseId] = histories[exerciseId] || {})[dateKey] = day;
     }
   }
+
+  if (onHistories) onHistories(histories);
 
   for (const [exerciseId, history] of Object.entries(histories)) {
     for (const [dateKey, day] of Object.entries(history)) {

@@ -135,24 +135,23 @@ test('the praise floor is saved only when a known formula changes', () => {
   assert.deepEqual(en.rebaselineFields(null, 2, today), {});
 });
 
-test('the server and the script save the floor with the same function, before the version', () => {
+test('the manual script writes nothing itself: it uses the server\'s claim and rebuild', () => {
   const fs = require('node:fs');
   const path = require('node:path');
-  const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
+  const script = fs.readFileSync(path.join(__dirname, '..', 'rebootstrap_coach_analytics.js'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/.*$/gm, '');
+  assert.match(script, /const \{ claimBootstrap, runBootstrap, VERSIONS \} = require\('\.\/coach'\)\._internals;/);
+  assert.match(script, /await claimBootstrap\(athleteUid, \{ maintenanceWasOff: true \}\)/);
+  assert.match(script, /await runBootstrap\(athleteUid, runId\)/);
+  // It used to empty dirtyDates and mark the job complete, whatever had happened.
+  for (const write of [/\.set\(/, /\.update\(/, /\.delete\(\)/, /\.create\(/, /\.add\(\{/, /batch\(/, /commit\(/,
+    /runTransaction/, /dirtyDates/, /bootstrapStatus:/]) {
+    assert.doesNotMatch(script, write, String(write));
+  }
 
-  const server = read('coach/index.js');
-  assert.match(server, /enrollment\.rebaselineFields\(state, E1RM_FORMULA_VERSION, todayKeyIn\(DEFAULT_TZ\)\)/);
-
-  // The script used to save the new version without the floor. The next report
-  // then saw nothing to rebuild and had no floor.
-  const script = read('rebootstrap_coach_analytics.js');
-  const floor = script.indexOf('...rebaseline,');
-  const version = script.indexOf('e1rmFormulaVersion: E1RM_FORMULA_VERSION');
-  assert.ok(floor > 0 && version > floor, 'the floor is written first');
-  assert.match(script, /rebaselineFields\(\s*state, E1RM_FORMULA_VERSION/);
-
-  const zone = (src) => /const DEFAULT_TZ = '([^']+)'/.exec(src)[1];
-  const analytics = (src) => /const ANALYTICS_VERSION = (\d+)/.exec(src)[1];
-  assert.equal(zone(script), zone(server));
-  assert.equal(analytics(script), analytics(server));
+  const server = fs.readFileSync(path.join(__dirname, '..', 'coach/index.js'), 'utf8');
+  const claim = server.slice(server.indexOf('async function claimBootstrap'));
+  assert.ok(claim.indexOf('enrollment.rebaselineFields(') < claim.indexOf('e1rmFormulaVersion: E1RM_FORMULA_VERSION'),
+    'the change is recorded before the new version');
 });

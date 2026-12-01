@@ -1,14 +1,15 @@
 // Client-draft composition shared by report generation, the existing-draft
 // refresh and the copy transaction. Pure module.
 //
-// E1RM rebaseline semantics: when the E1RM formula version changes, the
-// athlete's history is recomputed under the new formula and the state doc
-// records e1rmRebaselinedAtKey (the rebaseline date). E1RM events dated
-// BEFORE that key remain visible in the coach summary (reference), but are
-// never eligible for the client draft — so a formula change alone can never
-// produce a "New E1RM PB" line. A genuine improvement lifted after the
-// rebaseline is dated on/after the key and is listed normally. Rep-target
-// events are formula-independent and unaffected.
+// E1RM formula changes: when the formula changes, the athlete's history is
+// worked out again. An E1RM PB that exists only because of that is marked
+// `formulaOnly` when the report is made (provenance.js). It stays in the coach
+// summary for reference, but is never added to the client draft. A real
+// achievement is listed normally, even one from later the same day. Heaviest
+// weight and rep PBs do not use the formula and are unaffected.
+//
+// `e1rmPraiseFloorKey` is for a change with no record of what came before it.
+// E1RM PBs dated before that key are never listed.
 
 'use strict';
 
@@ -33,6 +34,7 @@ function eligibleEvents({ events, coverageStart, coverageEnd, e1rmPraiseFloorKey
   const repEvents = all.filter((e) => inWindow(e) && e.type === 'repPB');
   const rirMatchEvents = all.filter((e) => inWindow(e) && e.type === 'rirMatchPB');
   const e1rmEvents = all.filter((e) => inWindow(e) && e.type === 'e1rmPB'
+    && !e.formulaOnly
     && (!e1rmPraiseFloorKey || e.dateKey >= e1rmPraiseFloorKey));
   return { maxWeightEvents, repEvents, e1rmEvents, rirMatchEvents };
 }

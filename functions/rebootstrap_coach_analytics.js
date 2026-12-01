@@ -18,16 +18,19 @@
  * wait for the next Monday/Thursday checkpoint — e.g. to retract incorrect PB
  * events from the coach dashboard immediately after shipping an engine fix.
  *
- * It mirrors functions/coach/index.js runBootstrap() step for step and reuses
- * the identical pure engine (analytics_store.bulkRebuild), so it cannot drift
- * from what the backend would have produced on its own:
- *   1. claim   – bootstrapStatus='running' with a fresh bootstrapRunId and,
- *                when the E1RM formula changed, e1rmRebaselinedAtKey. Without
- *                that date, PBs created only by the new formula could be
- *                praised to clients.
- *   2. scan    – every users/{uid}/workouts/{YYYY-MM-DD} doc, ascending
- *   3. rebuild – delete exerciseDays/exercises/events, then bulkRebuild
- *   4. stamp   – bootstrapStatus='complete' + analyticsVersion + formula
+ * --apply runs the server's OWN code (functions/coach/index.js claimBootstrap
+ * and runBootstrap). This script writes nothing itself, so it cannot lose a
+ * workout or weigh-in saved while it runs:
+ *   - The claim is one transaction. When the E1RM formula has changed, that
+ *     transaction also saves every set recorded by then (coach/provenance.js),
+ *     so PBs created only by the new formula are never praised to clients.
+ *   - It never replaces a rebuild that is already running.
+ *   - Anything saved while it runs is recorded, replayed from the current
+ *     workout, and finished before the state becomes 'complete'.
+ *   - Every write checks that this run still owns the rebuild. If a newer run
+ *     replaces it, its remaining writes are refused, it cannot mark anything
+ *     complete, and it changes none of the newer run's analytics.
+ *   - If it fails, the state says so, and the next report rebuilds it.
  *
  * SAFETY
  * ------
@@ -35,29 +38,24 @@
  *   - Nothing under coachCheckIns/** is touched: no report, no draft, no
  *     finalised or copied message, no reportingEnabled toggle, no praise
  *     bookkeeping (praisedWeeks / praisedMilestones).
- *   - Every write is asserted to live under coachAnalytics/{uid}/ before it is
- *     sent; anything else aborts the run.
+ *   - Everything it changes is under coachAnalytics/{uid}/.
  *   - Idempotent: rerunning converges on identical documents, because event
  *     ids and content are deterministic functions of the workout history.
  *   - Only athletes with reportingEnabled === true are considered.
+ *
+ * Exit codes: 0 done   1 at least one athlete was not rebuilt, or it failed
  */
 
 'use strict';
 
-const crypto = require('crypto');
 const admin = require('firebase-admin');
 
 const { bulkRebuild } = require('./coach/analytics_store');
-const { localDateKey } = require('./coach/coverage');
 const { E1RM_FORMULA_VERSION } = require('./coach/e1rm');
-const { rebaselineFields } = require('./coach/enrollment');
+const { analyticsReady, isFormulaRebaseline } = require('./coach/enrollment');
 const { pickBodyweightAsOf, weightEntryOfDoc } = require('./showcase/bodyweight');
 const { makeExerciseTypeResolver } = require('./coach/exercise_types');
 
-// Keep in step with ANALYTICS_VERSION in functions/coach/index.js.
-const ANALYTICS_VERSION = 6;
-// Keep in step with DEFAULT_TZ in functions/coach/index.js.
-const DEFAULT_TZ = 'Pacific/Auckland';
 const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const args = process.argv.slice(2);
@@ -72,8 +70,10 @@ try {
   admin.initializeApp(); // fall back to ADC
 }
 const db = admin.firestore();
+// After initializeApp: the module uses Firestore as soon as it loads.
+const { claimBootstrap, runBootstrap, VERSIONS } = require('./coach')._internals;
 
-/** Store adapter that buffers a wholesale replacement for one athlete. */
+/** Collects a whole rebuild in memory, for the dry run. It writes nothing. */
 function bufferStore(athleteUid, writes) {
   const base = `coachAnalytics/${athleteUid}`;
   const dayDocId = (exerciseId, dateKey) => `${exerciseId}_${dateKey}`;
@@ -123,34 +123,20 @@ async function idsIn(collectionPath) {
   return snap.docs.map((d) => d.id);
 }
 
-async function commitAll(ops) {
-  const CHUNK = 400;
-  for (let i = 0; i < ops.length; i += CHUNK) {
-    const batch = db.batch();
-    for (const op of ops.slice(i, i + CHUNK)) {
-      const ref = db.doc(op.path);
-      if (op.delete) batch.delete(ref);
-      else batch.set(ref, op.data);
-    }
-    // eslint-disable-next-line no-await-in-loop
-    await batch.commit();
-  }
-  return ops.length;
-}
-
+/** Returns false when this athlete should have been rebuilt, but was not. */
 async function rebootstrapAthlete(athleteUid) {
   console.log(`\n${'='.repeat(70)}\n${athleteUid}\n${'='.repeat(70)}`);
 
   const stateRef = db.collection('coachAnalytics').doc(athleteUid);
   const stateSnap = await stateRef.get();
-  if (!stateSnap.exists) { console.log('  no analytics state — skipping'); return; }
+  if (!stateSnap.exists) { console.log('  no analytics state — skipping'); return true; }
   const state = stateSnap.data() || {};
   const enabledBy = state.enabledBy || {};
   console.log(`  before: analyticsVersion=${state.analyticsVersion}`
     + ` status=${state.bootstrapStatus} enabledBy=${Object.keys(enabledBy).join(',') || '(none)'}`);
   if (Object.keys(enabledBy).length === 0) {
     console.log('  reporting not enabled by any coach — skipping');
-    return;
+    return true;
   }
 
   // 1) Chronological scan of the RAW workout documents (read-only).
@@ -188,44 +174,36 @@ async function rebootstrapAthlete(athleteUid) {
   const staleEvents = deletes.filter((w) => w.path.includes('/events/')).length;
   console.log(`  rebuild: ${streams} streams, ${newEvents} events`);
   console.log(`  obsolete to delete: ${deletes.length} (${staleEvents} events)`);
-  const rebaseline = rebaselineFields(
-    state, E1RM_FORMULA_VERSION, localDateKey(new Date(), DEFAULT_TZ));
-  console.log(`  E1RM praise floor: ${rebaseline.e1rmRebaselinedAtKey
-    ? `${rebaseline.e1rmRebaselinedAtKey} (the formula changed)` : 'unchanged'}`);
+  console.log(`  E1RM formula: ${isFormulaRebaseline(state, E1RM_FORMULA_VERSION)
+    ? `will change from ${state.e1rmFormulaVersion} to ${E1RM_FORMULA_VERSION}` : 'no change'}`);
 
-  // Hard safety rail: never write outside this athlete's analytics subtree.
-  const stray = [...writes, ...deletes]
-    .map((w) => w.path)
-    .filter((p) => !p.startsWith(`coachAnalytics/${athleteUid}/`));
-  if (stray.length) throw new Error(`aborting: writes outside subtree: ${stray.slice(0, 3)}`);
+  if (!APPLY) { console.log('  DRY RUN — nothing written (pass --apply to write)'); return true; }
 
-  if (!APPLY) { console.log('  DRY RUN — nothing written (pass --apply)'); return; }
-
-  // 3) Claim → replace → stamp complete, mirroring runBootstrap's ordering.
-  const runId = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
-  await stateRef.set({
-    bootstrapStatus: 'running',
-    bootstrapRunId: runId,
-    bootstrapAtMs: Date.now(),
-    dirtyDates: [],
-    ...rebaseline,
-  }, { merge: true });
-
-  await commitAll(deletes);
-  await commitAll(writes);
-
-  await stateRef.set({
-    bootstrapStatus: 'complete',
-    analyticsVersion: ANALYTICS_VERSION,
-    e1rmFormulaVersion: E1RM_FORMULA_VERSION,
-    dirtyDates: [],
-  }, { merge: true });
-  console.log(`  DONE runId=${runId} analyticsVersion=${ANALYTICS_VERSION}`);
+  // 3) The server's own claim and rebuild. maintenanceWasOff rebuilds analytics
+  // that are already complete. A rebuild that is still running is left alone.
+  const runId = await claimBootstrap(athleteUid, { maintenanceWasOff: true });
+  if (!runId) {
+    console.log('  NOT REBUILT: another rebuild is running. Try again in 15 minutes.');
+    return false;
+  }
+  await runBootstrap(athleteUid, runId);
+  const after = (await stateRef.get()).data() || {};
+  if (analyticsReady(after, VERSIONS) && after.bootstrapRunId === runId) {
+    console.log(`  DONE runId=${runId} analyticsVersion=${VERSIONS.analyticsVersion}`);
+    return true;
+  }
+  console.log(`  NOT FINISHED by this run: the status is ${after.bootstrapStatus}. A newer rebuild`
+    + ' replaced it. Run this again to check.');
+  return false;
 }
 
 (async () => {
   console.log(APPLY ? '*** APPLY MODE ***' : '*** DRY RUN (pass --apply to write) ***');
-  if (ONLY_UID) { await rebootstrapAthlete(ONLY_UID); console.log('\ndone.'); return; }
+  if (ONLY_UID) {
+    const ok = await rebootstrapAthlete(ONLY_UID);
+    console.log('\ndone.');
+    process.exit(ok ? 0 : 1);
+  }
 
   const targets = new Set();
   const coaches = await db.collection('coachCheckIns').get();
@@ -235,6 +213,15 @@ async function rebootstrapAthlete(athleteUid) {
     athletes.docs.forEach((a) => targets.add(a.id));
   }
   console.log(`reporting-enabled athletes: ${targets.size}`);
-  for (const uid of targets) await rebootstrapAthlete(uid);
-  console.log('\ndone.');
+  let notRebuilt = 0;
+  for (const uid of targets) {
+    try {
+      if (!(await rebootstrapAthlete(uid))) notRebuilt += 1;
+    } catch (err) {
+      notRebuilt += 1;
+      console.error(`  FAILED: ${err && err.message}. The next report will rebuild it.`);
+    }
+  }
+  console.log(`\ndone.${notRebuilt ? ` ${notRebuilt} NOT rebuilt: see above.` : ''}`);
+  process.exit(notRebuilt ? 1 : 0);
 })().catch((e) => { console.error('FAILED:', e); process.exit(1); });
