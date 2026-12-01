@@ -9,6 +9,18 @@
 //
 // Both work in every release, whatever its role, and on every board.
 //
+// ── Cleaning up ─────────────────────────────────────────────────────────────
+// Removing the entries is one transaction. Their medals, and the published
+// snapshots that still name the athlete, are cleaned up after it, and that can
+// stop part-way. A retry would find no entries, so it could not tell which
+// boards are left. So the removal also saves them, in the SAME transaction:
+//
+//   leaderboardWithdrawals/{uid} = { uid, periods, token }       (server only)
+//
+// Each new removal adds to the list. firestore_store.js finishWithdrawal()
+// deletes it only when everything is done. `token` changes with every removal,
+// so finishing one can never delete what a later one still needs.
+//
 // ── Opting back in ──────────────────────────────────────────────────────────
 // A live board is rebuilt from the athlete's training. A closed month cannot
 // be: its formula may be gone, and their training may have changed. So opting
@@ -25,9 +37,13 @@
 
 'use strict';
 
+const { randomUUID } = require('node:crypto');
+
 const admin = require('firebase-admin');
 
 const ageFs = require('./age_firestore');
+const medalsFs = require('./medals_firestore');
+const { medalSnapshotNames } = require('./medals');
 const { isMonthPeriod } = require('./reducer');
 const {
   isLeaderboardEligibleUid,
@@ -49,6 +65,13 @@ function userRef(uid) {
 function savedRef(uid) {
   return userRef(uid).collection('showcase').doc('archivedEntries');
 }
+/** What is left to clean up after [uid] was removed. See "Cleaning up". */
+function pendingRef(uid) {
+  return pendingCol().doc(uid);
+}
+function pendingCol() {
+  return db().collection('leaderboardWithdrawals');
+}
 function entryRef(periodKey, uid) {
   return boardRef(periodKey).collection('entries').doc(uid);
 }
@@ -66,8 +89,9 @@ async function listBoards() {
 }
 
 /**
- * Removes [uid]'s entries, age entries and silver from every board, and
- * deletes [alsoDelete], in ONE transaction.
+ * Removes [uid]'s entries, age entries and silver from every board, deletes
+ * [alsoDelete], and saves which boards are left to clean up, in ONE
+ * transaction.
  *
  * It reads the athlete's choice again in that transaction and returns null,
  * changing nothing, if it no longer applies: they are visible again or, with
@@ -78,8 +102,15 @@ async function listBoards() {
 async function removeFromBoards(uid, { nowMs, deleted, alsoDelete }) {
   const { boards, ageBoards } = await listBoards();
   const currentMonth = currentMonthKey(nowMs);
+  // Medals can still name someone whose entry has already gone. Nothing can
+  // add them to more medals without an entry, which is read below.
+  const medals = boards.length
+    ? await db().getAll(...boards.map((p) => medalsFs.medalsRef(p)))
+    : [];
+  const named = boards.filter((p, i) => medals[i].exists && medalSnapshotNames(medals[i].data(), uid));
   return db().runTransaction(async (tx) => {
-    const [userSnap, savedSnap] = await tx.getAll(userRef(uid), savedRef(uid));
+    const [userSnap, savedSnap, pendingSnap] =
+      await tx.getAll(userRef(uid), savedRef(uid), pendingRef(uid));
     const applies = deleted
       ? !userSnap.exists
       : !isLeaderboardEligibleUid(uid) || !isLeaderboardVisible(data(userSnap));
@@ -113,6 +144,17 @@ async function removeFromBoards(uid, { nowMs, deleted, alsoDelete }) {
         { silverUids: admin.firestore.FieldValue.arrayRemove(uid) }, { merge: true });
     }
     for (const ref of alsoDelete || []) tx.delete(ref);
+    const before = (data(pendingSnap) || {}).periods;
+    // A damaged list cannot say what was left, so every board is cleaned.
+    const left = pendingSnap.exists && !Array.isArray(before) ? [...boards, ...ageBoards] : before || [];
+    tx.set(pendingRef(uid), {
+      uid,
+      periods: [...new Set([
+        ...left, ...entries.keys(), ...ages.keys(), ...silver, ...named,
+      ])].filter(isBoardPeriod).sort(),
+      token: randomUUID(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
     if (deleted) tx.delete(savedRef(uid));
     else if (save) {
       tx.set(savedRef(uid), {
@@ -162,4 +204,6 @@ async function restoreArchivedEntries(uid) {
   });
 }
 
-module.exports = { savedRef, listBoards, removeFromBoards, restoreArchivedEntries };
+module.exports = {
+  savedRef, pendingRef, pendingCol, listBoards, removeFromBoards, restoreArchivedEntries,
+};

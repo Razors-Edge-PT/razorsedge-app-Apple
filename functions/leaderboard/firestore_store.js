@@ -86,6 +86,7 @@ const archive = require('./archive');
 const { isBuilt, applyRequest, refreshAllTime } = require('./store');
 const { runReconciliation, requestsOfItem, mergeQueueItem } = require('./reconcile');
 const medalsFs = require('./medals_firestore');
+const { medalSnapshotNames } = require('./medals');
 const ageFs = require('./age_firestore');
 const {
   isLeaderboardEligibleUid,
@@ -556,14 +557,6 @@ const leaderboardOnPublicProfileWrite = onDocumentWritten(
   },
 );
 
-/** True when a leaderboardMedals snapshot awards [uid] in any category. */
-function medalSnapshotNames(snapshot, uid) {
-  const categories = snapshot && snapshot.categories;
-  if (!categories || typeof categories !== 'object') return false;
-  return Object.values(categories).some((winners) =>
-    Array.isArray(winners) && winners.some((w) => w && w.uid === uid));
-}
-
 /**
  * Withdraws every PUBLIC projection of [uid] — idempotent, bounded by the
  * number of boards (one per month plus all time). In one transaction
@@ -571,10 +564,8 @@ function medalSnapshotNames(snapshot, uid) {
  *   * raw entries on every month, open or closed, and all time;
  *   * age entries on every board, and the athlete's silver flags;
  *   * the queued recalculation;
- * then refreshes the medals of each board the athlete was on (so the next
- * athletes move up), deletes the leftover snapshots of those completed months,
- * and republishes the live website and sex-filtered snapshots at once rather
- * than at the next hourly run.
+ * then finishWithdrawal() cleans up everything that was made from them. If
+ * that stops part-way, a retry continues, even with nothing left to remove.
  *
  * Never touches rePointDays, the showcase records, workouts or anything else
  * private — so a recalculation that was still queued, which those depend on,
@@ -582,8 +573,11 @@ function medalSnapshotNames(snapshot, uid) {
  * With [options.deleted] the account is gone: no copy is kept and there is
  * nothing to rebuild.
  *
- * Returns null, changing nothing, if the athlete is visible again (or the
- * deleted account exists).
+ * Removes nothing and returns null if the athlete is visible again (or the
+ * deleted account exists). It still finishes any earlier clean-up.
+ *
+ * Two options are for tests only: skipPublish stops before publishing, so the
+ * clean-up stays unfinished, and beforeStep runs before each clean-up step.
  */
 async function withdrawUser(uid, nowMs, options) {
   const opts = options || {};
@@ -596,28 +590,92 @@ async function withdrawUser(uid, nowMs, options) {
     deleted: !!opts.deleted,
     alsoDelete: [queueRef(uid)],
   });
+  const finished = await finishWithdrawal(uid, { ...opts, nowMs });
   if (!removed) return null;
-
-  // Medals are re-derived from the remaining entries; a podium that named the
-  // athlete is reallocated even if the entry was already gone.
-  const { boards } = removed;
-  const medalSnaps = boards.length
-    ? await db().getAll(...boards.map((p) => medalsFs.medalsRef(p)))
-    : [];
-  const medalBoards = boards.filter((p, i) => removed.entries.includes(p) ||
-    (medalSnaps[i].exists && medalSnapshotNames(medalSnaps[i].data(), uid)));
-  const failures = await refreshMedalBoards(medalBoards, 'withdraw');
-  const listed = [...new Set([...removed.entries, ...removed.ageEntries])];
-  await ageFs.deleteSnapshots(listed.filter((p) => isMonthPeriod(p) && p < currentPeriodKey(at)));
-  // Read the clock again: a new month may have started since [at].
-  if (!opts.skipPublish) await ageFs.publishAll(nowMs || Date.now());
-  if (failures.length) throw new Error(`medal refresh failed: ${failures.join(', ')}`);
   return {
     entries: removed.entries,
     ageEntries: removed.ageEntries,
     silver: removed.silver,
-    medals: medalBoards,
+    medals: finished.medals,
   };
+}
+
+/**
+ * Cleans up after [uid]'s removal, as saved by archive.js:
+ *   * refreshes the medals of each board they were on, so others move up;
+ *   * deletes the leftover snapshots of each of those months that is over;
+ *   * publishes the live website and app snapshots at once, instead of waiting
+ *     for the next hourly run.
+ *
+ * The saved list is deleted only when every step has worked. Otherwise this
+ * throws once it has tried them all, and the list is kept for a retry: the
+ * trigger's, the hourly job's or the nightly job's. Every step works from the
+ * current entries, so it is safe to repeat, even if the athlete is back. It
+ * scores nothing, so a replaced release may run it too.
+ *
+ * Returns { medals: [the boards whose medals were refreshed] }.
+ */
+async function finishWithdrawal(uid, options) {
+  const { nowMs, skipPublish, beforeStep } = options || {};
+  const snap = await archive.pendingRef(uid).get();
+  if (!snap.exists) return { medals: [] };
+  const { periods, token } = snap.data();
+  // A damaged list cannot say what was left, so every board is cleaned.
+  const boards = Array.isArray(periods)
+    ? periods.filter(isBoardPeriod)
+    : (await archive.listBoards()).boards;
+
+  const failures = [];
+  const step = async (name, fn) => {
+    try {
+      if (beforeStep) await beforeStep(name);
+      await fn();
+      return true;
+    } catch (err) {
+      failures.push(`${name}: ${(err && err.message) || err}`);
+      return false;
+    }
+  };
+  const medals = [];
+  for (const p of boards) {
+    if (await step(`medals ${p}`, () => medalsFs.refreshMedals(p))) medals.push(p);
+    else await medalsFs.markMedalBoardDirty(p, 'withdraw');
+    // Read the clock each time: a month may have ended since the removal.
+    if (phaseOf(p, nowMs) !== Phase.LIVE) {
+      await step(`snapshots ${p}`, () => ageFs.deleteSnapshots([p]));
+    }
+  }
+  if (!skipPublish) await step('publish', () => ageFs.publishAll(nowMs || Date.now()));
+  if (failures.length) throw new Error(`withdrawal not finished: ${failures.join('; ')}`);
+  if (!skipPublish) {
+    await db().runTransaction(async (tx) => {
+      const now = await tx.get(archive.pendingRef(uid));
+      if (now.exists && now.get('token') === token) tx.delete(now.ref);
+    });
+  }
+  return { medals };
+}
+
+/**
+ * Finishes up to [limit] withdrawals that were left part-way. Failures are
+ * logged and stay saved. They go to the back, so they never hold up others.
+ */
+async function finishPendingWithdrawals(limit, nowMs) {
+  const q = await archive.pendingCol().orderBy('updatedAt').limit(limit).get();
+  const out = { finished: 0, failed: 0 };
+  for (const doc of q.docs) {
+    try {
+      await finishWithdrawal(doc.id, { nowMs });
+      out.finished += 1;
+    } catch (err) {
+      out.failed += 1;
+      logger.error('a withdrawal could not be finished', { error: err });
+      // Only if nothing has changed it since. The token and list stay the same.
+      await doc.ref.update({ updatedAt: serverTime() }, { lastUpdateTime: doc.updateTime })
+        .catch(() => {});
+    }
+  }
+  return out;
 }
 
 /** Refreshes each board's medals. One that fails is left for the daily job. */
@@ -661,6 +719,9 @@ async function handleVisibilityWrite(uid, before, after, nowMs) {
   await showcaseFs.requestRebuildFor(uid, { mode: 'leaderboard', reason: 'visible' });
   await refreshMedalBoards(await archive.restoreArchivedEntries(uid), 'restore');
   logger.info('leaderboard visibility: rebuild requested', { uid });
+  // An earlier removal may have stopped part-way. Its old snapshots still show
+  // a ranking that is no longer right.
+  await finishWithdrawal(uid, { nowMs });
   return 'rebuild';
 }
 
@@ -857,10 +918,15 @@ function reconcileDeps(nowMs) {
  * been attempted, rethrown so the scheduler's retry re-runs both (each is
  * idempotent). [deps] is injected by tests.
  *
- * A superseded release must leave all of this to the current one.
+ * A superseded release must leave all of this to the current one, except for
+ * unfinished withdrawals, which any release can finish.
  */
 async function runDailyLeaderboardMaintenance(nowMs, deps) {
-  if (!deps) await assertNotSuperseded();
+  if (!deps) {
+    // Privacy comes first, and never depends on which release this is.
+    await finishPendingWithdrawals(50, nowMs);
+    await assertNotSuperseded();
+  }
   const d = deps || {
     settling: unsettledWork,
     raw: (at) => runReconciliation(reconcileDeps(at)),
@@ -931,6 +997,10 @@ const leaderboardReconcileDaily = onSchedule(
   },
 );
 
+// The hourly publisher also finishes withdrawals (age_firestore.js).
+ageFs.hourly.finishWithdrawals = () =>
+  module.exports.finishPendingWithdrawals(5, Date.now());
+
 module.exports = {
   QUEUE_COLLECTION,
   MONTHLY_COLLECTION,
@@ -949,6 +1019,8 @@ module.exports = {
   leaderboardReconcileDaily,
   runDailyLeaderboardMaintenance,
   unsettledWork,
+  finishWithdrawal,
+  finishPendingWithdrawals,
   handlePublicProfileWrite,
   leaderboardStore,
   applyRequestForUser,

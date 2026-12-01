@@ -78,6 +78,21 @@ An approval also refuses while a month is settling, because that month is still 
 
 A month that ended while someone was hidden never included them.
 
+### Cleaning up after someone leaves
+Removing someone's entries is one transaction. Their medals, and the published snapshots that still name them, are cleaned up after it, and that can stop part-way. By then their entries have gone, so a retry could not tell which boards are left. So **the same transaction also saves them:**
+
+```
+leaderboardWithdrawals/{uid}   { uid, periods, token, updatedAt }
+```
+
+Only the server can read or write it. Everything else is denied by the existing rules.
+
+- **It is deleted only when every step has worked,** and only if its `token` is still the same. Each removal sets a new token and adds to the list, so finishing one can never drop what a later one needs.
+- **If a step fails, the others still run.** The record stays, so the trigger's retry, the hourly publisher or the nightly job can finish it. One that keeps failing goes to the back, so it never holds up anyone else. A damaged list means every board is cleaned.
+- **Any release can finish it,** whatever its role, because it only works from the current entries and never scores. The nightly job does this before it checks whether its release has been replaced. The hourly job publishes **first**, because it has only 15 seconds.
+- **If someone returns first,** their results are restored, and the clean-up still finishes, because the old snapshots show a ranking that is no longer right.
+- **A slow publisher can't bring anyone back.** Deleting a finished month's snapshots also counts as its last publish, so anything read earlier is superseded. A publisher also starts again if an account it would show has been deleted since its read. A deleted account has no privacy choice left to check.
+
 ## 4. One formula per total
 
 A monthly total is published only when **every** day score in it is on this release's formula. Otherwise its transaction writes nothing, and a full rebuild is requested. This can happen while two releases run side by side. All Time checks its source in the same way.
@@ -94,7 +109,8 @@ The marker decides a board's formula, not its entries. So one late entry from an
 | Names and photos | Live boards only, and never scores |
 | Age trigger and nightly age job | Live and settling months, and All Time. On a closed month, they can only remove. |
 | Medals | Worked out only from the entries. A board this release cannot score keeps its formula. A closed month that had no medals never gains any. |
-| Nightly job | Does nothing if its release has been replaced. Opens only boards the active release may open. |
+| Nightly job | Finishes any clean-up that was left part-way. Then it does nothing more if its release has been replaced. Opens only boards the active release may open. |
+| Cleaning up after a removal (the trigger, and the hourly and nightly jobs) | Always allowed. Works only from the current entries, and never scores. See above. |
 | Publishers | Copy stored entries and never score. They have their own fence (`age_firestore.js`). |
 | Cut-over (`cutover.js`) | Every step checks the authority, in the same transaction as its write |
 | Archive copy and repair (`archive_baseline.js`) | The copy reads everything **twice**, and starts again if anything changed. The repair works on any closed month in the file. It refuses a replaced release, and a board that was switched after the copy was made. |
@@ -128,6 +144,7 @@ The only scoring differences between P and G are the curve and its two version n
 | Phases, roles, board ownership, interrupted switches and handing over | `functions/test/leaderboard_lifecycle.test.js` |
 | The rules with real writes, across several month ends | `functions/test-emulator/leaderboard_lifecycle.spec.js` |
 | **The real 1.7.61, P and G running together,** with every board checked after each step | `functions/test-emulator/leaderboard_mixed_release.spec.js` (needs the full git history) |
+| Cleaning up after someone leaves, stopped at every step, and slow publishers | `functions/test-emulator/leaderboard_withdrawal.spec.js` |
 | Switching, recovery and publishing | `leaderboard_formula_cutover.spec.js`, `leaderboard_recovery.spec.js` and `leaderboard_publish.spec.js`, in the same folder |
 
-These run on the emulator. **They do not replace the V03 rehearsal.**
+These run on the emulator. **They do not replace the V03 rehearsal.** They also can't prove that a publisher reads one consistent moment, because the emulator's read-only transactions can mix versions. Only the [managed Firestore rehearsal](MANAGED_REHEARSAL.md) can, and it has not been run.

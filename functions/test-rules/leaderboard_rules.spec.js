@@ -254,6 +254,33 @@ test('only the server can read or write a formula approval', async () => {
   }
 });
 
+test('only the server can read or write which release is in charge', async () => {
+  const path = 'leaderboardActivation/authority';
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(path).set({ generation: 1, formulaVersion: 'lb2-agg2-re5-e1rm2' });
+  });
+  for (const db of [as(OWNER), as(SUPER), anon()]) {
+    await assertFails(db.doc(path).get());
+    await assertFails(db.doc(path).set({ generation: 2 }, { merge: true }));
+    await assertFails(db.doc(path).update({ generation: 2 }));
+    await assertFails(db.doc(path).delete());
+  }
+});
+
+test('only the server can read or write an unfinished withdrawal, even its own athlete', async () => {
+  const path = `leaderboardWithdrawals/${OWNER}`;
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(path).set({ uid: OWNER, periods: ['2026-10'], token: 't' });
+  });
+  for (const db of [as(OWNER), as(OTHER), as(SUPER), anon()]) {
+    await assertFails(db.doc(path).get());
+    await assertFails(db.collection('leaderboardWithdrawals').get());
+    await assertFails(db.doc(path).set({ periods: [] }, { merge: true }));
+    await assertFails(db.doc(`leaderboardWithdrawals/${OTHER}`).set({ uid: OTHER, periods: [] }));
+    await assertFails(db.doc(path).delete());
+  }
+});
+
 test('only the server can read or write which snapshots were published', async () => {
   await env.withSecurityRulesDisabled(async (ctx) => {
     await ctx.firestore().doc('leaderboardPublication/2026-12').set({ periodKey: '2026-12' });

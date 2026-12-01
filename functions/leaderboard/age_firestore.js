@@ -384,8 +384,9 @@ async function runDailyAgeMaintenance(nowMs) {
 //      * If a newer read has already been published, it writes nothing. A slow
 //        publisher can never put back an older ranking.
 //      * If the board's formula, its medals, its silver, or the choice of
-//        anyone it would show has changed since the read, it starts again. A
-//        withdrawn athlete or an old formula can never reappear.
+//        anyone it would show has changed since the read, or one of their
+//        accounts has been deleted, it starts again. A withdrawn athlete or
+//        an old formula can never reappear.
 // leaderboardPublication/{periodKey}.readTime is the moment last published.
 
 const MAX_PUBLISH_ATTEMPTS = 5;
@@ -470,6 +471,8 @@ async function readBoardSources(tx, periodKey) {
     sexes,
     groups,
     shownUids,
+    // Who still had an account. A deleted one has no choice left to read.
+    shownAccounts: new Set(shownUids.filter(uid => users.get(uid))),
     profiles: await readFields(tx, 'users_public', shownUids, ['username']),
     counts: {
       rankedCount: adjusted.length,
@@ -542,7 +545,9 @@ async function commitSnapshots(src, snapshots) {
       return { outcome: 'changed', changed: new Set() };
     }
     const users = await readFields(tx, 'users', src.shownUids, [LEADERBOARD_VISIBLE_FIELD]);
-    if (src.shownUids.some(uid => !isLeaderboardVisible(users.get(uid)))) {
+    const left = (uid) => !isLeaderboardVisible(users.get(uid)) ||
+      (src.shownAccounts.has(uid) && !users.get(uid));
+    if (src.shownUids.some(left)) {
       return { outcome: 'changed', changed: new Set() };
     }
     const stored = await tx.getAll(...snapshots.map(s => s.ref));
@@ -614,11 +619,15 @@ async function checkPublished(periodKey, nowMs) {
 }
 
 /**
- * Deletes the leftover snapshots of [periodKeys], which must be completed
- * months. Nothing reads them once a month is over (the app and website refuse
- * them after 150 minutes), but they still name the athletes who were in the
- * top 20. Called when someone leaves those months. The results themselves are
- * in the entries, which this does not touch.
+ * Deletes the leftover snapshots of [periodKeys], which must be months that
+ * are over. Nothing reads them then (the app and website refuse them after 150
+ * minutes), but they still name the athletes who were in the top 20. Called
+ * when someone leaves those months. The results themselves are in the entries,
+ * which this does not touch.
+ *
+ * Nothing publishes such a month again, so a publisher that is still running
+ * from before could put them back for good. The same commit therefore counts
+ * as the last publish, and anything read before it is superseded.
  */
 async function deleteSnapshots(periodKeys) {
   for (const periodKey of periodKeys) {
@@ -630,6 +639,7 @@ async function deleteSnapshots(periodKeys) {
       batch.delete(db().collection('leaderboards').doc(`${periodKey}_${sex}`));
       batch.delete(db().collection(AGE_COLLECTION).doc(`${periodKey}_${sex}`));
     }
+    batch.set(publicationRef(periodKey), { periodKey, readTime: serverTime(), deletedAt: serverTime() });
     await batch.commit();
   }
 }
@@ -655,12 +665,33 @@ async function publishAll(nowMs, options) {
   return out;
 }
 
+/**
+ * What the hourly job does after publishing. firestore_store.js sets it. That
+ * module loads this one, so this one must never load it. index.js loads both.
+ */
+const hourly = { finishWithdrawals: null };
+
 const leaderboardPublicPublisher = onSchedule(
   { schedule: '0 * * * *', timeZone: TZ, retryCount: 0, timeoutSeconds: 15,
     minInstances: 0, maxInstances: 1, memory: '256MiB', cpu: 'gcf_gen1', concurrency: 1 },
   async () => {
-    const res = await publishAll(Date.now());
-    logger.debug('leaderboard public snapshots', { res });
+    // Publish first. This function has only 15 seconds, and the clean-up below
+    // must never use them up.
+    let failure = null;
+    try {
+      const res = await publishAll(Date.now());
+      logger.debug('leaderboard public snapshots', { res });
+    } catch (err) {
+      failure = err;
+    }
+    // Someone's removal may have stopped part-way. Finish it within the hour.
+    try {
+      if (!hourly.finishWithdrawals) throw new Error('the hourly clean-up is not connected');
+      await hourly.finishWithdrawals();
+    } catch (err) {
+      logger.error('unfinished withdrawals could not be checked', { error: err });
+    }
+    if (failure) throw failure;
   },
 );
 
@@ -751,6 +782,7 @@ module.exports = {
   handlePublicRequest,
   leaderboardAgeOnEntryWrite,
   runDailyAgeMaintenance,
+  hourly,
   leaderboardPublicPublisher,
   publicLeaderboard,
   liveBoards,
