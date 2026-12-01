@@ -323,7 +323,8 @@ class Wes2HintServiceImpl implements Wes2HintService {
     // Effective reps/RIR used to compute a default weight hint.
     // Constraint wins over plan, plan wins over hard fallback.
     final repsForWeight = constrainedReps ?? (planReps > 0 ? planReps : 8);
-    final rirForWeight = constrainedRir ?? (planRir > 0 ? planRir : 2.0);
+    // planRir is 1 when nothing is planned, so 0 is a planned 0.
+    final rirForWeight = constrainedRir ?? planRir;
 
     // BB3-implied target E1RM: weight+reps locked (plus RIR when also locked).
     // Bodyweight-aware; used as priority target over history when BB3 has
@@ -512,8 +513,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
 
     if (rirHint == null &&
         set.rir.actualValue == null &&
-        !_isBb3Locked(set.rir) &&
-        planRir > 0) {
+        !_isBb3Locked(set.rir)) {
       rirHint = planRir;
     }
 
@@ -772,7 +772,8 @@ class Wes2HintServiceImpl implements Wes2HintService {
   /// Previous set resolved values drive the target E1RM:
   ///   targetE1RM = clamp(prevE1RM − gatedDrop, 1.0, 9999.0)
   ///
-  /// RIR priority: actual > BB3 explicit hint > rirPlan set-specific > 0.0 fallback.
+  /// RIR priority: actual > BB3 explicit hint > rirPlan set-specific (1 when
+  /// none is planned; a planned 0 is 0).
   /// Fields with BB3 locks or actuals are left untouched via _mergeDouble/_mergeInt.
   Wes2SetState _computeSetNHints({
     E1rmFormula formula = E1rmFormula.goodlift,
@@ -882,7 +883,7 @@ class Wes2HintServiceImpl implements Wes2HintService {
           exerciseId: row.exerciseId);
     }
 
-    // RIR precedence: actual > BB3 explicit > rirPlan > 0.0 fallback.
+    // RIR precedence: actual > BB3 explicit > rirPlan (1 when none is planned).
     final constrainedRir = _constraintRir(set);
     final planRir = BB3PlannedExerciseService.getRirFromPlan(
       exSettings: exSettings,
@@ -900,9 +901,8 @@ class Wes2HintServiceImpl implements Wes2HintService {
     final bool isExtraSet = setIdx >= planCount;
     final double? inheritedRir =
         isExtraSet ? (prevSet.rir.actualValue ?? prevSet.rir.hintValue) : null;
-    final double? effectivePlanRir =
-        inheritedRir ?? (planRir > 0 ? planRir : null);
-    final thisRir = constrainedRir ?? effectivePlanRir ?? 0.0;
+    final double effectivePlanRir = inheritedRir ?? planRir;
+    final thisRir = constrainedRir ?? effectivePlanRir;
     // Emit RIR hint only when neither actual nor BB3 holds the field.
     final rirHint = constrainedRir == null ? effectivePlanRir : null;
 

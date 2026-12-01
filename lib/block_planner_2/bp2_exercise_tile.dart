@@ -217,7 +217,8 @@ class Bp2ExerciseSettingsPanel extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 10),
-        ExerciseFormulaField(uid: controller.uid, exerciseId: id),
+        ExerciseFormulaField(
+            uid: controller.uid, exerciseId: id, exerciseName: exercise.name),
       ],
     );
   }

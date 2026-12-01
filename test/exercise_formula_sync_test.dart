@@ -1,0 +1,370 @@
+// A formula change the server refuses after its screen has moved on. The app
+// must say so once, to whoever made it, even after a restart.
+
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:localtest222/e1rm.dart';
+import 'package:localtest222/exercise_formula_preferences.dart';
+import 'package:localtest222/exercise_formula_sync_scope.dart';
+
+class _Log extends FormulaChangeLog {
+  _Log([this.json]);
+  String? json;
+  bool broken = false;
+
+  @override
+  Future<String?> read() async {
+    if (broken) throw StateError('storage');
+    return json;
+  }
+
+  @override
+  Future<void> write(String? json) async {
+    if (broken) throw StateError('storage');
+    this.json = json;
+  }
+}
+
+FirebaseException _denied() =>
+    FirebaseException(plugin: 'cloud_firestore', code: 'permission-denied');
+
+Map<String, dynamic> _doc(String id, String formula) => <String, dynamic>{
+      'byId': <String, dynamic>{id: formula}
+    };
+
+void main() {
+  late Map<String, StreamController<FormulaSnapshot>> results;
+  late List<Completer<void>> writes;
+  late String? signedIn;
+
+  setUp(() {
+    results = <String, StreamController<FormulaSnapshot>>{};
+    writes = <Completer<void>>[];
+    signedIn = 'amy';
+  });
+
+  ExerciseFormulaPreferences start(_Log log) {
+    final ExerciseFormulaPreferences prefs = ExerciseFormulaPreferences(
+      snapshots: (String uid) =>
+          (results[uid] = StreamController<FormulaSnapshot>()).stream,
+      writer: (_, __) {
+        writes.add(Completer<void>());
+        return writes.last.future;
+      },
+      actor: () => signedIn,
+      changeLog: log,
+      saveWait: const Duration(milliseconds: 20),
+    );
+    ExerciseFormulaPreferences.shared = prefs;
+    addTearDown(() {
+      ExerciseFormulaPreferences.shared = ExerciseFormulaPreferences();
+      prefs.dispose();
+    });
+    return prefs;
+  }
+
+  Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 5));
+
+  test('a change is queued only once its save has stopped waiting', () async {
+    final _Log log = _Log();
+    final ExerciseFormulaPreferences prefs = start(log);
+    final Future<FormulaSave> save =
+        prefs.save('amy', 'Bench', E1rmFormula.epley, exerciseName: 'Bench');
+    expect(prefs.isQueued('amy', 'bench'), isFalse, reason: 'on its way');
+    expect(await save, FormulaSave.queued);
+    expect(prefs.isQueued('amy', 'BENCH'), isTrue);
+    expect(prefs.isQueued('amy', 'squat'), isFalse);
+    expect(prefs.isQueued('bea', 'bench'), isFalse);
+    await settle();
+    expect(jsonDecode(log.json!)['waiting'], hasLength(1));
+
+    writes.single.complete();
+    await settle();
+    expect(prefs.isQueued('amy', 'bench'), isFalse);
+    expect(prefs.takeRefusal(), isNull);
+    expect(log.json, isNull, reason: 'nothing is left behind');
+
+    writes.clear();
+    final Future<FormulaSave> quick =
+        prefs.save('amy', 'bench', E1rmFormula.wathen);
+    writes.single.complete();
+    expect(await quick, FormulaSave.saved);
+  });
+
+  test('a late refusal is reported once, and only to whoever made the change',
+      () async {
+    final ExerciseFormulaPreferences prefs = start(_Log());
+    signedIn = 'coach';
+    expect(
+        await prefs.save('amy', 'bench', E1rmFormula.epley,
+            exerciseName: 'Bench Press'),
+        FormulaSave.queued);
+    writes.single.completeError(_denied());
+    await settle();
+
+    signedIn = 'amy';
+    expect(prefs.takeRefusal(), isNull, reason: 'someone else is signed in');
+    signedIn = 'coach';
+    final FormulaChange refused = prefs.takeRefusal()!;
+    expect(refused.uid, 'amy');
+    expect(refused.formula, E1rmFormula.epley);
+    expect(
+        refused.refusalMessage,
+        "Your change to an athlete's E1RM formula for Bench Press was not "
+        'saved. You may no longer have access to that athlete.');
+    expect(prefs.takeRefusal(), isNull);
+  });
+
+  test('a refusal the caller was told about is not reported again', () async {
+    final ExerciseFormulaPreferences prefs = start(_Log());
+    final Future<FormulaSave> save =
+        prefs.save('amy', 'bench', E1rmFormula.epley);
+    writes.single.completeError(_denied());
+    await expectLater(save, throwsA(isA<FirebaseException>()));
+    expect(prefs.takeRefusal(), isNull);
+    expect(prefs.isQueued('amy', 'bench'), isFalse);
+  });
+
+  test('only the newest change to an exercise counts', () async {
+    final ExerciseFormulaPreferences prefs = start(_Log());
+    await prefs.save('amy', 'bench', E1rmFormula.epley);
+    await prefs.save('amy', 'bench', E1rmFormula.wathen);
+    await prefs.save('amy', 'squat', E1rmFormula.brzycki);
+    writes[0].completeError(_denied());
+    await settle();
+    expect(prefs.takeRefusal(), isNull, reason: 'a newer one replaced it');
+    expect(prefs.isQueued('amy', 'bench'), isTrue);
+    writes[1].complete();
+    writes[2].completeError(_denied());
+    await settle();
+    expect(prefs.isQueued('amy', 'bench'), isFalse);
+    expect(prefs.takeRefusal()!.exerciseId, 'squat');
+
+    // Choosing again clears an old notice for that exercise.
+    await prefs.save('amy', 'bench', E1rmFormula.epley);
+    writes[3].completeError(_denied());
+    await settle();
+    await prefs.save('amy', 'bench', E1rmFormula.wathen);
+    expect(prefs.takeRefusal(), isNull);
+  });
+
+  group('after a restart', () {
+    Future<_Log> offlineChange(E1rmFormula formula,
+        {String actor = 'amy'}) async {
+      final _Log log = _Log();
+      signedIn = actor;
+      final ExerciseFormulaPreferences first = start(log);
+      await first.save('amy', 'bench', formula, exerciseName: 'Bench Press');
+      await settle();
+      return _Log(log.json);
+    }
+
+    test('an accepted change is settled without a notice', () async {
+      final _Log log = await offlineChange(E1rmFormula.epley);
+      final ExerciseFormulaPreferences prefs = start(log);
+      await prefs.resume();
+      expect(prefs.isQueued('amy', 'bench'), isTrue);
+      results['amy']!.add((data: _doc('bench', 'epley'), confirmed: false));
+      await settle();
+      expect(prefs.isQueued('amy', 'bench'), isTrue, reason: 'not sent yet');
+      results['amy']!.add((data: _doc('bench', 'epley'), confirmed: true));
+      await settle();
+      expect(prefs.isQueued('amy', 'bench'), isFalse);
+      expect(prefs.takeRefusal(), isNull);
+      expect(log.json, isNull);
+    });
+
+    test('a refused change is reported, and the old choice is back', () async {
+      final _Log log = await offlineChange(E1rmFormula.epley);
+      ExerciseFormulaPreferences prefs = start(log);
+      await prefs.resume();
+      results['amy']!.add((data: _doc('bench', 'epley'), confirmed: false));
+      await settle();
+      expect(prefs.forExercise('amy', 'bench'), E1rmFormula.epley);
+      results['amy']!.add((data: _doc('bench', 'wathen'), confirmed: true));
+      await settle();
+      expect(prefs.forExercise('amy', 'bench'), E1rmFormula.wathen);
+      expect(prefs.isQueued('amy', 'bench'), isFalse);
+
+      // Closed before it was shown: it is still there next time.
+      prefs = start(_Log(log.json));
+      await prefs.resume();
+      expect(
+          prefs.takeRefusal()!.refusalMessage,
+          'Your E1RM formula change for Bench Press was not saved. Your '
+          'previous choice is still in use.');
+      expect(prefs.takeRefusal(), isNull);
+    });
+
+    test('a coach who has lost access is told, and nothing stays in use',
+        () async {
+      final _Log log =
+          await offlineChange(E1rmFormula.epley, actor: 'coach');
+      final ExerciseFormulaPreferences prefs = start(log);
+      await prefs.resume();
+      results['amy']!.add((data: _doc('bench', 'epley'), confirmed: false));
+      await settle();
+      results['amy']!.addError(_denied());
+      await settle();
+      expect(prefs.forExercise('amy', 'bench'), E1rmFormula.goodlift);
+      expect(prefs.isQueued('amy', 'bench'), isFalse);
+      expect(prefs.takeRefusal()!.refusalMessage,
+          contains('You may no longer have access to that athlete.'));
+    });
+
+    test('signing out, or a lost connection, is not a refusal', () async {
+      final _Log log = await offlineChange(E1rmFormula.epley);
+      final ExerciseFormulaPreferences prefs = start(log);
+      await prefs.resume();
+      results['amy']!.addError(
+          FirebaseException(plugin: 'cloud_firestore', code: 'unavailable'));
+      await settle();
+      expect(prefs.takeRefusal(), isNull);
+      expect(prefs.isQueued('amy', 'bench'), isTrue);
+
+      prefs.watch('amy');
+      signedIn = null;
+      results['amy']!.addError(_denied());
+      await settle();
+      signedIn = 'amy';
+      expect(prefs.takeRefusal(), isNull, reason: 'nobody was signed in');
+      expect(prefs.isQueued('amy', 'bench'), isTrue);
+    });
+
+    test("another person's changes are kept, but never followed up or shown",
+        () async {
+      final _Log log = await offlineChange(E1rmFormula.epley);
+      signedIn = 'bea';
+      final ExerciseFormulaPreferences prefs = start(log);
+      results.clear();
+      await prefs.resume();
+      expect(results, isEmpty);
+      expect(prefs.isQueued('amy', 'bench'), isFalse);
+      signedIn = 'amy';
+      await prefs.resume();
+      expect(results.keys, <String>['amy']);
+      expect(prefs.isQueued('amy', 'bench'), isTrue);
+    });
+
+    test('a choice made before the earlier ones are read is kept, not replaced',
+        () async {
+      final _Log log = await offlineChange(E1rmFormula.epley);
+      writes.clear();
+      final ExerciseFormulaPreferences prefs = start(log);
+      final Future<FormulaSave> save =
+          prefs.save('amy', 'bench', E1rmFormula.wathen);
+      await prefs.resume();
+      await save;
+      await settle();
+      final List<dynamic> waiting =
+          jsonDecode(log.json!)['waiting'] as List<dynamic>;
+      expect(waiting, hasLength(1));
+      expect((waiting.single as Map)['formula'], 'wathen');
+      results['amy']!.add((data: _doc('bench', 'wathen'), confirmed: true));
+      await settle();
+      expect(prefs.isQueued('amy', 'bench'), isTrue,
+          reason: 'its own write decides, not a result');
+      writes.single.complete();
+      await settle();
+      expect(log.json, isNull);
+    });
+
+    test('damaged or unavailable storage never stops a save', () async {
+      for (final String json in <String>[
+        'not json',
+        '[]',
+        '{"waiting":5,"refused":[1,{"actor":2},{"uid":"x"}]}',
+      ]) {
+        final ExerciseFormulaPreferences prefs = start(_Log(json));
+        await prefs.resume();
+        expect(prefs.takeRefusal(), isNull, reason: json);
+      }
+      writes.clear();
+      final ExerciseFormulaPreferences prefs = start(_Log()..broken = true);
+      await prefs.resume();
+      final Future<FormulaSave> save =
+          prefs.save('amy', 'bench', E1rmFormula.epley);
+      writes.single.complete();
+      expect(await save, FormulaSave.saved);
+    });
+  });
+
+  group('the notice', () {
+    Future<void> pumpApp(WidgetTester tester) => tester.pumpWidget(
+          const MaterialApp(
+            home: FormulaSyncScope(child: Scaffold(body: Text('home'))),
+          ),
+        );
+
+    String refusedLog(List<String> names) => jsonEncode(<String, dynamic>{
+          'refused': <dynamic>[
+            for (final String name in names)
+              FormulaChange(
+                actor: 'amy',
+                uid: 'amy',
+                exerciseId: name.toLowerCase(),
+                formula: E1rmFormula.epley,
+                exerciseName: name,
+              ).toJson(),
+          ],
+        });
+
+    testWidgets('each refused change is shown once', (WidgetTester tester) async {
+      final _Log log = _Log(refusedLog(<String>['Bench', 'Squat']));
+      start(log);
+      await pumpApp(tester);
+      await tester.pump();
+      await tester.pump();
+      expect(find.textContaining('change for Bench was not saved'),
+          findsOneWidget);
+      await tester.pump(const Duration(seconds: 11));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('change for Squat was not saved'),
+          findsOneWidget);
+      await tester.pump(const Duration(seconds: 11));
+      await tester.pumpAndSettle();
+      expect(find.byType(SnackBar), findsNothing);
+      expect(log.json, isNull);
+    });
+
+    testWidgets('it waits until the app is open', (WidgetTester tester) async {
+      tester.binding
+          .handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      final _Log log = _Log(refusedLog(<String>['Bench']));
+      start(log);
+      await pumpApp(tester);
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(SnackBar), findsNothing);
+      expect(log.json, isNotNull, reason: 'it is not lost');
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pump();
+      expect(find.textContaining('change for Bench was not saved'),
+          findsOneWidget);
+    });
+
+    testWidgets('a refusal while the app is open is shown straight away',
+        (WidgetTester tester) async {
+      final ExerciseFormulaPreferences prefs = start(_Log());
+      await pumpApp(tester);
+      FormulaSave? result;
+      unawaited(prefs
+          .save('amy', 'bench', E1rmFormula.epley, exerciseName: 'Bench')
+          .then((FormulaSave r) => result = r));
+      await tester.pump(const Duration(milliseconds: 30));
+      expect(result, FormulaSave.queued);
+      expect(find.byType(SnackBar), findsNothing);
+      writes.single.completeError(_denied());
+      await tester.pump();
+      await tester.pump();
+      await tester.pump();
+      expect(find.textContaining('change for Bench was not saved'),
+          findsOneWidget);
+    });
+  });
+}

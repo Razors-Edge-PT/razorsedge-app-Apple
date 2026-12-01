@@ -48,6 +48,7 @@ import 'auth_diag.dart';
 import 'auth_signout.dart';
 import 'push/push_notification_service.dart';
 import 'push/push_ready_scope.dart';
+import 'exercise_formula_sync_scope.dart';
 import 'aurelian/aurelian_bridge_scope.dart';
 import 'aurelian/aurelian_bus.dart';
 import 'signup/firebase_signup_services.dart';
@@ -1156,9 +1157,11 @@ class MyApp extends StatelessWidget {
         child: AurelianBridgeScope(
           child: PushReadyScope(
             offerPermissionPrimer: true,
-            child: kUseHomeScreen2AsDefault
-                ? const HomeScreen2()
-                : const HomeScreen(),
+            child: FormulaSyncScope(
+              child: kUseHomeScreen2AsDefault
+                  ? const HomeScreen2()
+                  : const HomeScreen(),
+            ),
           ),
         ),
       );
@@ -1214,7 +1217,9 @@ class MyApp extends StatelessWidget {
                     // underneath untouched.
                     builder: (_) => const MembershipGate(
                         child: AurelianBridgeScope(
-                            child: PushReadyScope(child: Wes2Screen()))),
+                            child: PushReadyScope(
+                                child: FormulaSyncScope(
+                                    child: Wes2Screen())))),
                   ),
                 ];
               }

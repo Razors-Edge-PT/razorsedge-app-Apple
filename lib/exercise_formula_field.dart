@@ -14,6 +14,10 @@ const String kFormulaEveryBlockNote = 'Used in every block.';
 const String kFormulaAnalysisNote =
     'For this screen only. Your saved formula stays the same.';
 
+/// Shown while the server has not yet received the saved choice.
+const String kFormulaQueuedNote =
+    'Saved on this device. It will sync when you are online.';
+
 /// The E1RM formula picker.
 ///
 /// * With [onSelected], it only reports the choice. Analysis screens use this
@@ -25,6 +29,7 @@ class ExerciseFormulaField extends StatelessWidget {
     super.key,
     required this.uid,
     required this.exerciseId,
+    this.exerciseName,
     this.selection,
     this.onSelected,
     this.analysis = false,
@@ -32,6 +37,9 @@ class ExerciseFormulaField extends StatelessWidget {
 
   final String? uid;
   final String? exerciseId;
+
+  /// Only used to say which change was refused.
+  final String? exerciseName;
   final E1rmFormula? selection;
   final ValueChanged<E1rmFormula>? onSelected;
   final bool analysis;
@@ -41,6 +49,11 @@ class ExerciseFormulaField extends StatelessWidget {
 
   String get _note {
     if (analysis) return kFormulaAnalysisNote;
+    // Only for the saved choice, not one still waiting for the page's Save.
+    if (selection == null &&
+        ExerciseFormulaPreferences.shared.isQueued(uid, exerciseId)) {
+      return kFormulaQueuedNote;
+    }
     return onSelected == null ? kFormulaSavedNowNote : kFormulaEveryBlockNote;
   }
 
@@ -50,7 +63,10 @@ class ExerciseFormulaField extends StatelessWidget {
       return;
     }
     try {
-      await ExerciseFormulaPreferences.shared.save(uid!, exerciseId!, value);
+      // A change that is only queued shows [kFormulaQueuedNote] until it is
+      // sent. If it is refused after that, FormulaSyncScope says so.
+      await ExerciseFormulaPreferences.shared
+          .save(uid!, exerciseId!, value, exerciseName: exerciseName);
     } catch (_) {
       if (!context.mounted) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
@@ -63,7 +79,7 @@ class ExerciseFormulaField extends StatelessWidget {
     final ExerciseFormulaPreferences prefs = ExerciseFormulaPreferences.shared;
     prefs.watch(uid);
     return ListenableBuilder(
-      listenable: prefs,
+      listenable: Listenable.merge(<Listenable>[prefs, prefs.syncChanges]),
       builder: (BuildContext context, _) {
         final E1rmFormula selected =
             selection ?? prefs.forExercise(uid, exerciseId);

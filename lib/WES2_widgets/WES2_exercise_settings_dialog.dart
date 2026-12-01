@@ -85,6 +85,11 @@ class _Wes2ExerciseSettingsDialogState
 
   E1rmFormula? _formulaEdit;
 
+  // The block changes this dialog has already saved, when only the formula is
+  // still to be saved. A retry does not write them again, and closing the
+  // dialog still reports that something was saved.
+  String? _savedPatch;
+
   // Dropdown state
   String? _periodizationModel;
   String? _rirModel;
@@ -615,10 +620,34 @@ class _Wes2ExerciseSettingsDialogState
     );
   }
 
+  /// [patch]'s changes as text, to tell whether they have been saved already.
+  static String _patchText(ExerciseSettingsPatch patch) => <Object>[
+        patch.scalarChanges,
+        patch.clearedScalars,
+        patch.incrementChanges,
+        for (final RepTargetChange c in patch.repTargetChanges)
+          '${c.key}=${c.value}',
+        for (final RirChange c in patch.rirChanges)
+          '${c.session}.${c.set}=${c.rir}',
+      ].join('|');
+
+  /// Saves what was changed.
+  ///
+  /// The formula belongs to the athlete, not the block, and can be saved
+  /// offline. Block settings need a connection. So:
+  ///   * If only the formula changed, the block is not touched at all.
+  ///   * Otherwise the block is saved first. If that fails, the formula is
+  ///     left alone, so Cancel still means it did not change. If only the
+  ///     formula then fails, the message says the rest is saved, and a retry
+  ///     saves just the formula.
   Future<void> _save() async {
+    final E1rmFormula? formula = _formulaEdit;
+    final ExerciseSettingsPatch patch = _buildPatch();
+    final bool formulaOnly = formula != null && patch.isEmpty;
+
     // Fail closed: never persist when the loaded object is not a complete,
-    // usable configuration.
-    if (!_settingsUsable) {
+    // usable configuration. The formula is not part of it.
+    if (!_settingsUsable && !formulaOnly) {
       setState(() {
         _saveError =
             'Settings are incomplete and could not be repaired safely. '
@@ -626,65 +655,109 @@ class _Wes2ExerciseSettingsDialogState
       });
       return;
     }
+    if (_isDupSignature && !formulaOnly) {
+      final int? ds = int.tryParse(_defaultSetsCtrl.text.trim());
+      if (ds != null && ds < 1) {
+        setState(() => _saveError = 'Default Set Count must be at least 1.');
+        return;
+      }
+    }
 
     setState(() {
       _saving = true;
       _saveError = null;
     });
-    try {
-      if (_isDupSignature) {
-        final dsText = _defaultSetsCtrl.text.trim();
-        final ds = dsText.isNotEmpty ? int.tryParse(dsText) : null;
-        if (ds != null && ds < 1) {
-          setState(() {
-            _saving = false;
-            _saveError = 'Default Set Count must be at least 1.';
-          });
-          return;
-        }
-      }
 
-      final patch = _buildPatch();
+    final String patchText = _patchText(patch);
+    if (!formulaOnly && patchText != _savedPatch) {
+      try {
+        await _saveBlockSettings(patch);
+      } catch (e) {
+        _failed(formula == null
+            ? 'Could not save — check your connection and try again.'
+            : 'Could not save the block settings, so the E1RM formula was not '
+                'changed either. Block settings need a connection. To save only '
+                'the formula offline, cancel and change just the formula.');
+        return;
+      }
+      _savedPatch = patchText;
+    }
 
-      // Explicit Save: store defaults for an exercise that had none, then
-      // persist this exercise's heal/repair plus the user's changed leaves
-      // (saveExerciseSettings writes nothing when the result is unchanged).
-      if (_pendingDefaults) {
-        await BlockExerciseDefaultsRepository.ensureExerciseDefaults(
-          uid: widget.uid,
-          blockId: widget.blockId,
-          exerciseId: widget.exerciseId,
-        );
+    FormulaSave? result;
+    if (formula != null) {
+      try {
+        result = await ExerciseFormulaPreferences.shared.save(
+            widget.uid, widget.exerciseId, formula,
+            exerciseName: widget.exerciseName);
+      } catch (e) {
+        final String saved =
+            _savedPatch == null ? '' : 'Your other changes are saved. ';
+        _failed('${saved}The E1RM formula was not saved. '
+            '${ExerciseFormulaPreferences.isPermissionDenied(e) ? 'You may no longer have access to change it.' : 'Please try again.'}');
+        return;
       }
-      await widget.planService.saveExerciseSettings(
-        uid: widget.uid,
-        blockId: widget.blockId,
-        exerciseId: widget.exerciseId,
-        patch: patch,
-      );
-      if (_formulaEdit != null) {
-        await ExerciseFormulaPreferences.shared.save(widget.uid, widget.exerciseId, _formulaEdit!);
-      }
-      if (patch.scalarChanges.containsKey(kWeightUnitField)) {
-        // Every screen shows the new unit at once (and offline); the server
-        // publishes it for friends in the background.
-        ExerciseUnitRegistry.shared
-            .noteLocalChoice(widget.uid, widget.exerciseId, _weightUnit);
-      }
+    }
 
-      if (!mounted) return;
-      Navigator.of(context).pop(true);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _saving = false;
-        _saveError = 'Could not save — check your connection and try again.';
-      });
+    if (!mounted) return;
+    final ScaffoldMessengerState? messenger =
+        ScaffoldMessenger.maybeOf(context);
+    Navigator.of(context).pop(true);
+    if (result == FormulaSave.queued) {
+      messenger?.showSnackBar(SnackBar(
+          content: Text('E1RM formula: ${kFormulaQueuedNote.toLowerCase()}')));
     }
   }
 
+  Future<void> _saveBlockSettings(ExerciseSettingsPatch patch) async {
+    // Explicit Save: store defaults for an exercise that had none, then
+    // persist this exercise's heal/repair plus the user's changed leaves
+    // (saveExerciseSettings writes nothing when the result is unchanged).
+    if (_pendingDefaults) {
+      await BlockExerciseDefaultsRepository.ensureExerciseDefaults(
+        uid: widget.uid,
+        blockId: widget.blockId,
+        exerciseId: widget.exerciseId,
+      );
+    }
+    await widget.planService.saveExerciseSettings(
+      uid: widget.uid,
+      blockId: widget.blockId,
+      exerciseId: widget.exerciseId,
+      patch: patch,
+    );
+    if (patch.scalarChanges.containsKey(kWeightUnitField)) {
+      // Every screen shows the new unit at once (and offline); the server
+      // publishes it for friends in the background.
+      ExerciseUnitRegistry.shared
+          .noteLocalChoice(widget.uid, widget.exerciseId, _weightUnit);
+    }
+  }
+
+  void _failed(String message) {
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      _saveError = message;
+    });
+  }
+
+  /// Closes without saving. If the block changes were already saved, says so,
+  /// so the caller reloads them.
+  void _close() => Navigator.of(context).pop(_savedPatch == null ? null : true);
+
   @override
   Widget build(BuildContext context) {
+    // Tapping outside, or Back, closes it the same way as Cancel.
+    return PopScope<Object?>(
+      canPop: _savedPatch == null,
+      onPopInvokedWithResult: (bool didPop, _) {
+        if (!didPop && !_saving) _close();
+      },
+      child: _buildDialog(context),
+    );
+  }
+
+  Widget _buildDialog(BuildContext context) {
     return AlertDialog(
       insetPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
       titlePadding: const EdgeInsets.fromLTRB(14, 14, 14, 0),
@@ -1290,11 +1363,13 @@ class _Wes2ExerciseSettingsDialogState
     }
     return [
       TextButton(
-        onPressed: _saving ? null : () => Navigator.of(context).pop(),
+        onPressed: _saving ? null : _close,
         child: const Text('Cancel'),
       ),
       TextButton(
-        onPressed: (_saving || !_settingsUsable) ? null : _save,
+        onPressed: (_saving || (!_settingsUsable && _formulaEdit == null))
+            ? null
+            : _save,
         child: _saving
             ? const SizedBox(
                 width: 16,

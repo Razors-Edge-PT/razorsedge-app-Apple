@@ -24,7 +24,8 @@ const String _plankName = 'Weighted Plank';
 final DateTime _blockStart = DateTime(2026, 1, 5);
 final DateTime _day = DateTime(2026, 1, 12);
 
-Map<String, dynamic> _settings(String id, String reps, {String? model}) =>
+Map<String, dynamic> _settings(String id, String reps,
+        {String? model, String? rir = '2'}) =>
     <String, dynamic>{
       id: <String, dynamic>{
         'periodizationModel': 'Linear, Classic',
@@ -40,7 +41,7 @@ Map<String, dynamic> _settings(String id, String reps, {String? model}) =>
             wk: <String, dynamic>{
               'session1': <String, dynamic>{
                 for (int i = 1; i <= 3; i++)
-                  'set$i': <String, dynamic>{'rir': '2'},
+                  'set$i': <String, dynamic>{if (rir != null) 'rir': rir},
               },
             },
         },
@@ -164,6 +165,29 @@ void main() {
         expect(s1.rir.hintValue, 2);
       });
     }
+
+    // A planned 0 used to be treated as missing: BB3 and WES2 left it blank,
+    // and WES2 worked out some weights at 2 RIR instead.
+    test('a 40-rep plan at 0 RIR keeps its 0, in BB3 and on every WES2 set',
+        () {
+      _history(_calfId, _calfName, 60, 12, 1);
+      final Map<String, dynamic> settings =
+          _settings(_calfId, '40 x 3', rir: '0');
+
+      final BB3SetHint bb3 = _bb3(_calfId, _calfName, settings);
+      expect((bb3.weightKg, bb3.weightDisplay), (null, ''));
+      expect((bb3.repsDisplay, bb3.rirDisplay), ('40', '0'));
+      expect(bb3.rirValue, 0);
+
+      final Wes2SetState s1 =
+          _wes2(_calfId, _calfName, settings, [_set(0), _set(1)]).first;
+      expect(s1.weight.hintValue, isNull);
+      expect((s1.reps.hintValue, s1.rir.hintValue), (40, 0.0));
+
+      // It still gives way to what was typed.
+      expect(_bb3(_calfId, _calfName, settings, userRir: 1).rirValue, isNull);
+      expect(_bb3(_calfId, _calfName, settings, userRir: 0).rirDisplay, '');
+    });
 
     test('an entered value is never repeated as a hint', () {
       _history(_calfId, _calfName, 60, 12, 1);
@@ -325,4 +349,91 @@ void main() {
       });
     });
   }
+
+  for (final E1rmFormula formula in E1rmFormula.values) {
+    group('a supported plan (${formula.label})', () {
+      useFormulaForTests(formula);
+
+      test('at 0 RIR is solved at 0, shown as 0, and the same in WES2', () {
+        _history(_calfId, _calfName, 100, 8, 1);
+        final Map<String, dynamic> zero =
+            _settings(_calfId, '8 x 3', rir: '0');
+        final Map<String, dynamic> two = _settings(_calfId, '8 x 3', rir: '2');
+
+        final BB3SetHint bb3 = _bb3(_calfId, _calfName, zero);
+        expect((bb3.repsDisplay, bb3.rirDisplay, bb3.rirValue), ('8', '0', 0));
+        expect(bb3.weightKg, greaterThan(_bb3(_calfId, _calfName, two).weightKg!),
+            reason: 'nothing is left in reserve, so more can be lifted');
+
+        // WES2 agrees, on every set.
+        final List<Wes2SetState> sets =
+            _wes2(_calfId, _calfName, zero, [_set(0), _set(1), _set(2)]);
+        expect(sets.first.weight.hintValue, bb3.weightKg);
+        for (final Wes2SetState s in sets) {
+          expect(s.rir.hintValue, 0.0, reason: 'set ${s.setIndex}');
+          expect(s.weight.hintValue, greaterThan(0));
+          expect(s.reps.hintValue, greaterThan(0));
+        }
+      });
+
+      test('with reps entered, WES2 solves the weight at 0 RIR, not 2', () {
+        _history(_calfId, _calfName, 100, 8, 1);
+        double weight(String rir) => _wes2(
+              _calfId,
+              _calfName,
+              _settings(_calfId, '8 x 3', rir: rir),
+              [_set(0, r: 6)],
+            ).first.weight.hintValue!;
+        expect(weight('0'), greaterThan(weight('1')));
+        expect(weight('1'), greaterThan(weight('2')));
+      });
+
+      test('a negative RIR is kept, and a missing one is still 1', () {
+        _history(_calfId, _calfName, 100, 8, 1);
+        for (final (String? rir, double value, String text)
+            in const <(String?, double, String)>[
+          ('-1', -1, '-1'),
+          ('0', 0, '0'),
+          ('0.5', 0.5, '0.5'),
+          (null, 1, '1'),
+          ('', 1, '1'),
+        ]) {
+          final Map<String, dynamic> settings =
+              _settings(_calfId, '8 x 3', rir: rir);
+          final BB3SetHint bb3 = _bb3(_calfId, _calfName, settings);
+          expect((bb3.rirValue, bb3.rirDisplay), (value, text), reason: '$rir');
+          expect(bb3.weightKg, greaterThan(0));
+          for (final Wes2SetState s
+              in _wes2(_calfId, _calfName, settings, [_set(0), _set(1)])) {
+            expect(s.rir.hintValue, value, reason: '$rir, set ${s.setIndex}');
+          }
+        }
+      });
+
+      test('entered values never change at 0 RIR', () {
+        _history(_calfId, _calfName, 100, 8, 1);
+        final Wes2SetState s = _wes2(
+          _calfId,
+          _calfName,
+          _settings(_calfId, '8 x 3', rir: '0'),
+          [_set(0, w: 90, r: 10, rir: 3)],
+        ).first;
+        expect((s.weight.actualValue, s.reps.actualValue, s.rir.actualValue),
+            (90, 10, 3));
+      });
+    });
+  }
+
+  group('a timed exercise', () {
+    useFormulaForTests(E1rmFormula.goodlift);
+
+    test('still hides RIR in WES2, even when 0 is planned', () {
+      final Map<String, dynamic> settings =
+          _settings(_plankId, '6 x 3', rir: '0');
+      for (final Wes2SetState s in _wes2(
+          _plankId, _plankName, settings, [_set(0), _set(1)])) {
+        expect(s.rir.hintValue, isNull);
+      }
+    });
+  });
 }
