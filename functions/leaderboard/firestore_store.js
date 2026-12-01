@@ -8,7 +8,8 @@
 //   leaderboards/{periodKey}                   { periodKey, kind, status,
 //                                                entryFormulaVersion, ... }
 //   leaderboards/{periodKey}/entries/{uid}     public ranked entry
-//   leaderboardActivation/{formulaVersion}     approval of one formula (board_formula.js)
+//   leaderboardActivation/authority            which release scores (board_formula.js)
+//   leaderboardActivation/{formulaVersion}     approval of one formula
 //   leaderboardRecalcQueue/{uid}               private retry queue (server only)
 //   users_showcase_monthly/{uid}               friend-gated monthly profile
 //                                              (monthly_performance.js)
@@ -42,9 +43,9 @@
 //
 // ── One formula per board ───────────────────────────────────────────────────
 // setEntry is the only writer of a score. It publishes only to a board that is
-// open to this code's formula, which needs an approval. Deploying opens
-// nothing, not even an empty board. A completed result changes only for
-// privacy. See board_formula.js, and cutover.js for how a board switches.
+// open to this release. Deploying a new formula opens nothing, not even an
+// empty board. A closed month changes only for privacy. See board_formula.js,
+// and cutover.js for how a board switches.
 
 'use strict';
 
@@ -71,11 +72,15 @@ const {
 const { liveWindow, nextPeriodKey } = require('./monthly_performance');
 const {
   BoardState,
+  Phase,
+  assertNotSuperseded,
   boardStateOf,
   currentMonthKey,
   heldBoards,
   isBoardPeriod,
   openBoard,
+  phaseOf,
+  settlingMonth,
 } = require('./board_formula');
 const archive = require('./archive');
 const { isBuilt, applyRequest, refreshAllTime } = require('./store');
@@ -142,8 +147,8 @@ function currentPeriodKey(nowMs) {
  * Buffered leaderboard store for one athlete. V2 contributions, weigh-ins and
  * sex are read through the showcase V2 store (same queries, same rules as the
  * profile); writes are queued and handed over by flush(). [nowMs] (default:
- * now) decides the months the monthly profile snapshot covers and, until this
- * formula is approved, which months are already completed.
+ * now) decides the months the monthly profile snapshot covers, and which months
+ * are closed.
  */
 function leaderboardStore(uid, reader, nowMs) {
   const v2 = showcaseFs.bufferedStore(uid, reader, showcaseFs.LAYOUT_V2);
@@ -284,15 +289,33 @@ function leaderboardStore(uid, reader, nowMs) {
  */
 async function applyRequestForUser(uid, request, nowMs) {
   const req = request || {};
-  return db().runTransaction(async (tx) => {
-    const store = leaderboardStore(uid, showcaseFs.transactionReader(tx), nowMs);
+  return rebuildInstead(uid, () => db().runTransaction(async (tx) => {
+    const reader = showcaseFs.transactionReader(tx);
+    await assertNotSuperseded(reader);
+    const store = leaderboardStore(uid, reader, nowMs);
     const job = await store.getRebuildJob();
     const { isActive } = require('../showcase/rebuild_job');
     if (isActive(job)) return { path: 'job-active', days: [], periods: [] };
     const r = await applyRequest(store, req);
     await store.flush();
     return r;
-  });
+  }));
+}
+
+/**
+ * Runs [fn], a transaction for [uid]. If it stopped because it would have
+ * mixed formulas (store.js assertOneFormula), it wrote nothing. This requests
+ * a full rebuild instead, which scores every day again.
+ */
+async function rebuildInstead(uid, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!err.staleDays) throw err;
+    logger.warn('leaderboard day scores are on another formula', { uid, error: err.message });
+    await showcaseFs.requestRebuildFor(uid, { mode: 'full', reason: 'mixed-days' });
+    return { path: 'queued', days: [], periods: [] };
+  }
 }
 
 /** Queues a recomputation (merged with anything already queued). */
@@ -454,7 +477,10 @@ async function refreshCurrentIdentity(uid) {
  */
 async function refreshAllTimeForUser(uid, reason) {
   const res = await db().runTransaction(async (tx) => {
-    const store = leaderboardStore(uid, showcaseFs.transactionReader(tx));
+    const reader = showcaseFs.transactionReader(tx);
+    // Throwing makes the trigger retry until the current release handles it.
+    await assertNotSuperseded(reader);
+    const store = leaderboardStore(uid, reader);
     const r = await refreshAllTime(store);
     await store.flush();
     return r;
@@ -627,7 +653,7 @@ async function handleVisibilityWrite(uid, before, after, nowMs) {
     return 'withdrawn';
   }
   await showcaseFs.requestRebuildFor(uid, { mode: 'leaderboard', reason: 'visible' });
-  await refreshMedalBoards(await archive.restoreArchivedEntries(uid, nowMs), 'restore');
+  await refreshMedalBoards(await archive.restoreArchivedEntries(uid), 'restore');
   logger.info('leaderboard visibility: rebuild requested', { uid });
   return 'rebuild';
 }
@@ -680,6 +706,21 @@ async function rollMonthlySnapshots(nowMs, limit, pageSize) {
     if (page.size < size) break;
   }
   return out;
+}
+
+/**
+ * The work that could still change the month that is settling:
+ * { periodKey, queued, jobs }, or null when there is none.
+ */
+async function unsettledWork(nowMs) {
+  const periodKey = settlingMonth(nowMs);
+  if (!periodKey) return null;
+  const count = async (q) => (await q.count().get()).data().count;
+  const [queued, jobs] = await Promise.all([
+    count(db().collection(QUEUE_COLLECTION)),
+    count(db().collection('profileRebuildJobs').where('status', 'in', ['queued', 'running', 'error'])),
+  ]);
+  return queued || jobs ? { periodKey, queued, jobs } : null;
 }
 
 /** Firestore-backed dependencies for runReconciliation. */
@@ -783,6 +824,8 @@ function reconcileDeps(nowMs) {
         { merge: true },
       );
     },
+    isClosed: (p) => phaseOf(p, nowMs) === Phase.CLOSED,
+    settlingMonth: () => settlingMonth(nowMs),
     rollMonthlySnapshots: (limit) => rollMonthlySnapshots(nowMs, limit),
     // Only approved, empty months open. Everything else is left alone.
     async openLiveBoards() {
@@ -807,9 +850,13 @@ function reconcileDeps(nowMs) {
  * If either path THROWS, the error is logged with its path and, once both have
  * been attempted, rethrown so the scheduler's retry re-runs both (each is
  * idempotent). [deps] is injected by tests.
+ *
+ * A superseded release must leave all of this to the current one.
  */
 async function runDailyLeaderboardMaintenance(nowMs, deps) {
+  if (!deps) await assertNotSuperseded();
   const d = deps || {
+    settling: unsettledWork,
     raw: (at) => runReconciliation(reconcileDeps(at)),
     age: (at) => ageFs.runDailyAgeMaintenance(at),
     held: (at) => {
@@ -840,6 +887,16 @@ async function runDailyLeaderboardMaintenance(nowMs, deps) {
   } catch (err) {
     out.errors.push({ path: 'age', error: err });
     logger.error('leaderboard age maintenance failed', { error: err });
+  }
+  // Only a report. The month that just ended closes at noon, whatever is still
+  // waiting, so this must be fixed before then (board_formula.js).
+  if (typeof d.settling === 'function') {
+    try {
+      out.unsettled = await d.settling(nowMs);
+      if (out.unsettled) logger.error('a month closes at noon with work still waiting', out.unsettled);
+    } catch (err) {
+      logger.warn('leaderboard settling check failed', { error: err });
+    }
   }
   if (out.errors.length) {
     const failed = out.errors.map((e) => e.path).join(' and ');
@@ -885,6 +942,7 @@ module.exports = {
   refreshCurrentIdentity,
   leaderboardReconcileDaily,
   runDailyLeaderboardMaintenance,
+  unsettledWork,
   handlePublicProfileWrite,
   leaderboardStore,
   applyRequestForUser,

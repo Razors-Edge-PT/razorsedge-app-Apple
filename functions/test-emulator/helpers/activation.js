@@ -2,8 +2,10 @@
 
 // Deploying a formula never publishes a score by itself: it needs an approval
 // (leaderboard/board_formula.js). Specs about scoring, rather than about that
-// approval, start from here: this formula is approved for every month since
-// 2000, and all time has switched to it. An empty month opens by itself.
+// approval, start from here: this release is the authority, its formula is
+// approved for every month since 2000, and all time has switched to it. An
+// empty month opens by itself. A closed month stays closed whatever is
+// approved, so a spec that scores fixed months also calls setClock().
 
 const admin = require('firebase-admin');
 
@@ -13,9 +15,11 @@ async function activateScoring() {
   if (!process.env.FIRESTORE_EMULATOR_HOST) throw new Error('emulator only');
   const guard = require('../../leaderboard/board_formula');
   const { LEADERBOARD_FORMULA_VERSION } = require('../../leaderboard/reducer');
+  const authority = { generation: 1, formulaVersion: LEADERBOARD_FORMULA_VERSION };
   const batch = admin.firestore().batch();
+  batch.set(guard.authorityRef(), authority);
   batch.set(guard.activationRef(), {
-    formulaVersion: LEADERBOARD_FORMULA_VERSION,
+    ...authority,
     firstMonth: FIRST_MONTH,
     periods: [FIRST_MONTH, 'all_time'],
     approvedOn: `${FIRST_MONTH}-01`,
@@ -24,9 +28,19 @@ async function activateScoring() {
     periodKey: 'all_time',
     kind: 'allTime',
     status: 'open',
-    [guard.BOARD_FORMULA_FIELD]: LEADERBOARD_FORMULA_VERSION,
+    ...guard.markerFields(authority),
   }, { merge: true });
   await batch.commit();
 }
 
-module.exports = { activateScoring };
+/**
+ * Moves this process's clock to noon (UTC) on [dateKey], so that month and
+ * every later one can be scored. Processes a spec starts keep the real time.
+ */
+function setClock(dateKey) {
+  if (!process.env.FIRESTORE_EMULATOR_HOST) throw new Error('emulator only');
+  const at = Date.parse(`${dateKey}T12:00:00Z`);
+  require('../../leaderboard/board_formula').clock.now = () => at;
+}
+
+module.exports = { activateScoring, setClock };

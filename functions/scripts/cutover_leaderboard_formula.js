@@ -11,7 +11,9 @@
 //   * The first --apply must name every board in the dry run's list with
 //     --periods. The list is saved before anything switches. A retry uses the
 //     saved list, even after midnight on the 1st, and needs no --periods.
-//   * It can never approve or re-score a completed month.
+//   * It can never approve a month that is over, or re-score one that is closed.
+//     The one exception is a switch that was interrupted (cutover.js).
+//   * Once another release has been approved, every step here refuses.
 //   * Each board changes in ONE transaction: its entries, age entries, silver,
 //     medals and formula marker together. Nobody can read a mixed board.
 //   * Every board is checked before any is switched. If one is blocked, nothing
@@ -99,7 +101,7 @@ const hash = (uid) => crypto.createHash('sha256').update(uid).digest('hex').slic
 
 function report(plan, maxWrites) {
   const lines = [
-    `── ${plan.periodKey}${plan.closed ? ' (now over, but approved while it was current)' : ''} ──`,
+    `── ${plan.periodKey}${plan.over ? ' (now over, but approved while it was current)' : ''} ──`,
     `  on this formula:    ${plan.open ? 'yes' : 'no'}`,
     `  entries now:        ${JSON.stringify(plan.from)}`,
     `  entries after:      ${plan.athletes}`,
@@ -145,17 +147,29 @@ function publishedReport(problems) {
 
 /** What every board holds, then anything that does not add up. */
 function inventoryReport(inv, recovery) {
-  const lines = [`Every board (the New Zealand month is ${inv.current}):`];
+  const a = inv.authority;
+  const lines = [
+    `Scoring now: ${a ? `generation ${a.generation}, ${a.formulaVersion}` : 'UNKNOWN (the authority is damaged)'}`,
+    `This release: ${inv.role}`,
+    `Every board (the New Zealand month is ${inv.current}):`,
+  ];
   for (const b of inv.boards) {
+    const marked = b.marker ? `${b.marker} (generation ${b.generation || 'missing'})` : 'with nothing';
     lines.push(
-      `  ${b.periodKey.padEnd(8)} ${b.kind.padEnd(9)} marked ${b.marker || 'with nothing'}`,
+      `  ${b.periodKey.padEnd(8)} ${b.kind.padEnd(9)} marked ${marked}`,
       `    entries ${JSON.stringify(b.entries)}  age ${JSON.stringify(b.ages)}  medals ${b.medals || 'none'}`,
     );
   }
   lines.push(`Approved: ${inv.approval
     ? `${inv.approval.periods.join(', ')} (on ${inv.approval.approvedOn})`
     : 'nothing'}`);
+  if (inv.settling) {
+    lines.push(`${inv.settling} is still settling. Do not deploy or approve a new formula until it closes at noon.`);
+  }
   if (recovery.waiting.length) lines.push(`Still to do: ${recovery.waiting.join(', ')}`);
+  if (recovery.lapsed.length) {
+    lines.push(`Closed before their switch, so they keep their old results: ${recovery.lapsed.join(', ')}`);
+  }
   lines.push(`State: ${recovery.state}`);
   for (const x of recovery.problems) lines.push(`  PROBLEM ${x.periodKey || 'approval'}: ${x.problem}`);
   return lines.join('\n');
@@ -165,6 +179,7 @@ const RECOVERY = {
   'not-started': 'Standings have not changed. Keep these functions, and fix forward before any --apply.',
   'part-way': 'Keep these functions. Fix the cause, then run --apply again. It uses the saved list.',
   switched: 'Keep these functions. If the scores are wrong, release a correction as a new formula version.',
+  superseded: 'Another release has been approved since. Stop, and use that release.',
   unclear: 'STOP and treat this as switched. Keep these functions, and settle each problem above first.',
 };
 
@@ -196,7 +211,11 @@ async function main(argv) {
     w('Putting back functions from before the formula guard: REFUSED');
     for (const r of recovery.refusals) w(`  ${r}`);
     w(`\nTo recover: ${RECOVERY[recovery.state]}`);
-    return recovery.state === 'unclear' ? 1 : 0;
+    return recovery.state === 'unclear' || recovery.state === 'superseded' ? 1 : 0;
+  }
+  if (recovery.state === 'superseded') {
+    w(`REFUSED. Nothing was changed. ${RECOVERY.superseded}`);
+    return 1;
   }
   if (options.verify && !inv.approval) {
     w('Verification: NOT CLEAN (this formula is not approved)');
@@ -214,6 +233,13 @@ async function main(argv) {
   }
 
   w(`Boards to switch: ${periods.join(', ')}\n`);
+  // A closed month is final, unless its switch was interrupted. It is never
+  // compared with training saved since.
+  const markerOf = new Map(inv.boards.map((b) => [b.periodKey, b.marker]));
+  const isFinal = (p) => ['done', 'lapsed'].includes(inv.closedSteps[p]) ||
+    (inv.closedSteps[p] === 'interrupted' && markerOf.get(p) === LEADERBOARD_FORMULA_VERSION);
+  const toScore = periods.filter((p) => !isFinal(p));
+  for (const p of periods.filter(isFinal)) w(`${p}: closed, so it is left alone\n`);
   const previewAll = async (list) => {
     const plans = [];
     for (const p of list) {
@@ -226,9 +252,9 @@ async function main(argv) {
     return plans;
   };
 
-  const plans = await previewAll(periods);
+  const plans = await previewAll(toScore);
   const replayStarted = Date.now();
-  const workouts = await cutover.checkAgainstWorkouts(periods, opts);
+  const workouts = await cutover.checkAgainstWorkouts(toScore, opts);
   w(workoutReport(workouts));
   w(`  time to replay:     ${took(replayStarted)}\n`);
   if (options.verify) {
@@ -279,10 +305,12 @@ async function main(argv) {
   else w(`Using the list approved on ${approved.approval.approvedOn}.`);
 
   const applyStarted = Date.now();
-  for (const p of periods) {
+  for (const p of periods.filter((x) => !recovery.lapsed.includes(x))) {
     const started = Date.now();
     const plan = await cutover.switchBoard(p, opts);
-    if (plan.applied) {
+    if (plan.closed) {
+      w(`${p}: closed, so it was left alone`);
+    } else if (plan.applied) {
       w(`${p}: SWITCHED (${plan.writes} writes in one transaction). It took ${took(started)}, with any retries`);
     } else if (cutover.isSettled(plan)) {
       w(`${p}: already on this formula, nothing to change`);
@@ -293,15 +321,17 @@ async function main(argv) {
       return 1;
     }
   }
-  for (const p of periods) {
+  for (const p of toScore) {
     const s = await cutover.settleBoard(p, opts);
-    w(`${p}: refreshed ${s.refreshed} of ${s.checked} athletes`);
+    w(s.closed ? `${p}: closed, so its switch was its last step`
+      : `${p}: refreshed ${s.refreshed} of ${s.checked} athletes`);
   }
   await cutover.publishLive(opts);
   w('Website and app snapshots published');
   w(`Switching, settling and publishing took ${took(applyStarted)}`);
   w('\nChecking the result…\n');
-  const settled = (await previewAll(periods)).every(cutover.isSettled);
+  const closed = (p) => cutover.closedStep(p, approved.approval, Date.now()) !== null;
+  const settled = (await previewAll(toScore.filter((p) => !closed(p)))).every(cutover.isSettled);
   const published = await cutover.checkLive(opts);
   w(`${publishedReport(published)}\n`);
   const clean = settled && published.length === 0;

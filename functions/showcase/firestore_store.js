@@ -417,6 +417,17 @@ function bufferedStore(uid, reader, layout) {
       jobCache = next;
       queueSet(jobRef(uid), next, {});
     },
+    /**
+     * Starts the whole rebuild again as a new job, even if one is running. An
+     * ordinary request would be merged into that job, which may already have
+     * read past a workout that has just changed.
+     */
+    async restartRebuild(reason) {
+      const { newJob } = require('./rebuild_job');
+      const next = newJob(await this.getRebuildJob(), { mode: 'full', reason }, Date.now());
+      jobCache = next;
+      queueSet(jobRef(uid), next, {});
+    },
     async noteRebuildTouch(touch) {
       const { noteTouch } = require('./rebuild_job');
       const next = noteTouch(await this.getRebuildJob(), touch, Date.now());
@@ -527,11 +538,39 @@ function transactionalStoreV2(uid, tx) {
  */
 async function runV2Transactionally(uid, fn) {
   return db().runTransaction(async (tx) => {
+    await assertNotSuperseded(transactionReader(tx));
     const store = transactionalStoreV2(uid, tx);
     const result = await fn(store);
     await store.flush();
     return result;
   });
+}
+
+// ── A release that has been replaced ────────────────────────────────────────
+// Once another release is approved (leaderboard/board_formula.js), this one
+// must not write private scoring data: it would put back an old formula that
+// the current release has already moved on from. Every transaction that writes
+// any of it calls assertNotSuperseded() first.
+//
+// The training that started the trigger must still be scored, so the trigger:
+//   1. starts a full rebuild, which the current release's worker picks up;
+//   2. fails. Its event is then retried, and reaches the current release once
+//      this function has been updated. That also updates V1.
+
+/** Throws if this release has been replaced. Call it before any other read. */
+function assertNotSuperseded(reader) {
+  return require('../leaderboard/board_formula').assertNotSuperseded(reader);
+}
+
+/** Step 1 above, when [failure] says this release has been replaced. */
+async function handOverIfSuperseded(uid, failure) {
+  if (!failure || !failure.superseded) return;
+  await db().runTransaction(async (tx) => {
+    const store = transactionalStoreV2(uid, tx);
+    await store.restartRebuild('superseded');
+    await store.flush();
+  });
+  logger.error('a replaced release handed an athlete over', { uid, error: failure.message });
 }
 
 /** V2 counterpart of applyWorkoutDayTransactionally (its own transaction). */
@@ -571,6 +610,7 @@ async function refreshV2Transactionally(uid, options) {
  */
 async function applyWorkoutDayTransactionally(uid, dateKey, workoutData) {
   return db().runTransaction(async (tx) => {
+    await assertNotSuperseded(transactionReader(tx));
     const store = transactionalStore(uid, tx);
     const result = await applyWorkoutDay(store, dateKey, workoutData);
     // Hands the buffered writes to the transaction. Nothing was written to it
@@ -645,6 +685,7 @@ const showcaseOnWorkoutWrite = onDocumentWritten(
         failure = failure || err;
       }
     }
+    await handOverIfSuperseded(uid, failure);
     if (failure) throw failure;
   },
 );
@@ -669,6 +710,7 @@ const showcaseOnWorkoutWrite = onDocumentWritten(
  */
 async function refreshBodyweightTransactionally(uid, options) {
   return db().runTransaction(async (tx) => {
+    await assertNotSuperseded(transactionReader(tx));
     const store = transactionalStore(uid, tx);
     const result = await refreshBodyweight(store, options);
     // Every read above happened before this hands the writes to the tx.
@@ -734,6 +776,7 @@ const showcaseOnWeightWrite = onDocumentWritten(
         failure = failure || err;
       }
     }
+    await handOverIfSuperseded(uid, failure);
     if (failure) throw failure;
   },
 );
@@ -773,6 +816,7 @@ const showcaseOnSexChange = onDocumentUpdated(
         logger.info('showcase re-score requested for sex change', { uid, reason: result.reason });
       } catch (err) {
         logger.error('showcaseOnSexChange failed', { uid, error: err });
+        await handOverIfSuperseded(uid, err);
         throw err;
       }
     }
@@ -832,6 +876,7 @@ async function rebuildV1(uid, options) {
     if (typeof opts.onStep === 'function') await opts.onStep(name, pass);
   };
   const run = (fn) => db().runTransaction(async (tx) => {
+    await assertNotSuperseded(transactionReader(tx));
     const store = transactionalStore(uid, tx);
     const result = await fn(store);
     await store.flush();
@@ -906,6 +951,8 @@ function rebuildIo(uid) {
     async unit(expect, fn) {
       return db().runTransaction(async (tx) => {
         const reader = transactionReader(tx);
+        // The job is left exactly as it is, for the current release.
+        await assertNotSuperseded(reader);
         const snap = await tx.get(jobRef(uid));
         const job = snap.exists ? snap.data() : null;
         if (!isJobActive(job) || job.generation !== expect.generation || job.step !== expect.step) {
@@ -1054,6 +1101,7 @@ module.exports = {
   showcaseRebuildWorker,
   showcaseOnExerciseUnitWrite,
   rebuildIo,
+  handOverIfSuperseded,
   requestRebuildFor,
   runRebuildFor,
   jobRef,

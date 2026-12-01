@@ -4,6 +4,7 @@
 // recovery_release.js), then prints the result as JSON:
 //   act.js log <uid> <dateKey> <workout JSON>
 //   act.js visible <uid> <true|false>
+//   act.js worker <uid>
 
 const world = require('./world');
 
@@ -14,6 +15,7 @@ const actions = {
     await world.showcase.runRebuildFor(uid);
     return result;
   },
+  worker: async (uid) => ((await world.showcase.runRebuildFor(uid)).job || {}).status,
 };
 
 const [name, ...args] = process.argv.slice(2);

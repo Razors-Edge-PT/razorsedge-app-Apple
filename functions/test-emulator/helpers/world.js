@@ -102,7 +102,25 @@ async function athlete(uid, bench, extra) {
   // Before every workout here: a set with no earlier weigh-in scores nothing.
   await weighIn(uid, '2024-01-01', 90);
   await log(uid, `${CLOSED}-05`, workout([BENCH, bench, 5]));
+  await scoreClosed(uid, CLOSED);
   await log(uid, `${LIVE}-01`, workout([BENCH, bench, 5], [SQUAT, bench + 40, 3]));
+}
+
+/**
+ * Saves the entry [uid]'s day scores give for a closed month, as that month
+ * would have done while it was live. Nothing can do this once it has closed.
+ */
+async function scoreClosed(uid, p) {
+  const days = (await lb.daysCol(uid).where('periodKey', '==', p).get()).docs.map((d) => d.data());
+  const identity = (await db().collection('users_public').doc(uid).get()).data();
+  const entry = reducer.monthEntryFromDays(uid, p, days, identity);
+  assert.ok(entry, `${uid} has a score in ${p}`);
+  const authority = guard.authorityFrom((await guard.authorityRef().get()).data());
+  await lb.periodRef(p).set({
+    periodKey: p, kind: 'month', status: 'closed', ...guard.markerFields(authority),
+  }, { merge: true });
+  await lb.entryRef(p, uid).set(entry);
+  await retrying(() => medalsFs.refreshMedals(p));
 }
 
 /**
@@ -156,9 +174,11 @@ async function makeOld(periods) {
       status: p === CLOSED ? 'closed' : 'open',
       formulaVersion: OLD,
       [guard.BOARD_FORMULA_FIELD]: admin.firestore.FieldValue.delete(),
+      [guard.BOARD_GENERATION_FIELD]: admin.firestore.FieldValue.delete(),
     }, { merge: true });
   }
   await guard.activationRef().delete();
+  await guard.authorityRef().delete();
   for (const p of periods) {
     assert.deepEqual(await formulasOn(p), [OLD]);
     // Any medals here were awarded on the new formula. A held board keeps its
@@ -182,6 +202,18 @@ async function dump() {
 /** Everything public about the completed month. */
 async function completedMonth() {
   return Object.fromEntries(Object.entries(await dump()).filter(([k]) => k.split('/')[1] === CLOSED));
+}
+
+/** Everything public about [p], without the update times a refresh may change. */
+async function publicMonth(p) {
+  const strip = (v) => {
+    if (Array.isArray(v)) return v.map(strip);
+    if (!v || typeof v !== 'object') return v;
+    return Object.fromEntries(Object.entries(v)
+      .filter(([k]) => !['updatedAt', 'revision'].includes(k)).map(([k, x]) => [k, strip(x)]));
+  };
+  return Object.fromEntries(Object.entries(await dump())
+    .filter(([k]) => k.split('/')[1] === p).map(([k, v]) => [k, strip(v)]));
 }
 
 /** The awards alone: a refresh may renumber and restamp the snapshot. */
@@ -208,7 +240,7 @@ function runScript(name, args, preload) {
 module.exports = {
   BENCH, SQUAT, CHIN, OLD, OLDER, CLOSED, LIVE, NEXT, LATER, NEW, PROJECT,
   admin, db, showcase, lb, ageFs, medalsFs, cutover, guard, nextPeriodKey,
-  reset, approveAll, retrying, workout, log, weighIn, athlete, setVisible,
+  reset, approveAll, retrying, workout, log, weighIn, athlete, scoreClosed, setVisible,
   entriesOf, formulasOn, pointerOf, total, dayTotal, makeOld,
-  dump, completedMonth, awards, runScript,
+  dump, completedMonth, publicMonth, awards, runScript,
 };

@@ -1,22 +1,39 @@
-// The authorised cut-over: approves this code's scoring formula, then moves
-// each approved board to it, one whole board at a time. board_formula.js
-// explains why nothing is scored until then. Run it with
+// The authorised cut-over: makes this code the scoring release, then moves each
+// approved board to its formula, one whole board at a time. board_formula.js
+// explains the authority, and why nothing is scored until then. Run it with
 // scripts/cutover_leaderboard_formula.js, following docs/e1rm/ROLLOUT.md. No
 // trigger or schedule ever calls it.
 //
 // ── Approval ────────────────────────────────────────────────────────────────
-// approve() saves the exact boards to switch, in leaderboardActivation:
+// In ONE transaction, approve() moves the authority to this formula, as the
+// next generation, and saves the exact boards to switch. From then on, every
+// older release scores nothing. The boards are:
 //   * the current New Zealand month and all time;
 //   * the next month, which every monthly profile already covers;
 //   * any later month that already has a board. Otherwise it would stay on the
 //     old formula after its month began.
 // Later months without a board are covered too: each opens empty on this
-// formula. Completed months are never approved, and nothing here can re-score
-// one that was over before the approval.
+// formula. A month that is over is never approved. It also refuses while a
+// month is settling, because that month is still being scored on the formula
+// this approval would replace.
 //
 // The list is saved before the first switch, so a retry uses the same one,
-// even after midnight on the 1st. The approved month is then finished, because
-// it was the current month when it was approved.
+// even after midnight on the 1st.
+//
+// Every step below reads the authority again, in the same transaction as its
+// write. If another release has been approved since, it refuses.
+//
+// ── A switch that was interrupted ───────────────────────────────────────────
+// A closed month is never scored again (board_formula.js), with ONE exception.
+// If an approved month closes before its switch, its board is missing all the
+// training saved while it was held. That month can still be switched:
+//   * only while it is the month before the current one. After that it has
+//     lapsed. It keeps its old result for good, and the other boards can
+//     still be finished;
+//   * only once. The same transaction records it as settled, and it is then
+//     closed like any other month. Triggers can never use this exception.
+// A month that had switched before it closed is already final, so it is only
+// recorded. None of these months is ever compared with later training.
 //
 // ── Steps ───────────────────────────────────────────────────────────────────
 // An approved run has three steps, and a stop can come between any two:
@@ -33,8 +50,9 @@
 //   * leaderboards/{p}/entries        every entry, added, changed or removed
 //   * leaderboardsAge/{p}/entries     the age-adjusted entries, and silver
 //   * leaderboardMedals/{p}           the category medals
-//   * leaderboards/{p}.entryFormulaVersion, which opens the board again
-// That transaction also reads the approval, and refuses a board not on it. A
+//   * leaderboards/{p}.entryFormulaVersion and entryGeneration, which open
+//     the board again
+// It refuses a board that is not on the approved list. A
 // reader therefore sees the old board or the new one, never a mixture. The
 // triggers these writes fire find nothing left to change.
 //
@@ -81,13 +99,23 @@ const {
   LEADERBOARD_VISIBLE_FIELD,
 } = require('./eligibility');
 const {
+  BASE_FORMULA,
   BOARD_FORMULA_FIELD,
-  activationFrom,
+  BOARD_GENERATION_FIELD,
+  Phase,
+  Role,
   activationRef,
+  authorityRef,
+  belongsTo,
   boardRef,
   currentMonthKey,
   isBoardPeriod,
-  readActivation,
+  markerFields,
+  phaseOf,
+  previousMonthKey,
+  readScoring,
+  settlingMonth,
+  whyNotScoring,
 } = require('./board_formula');
 const { liveWindow } = require('./monthly_performance');
 
@@ -108,16 +136,22 @@ function assertBoard(periodKey) {
   }
 }
 
-/** True for a month that has ended. Such a board is a completed competition. */
-function isClosedMonth(periodKey, nowMs) {
+/** True for a month that has ended. It may still be settling. */
+function isOver(periodKey, nowMs) {
   return isMonthPeriod(periodKey) && periodKey < currentMonthKey(nowMs);
 }
 
-/** Today, or the month's last day, so a closed board keeps its own silver. */
-function asOfKey(periodKey, nowMs) {
-  if (!isClosedMonth(periodKey, nowMs)) return ageFs.todayKeyOf(nowMs);
-  const [y, m] = periodKey.split('-').map(Number);
-  return `${periodKey}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, '0')}`;
+/**
+ * What may still happen to an approved board, when it is a closed month (pure).
+ * See "A switch that was interrupted". null means it is not closed.
+ *   done         it is final
+ *   interrupted  it can still be switched, once
+ *   lapsed       it was not switched in time
+ */
+function closedStep(periodKey, approval, nowMs) {
+  if (phaseOf(periodKey, nowMs) !== Phase.CLOSED) return null;
+  if (((approval.phases || {}).settled || {})[periodKey]) return 'done';
+  return periodKey === previousMonthKey(currentMonthKey(nowMs)) ? 'interrupted' : 'lapsed';
 }
 
 const withoutStamp = (doc) => {
@@ -191,10 +225,10 @@ function ranksOf(entries) {
  * The whole board's replacement (pure).
  *
  * input: { athletes, entries: Map(uid → stored), ages: Map(uid → stored),
- *          board, ageBoard, medals, closed, live, asOf }
+ *          board, ageBoard, medals, authority, over, live, asOf }
  */
 function planBoard(periodKey, input) {
-  const { athletes, entries, ages, closed } = input;
+  const { athletes, entries, ages, over, authority } = input;
   const blockers = [];
   const next = new Map();
   const nextAge = new Map();
@@ -251,7 +285,9 @@ function planBoard(periodKey, input) {
     const v = String(e.formulaVersion || '(none)');
     from[v] = (from[v] || 0) + 1;
   }
-  const open = !!input.board && input.board[BOARD_FORMULA_FIELD] === LEADERBOARD_FORMULA_VERSION;
+  // Before approval, the authority still names another formula.
+  const open = !!authority && authority.formulaVersion === LEADERBOARD_FORMULA_VERSION &&
+    belongsTo(input.board, authority);
 
   const before = ranksOf([...entries].map(([uid, e]) => Object.assign({}, e, { uid })));
   const after = ranksOf(list);
@@ -268,7 +304,7 @@ function planBoard(periodKey, input) {
 
   return {
     periodKey,
-    closed,
+    over,
     blockers,
     open,
     from,
@@ -326,6 +362,12 @@ async function inventory(options) {
     }
   }
   const current = currentMonthKey(nowMs);
+  const kindOf = (p) => {
+    if (!isMonthPeriod(p)) return 'all time';
+    const phase = phaseOf(p, nowMs);
+    if (phase !== Phase.LIVE) return phase;
+    return p === current ? 'current' : 'future';
+  };
   const boards = [];
   for (const periodKey of [...ids].sort()) {
     const [board, entries, ages, medals] = await Promise.all([
@@ -334,25 +376,25 @@ async function inventory(options) {
       ageFs.ageBoardRef(periodKey).collection('entries').select('leaderboardFormulaVersion').get(),
       medalsFs.medalsRef(periodKey).get(),
     ]);
-    let kind = 'all time';
-    if (isMonthPeriod(periodKey)) {
-      kind = periodKey < current ? 'completed' : periodKey === current ? 'current' : 'future';
-    }
     boards.push({
       periodKey,
-      kind,
+      kind: kindOf(periodKey),
       marker: (board.exists && board.get(BOARD_FORMULA_FIELD)) || null,
+      generation: (board.exists && board.get(BOARD_GENERATION_FIELD)) || null,
       entries: countBy(entries.docs, 'formulaVersion'),
       ages: countBy(ages.docs, 'leaderboardFormulaVersion'),
       medals: (medals.exists && medals.get('formulaVersion')) || null,
     });
   }
-  const snap = await activationRef().get();
+  const scoring = await readScoring();
   return {
     current,
+    settling: settlingMonth(nowMs),
     boards,
-    approvalExists: snap.exists,
-    approval: activationFrom(snap.exists ? snap.data() : null),
+    ...scoring,
+    // What can still happen to each approved month that has closed.
+    closedSteps: Object.fromEntries(((scoring.approval || {}).periods || [])
+      .map((p) => [p, closedStep(p, scoring.approval, nowMs)])),
   };
 }
 
@@ -371,16 +413,27 @@ function usesThisFormula(b) {
     !!b.ages[LEADERBOARD_FORMULA_VERSION];
 }
 
-/** What is wrong with how one board uses this code's formula (pure). */
-function boardProblems(b, approval) {
-  if (!usesThisFormula(b)) return [];
+/** What is wrong with how one board is marked, or uses this code's formula (pure). */
+function boardProblems(b, { authority, approval }) {
   const out = [];
+  if (!b.marker !== !b.generation) out.push('its marker and generation do not go together');
+  // The base formula was never approved, and never marked its boards.
+  if (LEADERBOARD_FORMULA_VERSION === BASE_FORMULA) {
+    if (authority && authority.generation === 0 && (b.marker || b.generation)) {
+      out.push('it is marked, but no formula has been approved');
+    }
+    return out;
+  }
+  if (!usesThisFormula(b)) return out;
   const approved = !!approval && (approval.periods.includes(b.periodKey) ||
     (isMonthPeriod(b.periodKey) && b.periodKey > approval.firstMonth));
   if (!approved) out.push('it uses the new formula, but is not approved for it');
   if (b.marker !== LEADERBOARD_FORMULA_VERSION) {
     out.push('it uses the new formula, but is not marked with it');
     return out;
+  }
+  if (approval && b.generation !== approval.generation) {
+    out.push('it is not marked with the approved generation');
   }
   const others = (counts) => Object.keys(counts).some((v) => v !== LEADERBOARD_FORMULA_VERSION);
   if (others(b.entries)) out.push('some of its entries are not on the new formula');
@@ -391,15 +444,26 @@ function boardProblems(b, approval) {
   return out;
 }
 
+/** Approved months that closed before their switch, too long ago (pure). */
+function lapsedMonths(inv) {
+  const markers = new Map(inv.boards.map((b) => [b.periodKey, b.marker]));
+  return Object.keys(inv.closedSteps || {}).sort().filter((p) =>
+    inv.closedSteps[p] === 'lapsed' && markers.get(p) !== LEADERBOARD_FORMULA_VERSION);
+}
+
 /** The steps of the approved run that are not done yet, in order (pure). */
 function unfinishedSteps(inv) {
   if (!inv.approval) return [];
   const { periods, phases } = inv.approval;
+  const steps = inv.closedSteps || {};
   const markerOf = new Map(inv.boards.map((b) => [b.periodKey, b.marker]));
   const settled = (phases && phases.settled) || {};
+  const switched = (p) => markerOf.get(p) === LEADERBOARD_FORMULA_VERSION;
+  // Nothing more can happen to a closed month, unless its switch was interrupted.
+  const left = periods.filter((p) => !steps[p] || steps[p] === 'interrupted');
   return [
-    ...periods.filter((p) => markerOf.get(p) !== LEADERBOARD_FORMULA_VERSION).map((p) => `switch ${p}`),
-    ...periods.filter((p) => !settled[p]).map((p) => `settle ${p}`),
+    ...left.filter((p) => !switched(p)).map((p) => `switch ${p}`),
+    ...left.filter((p) => !settled[p]).map((p) => `settle ${p}`),
     ...(phases && phases.published ? [] : ['publish']),
   ];
 }
@@ -410,6 +474,7 @@ function unfinishedSteps(inv) {
  *   not-started  nothing is approved, and no board uses this formula
  *   part-way     approved, but a step of the run is not done (`waiting`)
  *   switched     every step is done
+ *   superseded   another release has been approved since. Use that one.
  *   unclear      something does not add up. Treat it as switched.
  *
  * `problems` is [{ periodKey, problem }]. A mixture of earlier formulas is not
@@ -422,23 +487,28 @@ function unfinishedSteps(inv) {
 function recoveryState(inv) {
   const problems = [];
   for (const b of inv.boards) {
-    for (const problem of boardProblems(b, inv.approval)) {
+    for (const problem of boardProblems(b, inv)) {
       problems.push({ periodKey: b.periodKey, problem });
     }
   }
   const damaged = inv.approvalExists && !inv.approval;
   if (damaged) problems.push({ periodKey: null, problem: 'the saved approval is damaged' });
+  if (!inv.authority) problems.push({ periodKey: null, problem: 'the scoring authority is damaged' });
+  else if (inv.role === Role.UNKNOWN && !damaged) {
+    problems.push({ periodKey: null, problem: whyNotScoring(inv) });
+  }
   const waiting = unfinishedSteps(inv);
   let state = 'not-started';
-  if (problems.length) state = 'unclear';
+  if (inv.role === Role.SUPERSEDED) state = 'superseded';
+  else if (problems.length) state = 'unclear';
   else if (inv.approval) state = waiting.length ? 'part-way' : 'switched';
 
   const refusals = ['they publish new scores without an approval'];
   const onThis = inv.boards.filter(usesThisFormula).map((b) => b.periodKey);
   if (onThis.length) refusals.push(`they would mix formulas on ${onThis.join(', ')}`);
-  const completed = inv.boards.filter((b) => b.kind === 'completed' && Object.keys(b.entries).length);
+  const completed = inv.boards.filter((b) => b.kind === 'closed' && Object.keys(b.entries).length);
   if (completed.length) refusals.push(`they could change ${completed.length} completed month(s)`);
-  return { state, waiting, problems, refusals };
+  return { state, waiting, lapsed: lapsedMonths(inv), problems, refusals };
 }
 
 /**
@@ -456,12 +526,15 @@ async function transactionOrRefuse(fn) {
 }
 
 /**
- * Saves the approval of exactly [periods], or confirms the saved one. Returns
- * { approval, created, added }, or throws an error with `refused` set.
+ * Makes this formula the scoring authority for exactly [periods], or confirms
+ * the saved approval. Returns { approval, created, added }, or throws an error
+ * with `refused` set.
  *
- * The first approval must match proposedPeriods(), so it cannot miss a board
- * or include a completed month. After that the list never changes by itself.
- * Naming a longer one can only add months that are not over.
+ * Only a release that has never been approved can be. A replaced one refuses,
+ * so it can never take the boards back. The first approval must match
+ * proposedPeriods(), and lists the boards again in its own transaction, so it
+ * cannot miss one that was just created. After that the list never changes by
+ * itself. Naming a longer one can only add months that are not over.
  */
 async function approve(periods, options) {
   const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
@@ -470,32 +543,55 @@ async function approve(periods, options) {
   const inv = await inventory({ nowMs });
   const proposed = proposedPeriods(inv);
   return transactionOrRefuse(async (tx) => {
-    const snap = await tx.get(activationRef());
-    if (snap.exists) {
-      const saved = activationFrom(snap.data());
-      if (!saved) return { refused: 'the saved approval is damaged' };
+    const scoring = await readScoring(tx);
+    const { role, authority, approval: saved, approvalExists } = scoring;
+    if (approvalExists && !saved) return { refused: 'the saved approval is damaged' };
+    if (role === Role.ACTIVE && saved) {
       const missing = saved.periods.filter((p) => !wanted.includes(p));
       if (missing.length) {
         return { refused: `already approved, so it cannot be left out: ${missing.join(', ')}` };
       }
       const added = wanted.filter((p) => !saved.periods.includes(p));
-      const over = added.filter((p) => p < saved.firstMonth || isClosedMonth(p, nowMs));
+      const over = added.filter((p) => p < saved.firstMonth || isOver(p, nowMs));
       if (over.length) return { refused: `a completed month cannot be approved: ${over.join(', ')}` };
       if (added.length) {
         tx.update(activationRef(), { periods: wanted, extendedAt: serverTime() });
       }
       return { approval: Object.assign({}, saved, { periods: wanted }), created: false, added };
     }
+    if (role === Role.ACTIVE) {
+      return { refused: `${LEADERBOARD_FORMULA_VERSION} already scores every board` };
+    }
+    if (role !== Role.CANDIDATE) return { refused: whyNotScoring(scoring) };
+    if (inv.settling) {
+      return { refused: `${inv.settling} is still settling on ${authority.formulaVersion}` };
+    }
     if (canonicalJson(wanted) !== canonicalJson([...proposed].sort())) {
       return { refused: `the boards to approve are ${proposed.join(',')} and not ${wanted.join(',')}` };
     }
-    const approval = {
+    const boards = await tx.get(db().collection('leaderboards').select());
+    const missed = boards.docs.map((d) => d.id)
+      .filter((id) => isMonthPeriod(id) && id > inv.current && !proposed.includes(id));
+    if (missed.length) {
+      return { refused: `a new board has just been created: ${missed.join(', ')}. Run the dry run again` };
+    }
+    const next = {
+      generation: authority.generation + 1,
       formulaVersion: LEADERBOARD_FORMULA_VERSION,
+    };
+    const approval = {
+      ...next,
       firstMonth: inv.current,
       periods: wanted,
       approvedOn: ageFs.todayKeyOf(nowMs),
     };
     tx.create(activationRef(), Object.assign({ createdAt: serverTime() }, approval));
+    tx.set(authorityRef(), {
+      ...next,
+      previousFormula: authority.formulaVersion,
+      approvedOn: approval.approvedOn,
+      updatedAt: serverTime(),
+    });
     return { approval, created: true, added: [] };
   });
 }
@@ -543,7 +639,7 @@ async function readAthlete(tx, periodKey, uid, hasEntry, nowMs) {
   return out;
 }
 
-async function planInTransaction(tx, periodKey, uids, opts) {
+async function planInTransaction(tx, periodKey, uids, opts, authority) {
   const board = boardRef(periodKey);
   const ageBoard = ageFs.ageBoardRef(periodKey);
   const [boardSnap, entrySnap, ageSnap, ageBoardSnap, medalSnap] = await Promise.all([
@@ -567,13 +663,14 @@ async function planInTransaction(tx, periodKey, uids, opts) {
     board: data(boardSnap),
     ageBoard: data(ageBoardSnap),
     medals: data(medalSnap),
-    closed: isClosedMonth(periodKey, opts.nowMs),
-    live: ageFs.liveBoards(opts.nowMs).includes(periodKey),
-    asOf: asOfKey(periodKey, opts.nowMs),
+    authority,
+    over: isOver(periodKey, opts.nowMs),
+    live: ageFs.ageBoards(opts.nowMs).includes(periodKey),
+    asOf: ageFs.asOfKey(periodKey, opts.nowMs),
   });
 }
 
-function writePlan(tx, plan) {
+function writePlan(tx, plan, authority) {
   const board = boardRef(plan.periodKey);
   const ageBoard = ageFs.ageBoardRef(plan.periodKey);
   for (const uid of plan.changed) {
@@ -602,8 +699,8 @@ function writePlan(tx, plan) {
     tx.set(board, {
       periodKey: plan.periodKey,
       kind: month ? 'month' : 'allTime',
-      status: plan.closed ? 'closed' : 'open',
-      [BOARD_FORMULA_FIELD]: LEADERBOARD_FORMULA_VERSION,
+      status: plan.over ? 'closed' : 'open',
+      ...markerFields(authority),
       previousEntryFormulas: Object.keys(plan.from)
         .filter((v) => v !== LEADERBOARD_FORMULA_VERSION).sort(),
       entryFormulaSwitchedAt: serverTime(),
@@ -617,7 +714,10 @@ async function previewBoard(periodKey, options) {
   assertBoard(periodKey);
   const opts = Object.assign({ nowMs: Date.now() }, options);
   const uids = await candidateUids(periodKey);
-  return db().runTransaction((tx) => planInTransaction(tx, periodKey, uids, opts), { readOnly: true });
+  return db().runTransaction(async (tx) => {
+    const { authority } = await readScoring(tx);
+    return planInTransaction(tx, periodKey, uids, opts, authority);
+  }, { readOnly: true });
 }
 
 /**
@@ -649,10 +749,26 @@ async function checkAgainstWorkouts(periods, options) {
   };
 }
 
+/** Why this release cannot change [periodKey] in this run, or null (pure). */
+function whyNotApproved(periodKey, scoring) {
+  const why = whyNotScoring(scoring);
+  if (why) return why;
+  if (!scoring.approval || !scoring.approval.periods.includes(periodKey)) {
+    return `${periodKey} is not approved for ${LEADERBOARD_FORMULA_VERSION}`;
+  }
+  return null;
+}
+
+const settledField = (periodKey) => new admin.firestore.FieldPath('phases', 'settled', periodKey);
+
 /**
  * Switches [periodKey] in one transaction. Returns the plan with `applied`:
  * false when it was blocked, too large, or already settled. Safe to run again.
- * Throws, before reading any scores, unless the board is approved.
+ * Throws, before reading any scores, unless this release is the authority and
+ * the board is on its approved list.
+ *
+ * A closed month returns { closed: true, applied: false } once it is final. See
+ * "A switch that was interrupted" for the one time it can change.
  *
  * `beforeCommit` lets a test make a competing change after the reads.
  */
@@ -661,32 +777,60 @@ async function switchBoard(periodKey, options) {
   const opts = Object.assign({ nowMs: Date.now() }, options);
   const uids = await candidateUids(periodKey);
   return transactionOrRefuse(async (tx) => {
-    const approval = await readActivation(tx);
-    if (!approval || !approval.periods.includes(periodKey)) {
-      return { refused: `${periodKey} is not approved for ${LEADERBOARD_FORMULA_VERSION}` };
+    const scoring = await readScoring(tx);
+    const why = whyNotApproved(periodKey, scoring);
+    if (why) return { refused: why };
+    const { authority, approval } = scoring;
+    const step = closedStep(periodKey, approval, opts.nowMs);
+    const final = { periodKey, closed: true, applied: false };
+    if (step === 'done') return final;
+    if (step) {
+      const board = await tx.get(boardRef(periodKey));
+      if (belongsTo(board.exists ? board.data() : null, authority)) {
+        // It had switched before it closed, so its scores are final.
+        tx.update(activationRef(), settledField(periodKey), serverTime());
+        return final;
+      }
+      if (step === 'lapsed') {
+        return { refused: `${periodKey} closed before its switch, too long ago. It keeps its old result` };
+      }
     }
-    const plan = await planInTransaction(tx, periodKey, uids, opts);
+    const plan = await planInTransaction(tx, periodKey, uids, opts, authority);
     if (plan.blockers.length || plan.writes > MAX_WRITES || isSettled(plan)) {
       return Object.assign(plan, { applied: false });
     }
     if (typeof opts.beforeCommit === 'function') await opts.beforeCommit();
-    writePlan(tx, plan);
+    writePlan(tx, plan, authority);
+    // A closed month gets no later step, so this is its only one.
+    if (step) tx.update(activationRef(), settledField(periodKey), serverTime());
     return Object.assign(plan, { applied: true });
   });
 }
 
-/** Throws unless [periodKey] is approved and has switched to this formula. */
-async function assertSwitched(periodKey) {
-  const [approval, board] = await Promise.all([readActivation(), boardRef(periodKey).get()]);
-  if (!approval || !approval.periods.includes(periodKey) ||
-      !board.exists || board.get(BOARD_FORMULA_FIELD) !== LEADERBOARD_FORMULA_VERSION) {
-    throw Object.assign(new Error(`${periodKey} has not been approved and switched`), { refused: true });
-  }
+/**
+ * Throws unless this release is the authority and [periodKey] is approved and
+ * has switched to it. [reader] is optional.
+ */
+async function assertSwitched(periodKey, reader) {
+  const scoring = await readScoring(reader);
+  const why = whyNotApproved(periodKey, scoring);
+  const board = await (reader ? reader.get(boardRef(periodKey)) : boardRef(periodKey).get());
+  if (!why && belongsTo(board.exists ? board.data() : null, scoring.authority)) return;
+  throw Object.assign(
+    new Error(why || `${periodKey} has not been switched`),
+    { refused: true },
+  );
 }
 
-/** Records on the approval that a step is done. Fails if there is no approval. */
-function recordStep(...path) {
-  return activationRef().update(new admin.firestore.FieldPath('phases', ...path), serverTime());
+/**
+ * Records on the approval that a step is done, after [check] has passed in the
+ * same transaction. A release that was replaced part-way cannot record one.
+ */
+function recordStep(field, check) {
+  return db().runTransaction(async (tx) => {
+    await check(tx);
+    tx.update(activationRef(), field, serverTime());
+  });
 }
 
 /**
@@ -694,35 +838,47 @@ function recordStep(...path) {
  * then records the step. It picks up anyone who joined while the switch was
  * being prepared, and changes nothing for anyone else. Athletes who are not
  * ready are left to their own rebuild, which now finds the board open.
+ *
+ * A closed month is left alone. Its switch was its last step.
  */
 async function settleBoard(periodKey, options) {
   assertBoard(periodKey);
-  await assertSwitched(periodKey);
   const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
+  if (phaseOf(periodKey, nowMs) === Phase.CLOSED) return { refreshed: 0, checked: 0, closed: true };
+  await assertSwitched(periodKey);
   const uids = (await candidateUids(periodKey)).filter(isLeaderboardEligibleUid);
   const results = await inBatches(uids, READ_CONCURRENCY, (uid) =>
     db().runTransaction(async (tx) => {
-      const store = lbFs.leaderboardStore(uid, showcaseFs.transactionReader(tx), nowMs);
+      const reader = showcaseFs.transactionReader(tx);
+      await assertSwitched(periodKey, reader);
+      const store = lbFs.leaderboardStore(uid, reader, nowMs);
       if (isActive(await store.getRebuildJob()) || !isBuilt(await store.getState())) return 'skipped';
       if (periodKey === ALL_TIME_PERIOD) await refreshAllTime(store);
       else await recomputeMonth(store, periodKey);
       await store.flush();
       return 'refreshed';
     }));
-  await recordStep('settled', periodKey);
+  await recordStep(settledField(periodKey), (tx) => assertSwitched(periodKey, tx));
   return { refreshed: results.filter((r) => r === 'refreshed').length, checked: uids.length };
 }
 
 /**
  * Publishes the live website and app snapshots, then records the step. Only
- * after every approved board has switched.
+ * after every approved board has switched. A month that has lapsed never will.
  */
 async function publishLive(options) {
   const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
-  const approval = await readActivation();
-  for (const p of approval ? approval.periods : [ALL_TIME_PERIOD]) await assertSwitched(p);
+  const check = async (reader) => {
+    const { approval } = await readScoring(reader);
+    const periods = approval ? approval.periods : [ALL_TIME_PERIOD];
+    for (const p of periods) {
+      if (approval && closedStep(p, approval, nowMs) === 'lapsed') continue;
+      await assertSwitched(p, reader);
+    }
+  };
+  await check();
   const results = await ageFs.publishAll(nowMs);
-  await recordStep('published');
+  await recordStep(new admin.firestore.FieldPath('phases', 'published'), check);
   return results;
 }
 
@@ -744,9 +900,10 @@ module.exports = {
   planAthlete,
   planBoard,
   isSettled,
-  isClosedMonth,
-  asOfKey,
+  isOver,
+  closedStep,
   inventory,
+  lapsedMonths,
   proposedPeriods,
   boardProblems,
   unfinishedSteps,

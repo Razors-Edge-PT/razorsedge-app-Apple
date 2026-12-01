@@ -59,7 +59,9 @@ const {
   isLeaderboardVisible,
   LEADERBOARD_VISIBLE_FIELD,
 } = require('./eligibility');
-const { BOARD_FORMULA_FIELD, boardRef } = require('./board_formula');
+const {
+  BOARD_FORMULA_FIELD, Phase, assertNotSuperseded, boardRef, clock, phaseOf, settlingMonth,
+} = require('./board_formula');
 const { canonicalJson } = require('../showcase/store');
 const { localDateKey } = require('../coach/coverage');
 
@@ -93,7 +95,7 @@ function serverTime() {
 
 /** Today's Auckland date key and month key. */
 function today(nowMs) {
-  const d = localDateKey(new Date(nowMs || Date.now()), TZ);
+  const d = localDateKey(new Date(nowMs || clock.now()), TZ);
   return { todayKey: d, monthKey: d.slice(0, 7) };
 }
 
@@ -102,9 +104,29 @@ function todayKeyOf(nowMs) {
   return today(nowMs).todayKey;
 }
 
-/** The boards the age view and silver cover: the current month and all time. */
+/** The boards that are published: the current month and all time. */
 function liveBoards(nowMs) {
   return [today(nowMs).monthKey, ALL_TIME_PERIOD];
+}
+
+/**
+ * The boards whose age entries and silver still follow their scores: the live
+ * ones, and the month that is settling (board_formula.js).
+ */
+function ageBoards(nowMs) {
+  const settling = settlingMonth(nowMs);
+  return settling ? [settling, ...liveBoards(nowMs)] : liveBoards(nowMs);
+}
+
+/**
+ * The date an athlete's age is taken on: today, or the last day of a month
+ * that is over. A birthday on the 1st never changes the month before.
+ */
+function asOfKey(periodKey, nowMs) {
+  const { todayKey, monthKey } = today(nowMs);
+  if (!isMonthPeriod(periodKey) || periodKey >= monthKey) return todayKey;
+  const [y, m] = periodKey.split('-').map(Number);
+  return `${periodKey}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, '0')}`;
 }
 
 /**
@@ -172,14 +194,15 @@ async function readAgeInputs(reader, uid) {
 }
 
 /**
- * Recomputes ONE athlete's age entry and silver flag on ONE live board, in a
+ * Recomputes ONE athlete's age entry and silver flag on ONE board, in a
  * transaction (it reads the CURRENT raw entry, so duplicate, retried or
- * out-of-order deliveries converge). No-op when nothing changed.
+ * out-of-order deliveries converge). No-op when nothing changed. On a closed
+ * month it can only remove someone who is no longer listed.
  * Returns 'set' | 'unchanged' | 'deleted' | 'skipped'.
  */
 async function recomputeAthleteBoard(uid, periodKey, nowMs) {
   if (periodKey !== ALL_TIME_PERIOD && !isMonthPeriod(periodKey)) return 'skipped';
-  const { todayKey } = today(nowMs);
+  const asOf = asOfKey(periodKey, nowMs);
   return db().runTransaction(async (tx) => {
     const reader = { getAll: (...a) => tx.getAll(...a) };
     const [rawSnap, ageSnap] = await tx.getAll(rawEntryRef(periodKey, uid), ageEntryRef(periodKey, uid));
@@ -187,25 +210,29 @@ async function recomputeAthleteBoard(uid, periodKey, nowMs) {
     const prev = ageSnap.exists ? ageSnap.data() : null;
     const board = ageBoardRef(periodKey);
     const { dob, visible } = await readAgeInputs(reader, uid);
-    if (!raw || !visible || !isLeaderboardEligibleUid(uid) || !Number.isSafeInteger(raw.totalPointsUnits) || raw.totalPointsUnits <= 0) {
+    const listed = !!raw && visible && isLeaderboardEligibleUid(uid);
+    if (listed && phaseOf(periodKey, nowMs) === Phase.CLOSED) return 'skipped';
+    if (!listed || !Number.isSafeInteger(raw.totalPointsUnits) || raw.totalPointsUnits <= 0) {
       if (prev) tx.delete(ageEntryRef(periodKey, uid));
       if (prev && prev.silverEligible) {
         tx.set(board, { silverUids: admin.firestore.FieldValue.arrayRemove(uid) }, { merge: true });
       }
       return prev ? 'deleted' : 'unchanged';
     }
+    // Throwing makes the trigger retry until the current release handles it.
+    await assertNotSuperseded(tx);
     let result;
     if (periodKey === ALL_TIME_PERIOD) {
-      result = age.adjustAllTime(raw, dob, todayKey);
+      result = age.adjustAllTime(raw, dob, asOf);
     } else {
       const days = await tx.get(db().collection('users').doc(uid).collection('rePointDays').where('periodKey', '==', periodKey));
       result = keepHeldAgeResult(
         raw,
         prev,
-        age.adjustMonth(Object.assign({ periodKey }, raw), days.docs.map((d) => d.data()), dob, todayKey),
+        age.adjustMonth(Object.assign({ periodKey }, raw), days.docs.map((d) => d.data()), dob, asOf),
       );
     }
-    const silver = age.silverEligible(dob, todayKey, periodKey, raw.totalPointsUnits);
+    const silver = age.silverEligible(dob, asOf, periodKey, raw.totalPointsUnits);
     const next = ageEntryDoc(uid, periodKey, raw, result, silver);
     if (prev && canonicalJson(withoutStamps(prev)) === canonicalJson(next)) return 'unchanged';
     tx.set(ageEntryRef(periodKey, uid), Object.assign({}, next, { updatedAt: serverTime() }));
@@ -224,10 +251,10 @@ async function recomputeAthleteBoard(uid, periodKey, nowMs) {
   });
 }
 
-/** Both live boards of one athlete (birth-date correction, reconciliation). */
+/** Every board of one athlete that is not closed (birth-date correction). */
 async function refreshAthleteAge(uid, reason, nowMs) {
   const out = {};
-  for (const p of liveBoards(nowMs)) out[p] = await recomputeAthleteBoard(uid, p, nowMs);
+  for (const p of ageBoards(nowMs)) out[p] = await recomputeAthleteBoard(uid, p, nowMs);
   logger.info('leaderboard age refresh', { uid, reason, out });
   return out;
 }
@@ -243,15 +270,15 @@ function rawWriteMatters(before, after) {
 }
 
 /**
- * Every raw entry write of the CURRENT month or all time reaches the age
- * projection here. Writes that change none of its inputs return before any
+ * Every raw entry write of the current or settling month, or all time, reaches
+ * the age projection here. Writes that change none of its inputs return before any
  * read; closed months are never projected.
  */
 const leaderboardAgeOnEntryWrite = onDocumentWritten(
   { document: 'leaderboards/{periodKey}/entries/{uid}', retry: true, maxInstances: 10 },
   async (event) => {
     const { periodKey, uid } = event.params;
-    if (!liveBoards().includes(periodKey)) return;
+    if (!ageBoards().includes(periodKey)) return;
     const side = (s) => (s && s.exists ? s.data() : null);
     if (!rawWriteMatters(side(event.data && event.data.before), side(event.data && event.data.after))) return;
     try {
@@ -325,8 +352,8 @@ async function listAgeEntries(periodKey, limit) {
 }
 
 /**
- * The daily age maintenance against Firestore: today's live boards (the
- * current Auckland month — rollover included — and all time). An ordinary
+ * The daily age maintenance against Firestore: every board that is not closed
+ * (the current Auckland month, the one still settling, and all time). An ordinary
  * async helper with no schedule of its own: leaderboardReconcileDaily
  * (firestore_store.js) calls it once a day after the raw maintenance.
  * Per-athlete failures are counted, logged and returned, never thrown.
@@ -334,7 +361,7 @@ async function listAgeEntries(periodKey, limit) {
 async function runDailyAgeMaintenance(nowMs) {
   const at = nowMs || Date.now();
   const { counts, failures } = await runAgeReconciliation({
-    boards: () => liveBoards(at),
+    boards: () => ageBoards(at),
     listRawEntries,
     listAgeEntries,
     recompute: (uid, p) => recomputeAthleteBoard(uid, p, at),
@@ -727,6 +754,8 @@ module.exports = {
   leaderboardPublicPublisher,
   publicLeaderboard,
   liveBoards,
+  ageBoards,
+  asOfKey,
   ageBoardRef,
   ageEntryRef,
   publicRef,

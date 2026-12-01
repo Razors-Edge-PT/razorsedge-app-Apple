@@ -66,6 +66,7 @@ function assertProject(projectId, env) {
 // ── Pure planning (unit-tested) ─────────────────────────────────────────────
 
 const { CATEGORY_KEYS, allocateMedals, categoryUnitsOf, awardsFingerprint, PLACES } = require('../leaderboard/medals');
+const { BoardState, boardStateOf } = require('../leaderboard/board_formula');
 const {
   ALL_TIME_PERIOD,
   LEADERBOARD_FORMULA_VERSION,
@@ -238,6 +239,9 @@ async function run(options, out) {
       if (x.plan.action !== 'patch') continue;
       const ref = db.collection('leaderboards').doc(p).collection('entries').doc(x.e.uid);
       const res = await db.runTransaction(async (tx) => {
+        // Never a closed month, or a board that belongs to another release.
+        const { state, reason } = await boardStateOf(p, tx);
+        if (state !== BoardState.OPEN) return `not open (${reason})`;
         const cur = await tx.get(ref);
         if (!cur.exists) return 'gone';
         const stored = Object.assign({ uid: x.e.uid }, cur.data());

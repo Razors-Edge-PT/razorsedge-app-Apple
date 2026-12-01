@@ -34,12 +34,18 @@ const {
 } = require('./eligibility');
 const {
   BOARD_FORMULA_FIELD,
+  BOARD_GENERATION_FIELD,
+  Phase,
+  Role,
   boardRef,
   currentMonthKey,
-  readActivation,
+  phaseOf,
+  readScoring,
+  settlingMonth,
+  whyNotScoring,
 } = require('./board_formula');
 
-const BASELINE_SCHEMA = 'leaderboardArchive/1';
+const BASELINE_SCHEMA = 'leaderboardArchive/2';
 /** Kept well inside one Firestore commit, as in cutover.js. */
 const MAX_WRITES = 450;
 
@@ -91,7 +97,8 @@ const serialize = (baseline) => `${JSON.stringify(encode(baseline), null, 1)}\n`
 /** The baseline in [text]. Throws if it is not one. */
 function parse(text) {
   const baseline = decode(JSON.parse(text));
-  if (!baseline || baseline.schema !== BASELINE_SCHEMA || !baseline.months || !baseline.choices) {
+  if (!baseline || baseline.schema !== BASELINE_SCHEMA || !baseline.months || !baseline.choices ||
+      !isMonthPeriod(baseline.openFrom)) {
     throw new Error('this file is not a leaderboard archive');
   }
   return baseline;
@@ -146,23 +153,61 @@ async function readMonth(tx, periodKey) {
   };
 }
 
-const atOneMoment = (fn) => db().runTransaction(fn, { readOnly: true });
-
-async function completedMonths(before) {
-  const { boards, ageBoards } = await archive.listBoards();
-  return [...new Set([...boards, ...ageBoards])].filter((p) => isMonthPeriod(p) && p < before).sort();
+/** When a cut-over switched this board, in milliseconds. 0 when none has. */
+function switchedAt(board) {
+  const at = board && board.entryFormulaSwitchedAt;
+  return at && typeof at.toMillis === 'function' ? at.toMillis() : 0;
 }
 
+const atOneMoment = (fn) => db().runTransaction(fn, { readOnly: true });
+
+/** Every month with a board, before [openFrom]. */
+async function monthsBefore(openFrom) {
+  const { boards, ageBoards } = await archive.listBoards();
+  return [...new Set([...boards, ...ageBoards])]
+    .filter((p) => isMonthPeriod(p) && p < openFrom).sort();
+}
+
+const MAX_CAPTURE_ATTEMPTS = 5;
+
 /**
- * Copies every completed month, plus what opting out has saved for anyone who
- * may return. Read-only.
+ * Copies every closed month, what opting out has saved for anyone who may
+ * return, and everyone's choice. Read-only.
+ *
+ * These are too many documents to read in one transaction, and someone may opt
+ * out or back in part-way. Their entry could then be missing from both the
+ * month and the saved copy. So everything is read twice, and the copy is used
+ * only when both reads match. Nothing in it had changed at the moment between
+ * the two reads, so it describes that moment.
+ *
+ * `betweenReads` lets a test make a change at that moment.
  */
 async function capture(options) {
-  const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
-  const currentMonth = currentMonthKey(nowMs);
+  const opts = Object.assign({ nowMs: Date.now() }, options);
+  for (let attempt = 1; attempt <= MAX_CAPTURE_ATTEMPTS; attempt += 1) {
+    const first = await readEverything(opts.nowMs);
+    if (opts.betweenReads) await opts.betweenReads(attempt);
+    const second = await readEverything(opts.nowMs);
+    if (serialize(first) === serialize(second)) {
+      return Object.assign({
+        schema: BASELINE_SCHEMA,
+        capturedAt: new Date(opts.nowMs).toISOString(),
+      }, second);
+    }
+  }
+  throw Object.assign(
+    new Error('the boards or privacy choices kept changing, so no copy was made. Try again'),
+    { refused: true },
+  );
+}
+
+async function readEverything(nowMs) {
+  // The earliest month that is not closed. It and any later month have no
+  // final result yet, so they are never in the copy.
+  const openFrom = settlingMonth(nowMs) || currentMonthKey(nowMs);
   const months = {};
   const uids = new Set((await db().collection('users').select().get()).docs.map((d) => d.id));
-  for (const p of await completedMonths(currentMonth)) {
+  for (const p of await monthsBefore(openFrom)) {
     months[p] = await atOneMoment((tx) => readMonth(tx, p));
     for (const uid of listedIn(months[p])) uids.add(uid);
   }
@@ -176,9 +221,7 @@ async function capture(options) {
     });
   }
   return {
-    schema: BASELINE_SCHEMA,
-    capturedAt: new Date(nowMs).toISOString(),
-    currentMonth,
+    openFrom,
     months,
     saved,
     choices: all.length ? await readChoices(db(), all) : {},
@@ -208,7 +251,8 @@ function medalsCanBeWorkedOut(month) {
 
 /**
  * What [periodKey] should hold now, given everyone's choices (see above):
- *   { entries, ages, silver, medals, marker, removed, returned, unsure }
+ *   { entries, ages, silver, medals, marker, generation, removed, returned,
+ *     unsure }
  * `unsure` means the people listed have changed, but the saved medals could
  * never be worked out from the entries, so someone has to decide.
  */
@@ -221,6 +265,7 @@ function expectedMonth(baseline, periodKey, choices) {
   const ages = kept(month.ages);
   const silver = new Set(silverOf(month).filter(keep));
   const marker = (month.board || {})[BOARD_FORMULA_FIELD] || null;
+  const generation = (month.board || {})[BOARD_GENERATION_FIELD] || null;
 
   const returned = [];
   for (const [uid, boards] of Object.entries(baseline.saved)) {
@@ -244,7 +289,7 @@ function expectedMonth(baseline, periodKey, choices) {
     }
   }
   return {
-    entries, ages, silver: [...silver].sort(), medals, marker,
+    entries, ages, silver: [...silver].sort(), medals, marker, generation,
     removed, returned: returned.sort(), unsure,
   };
 }
@@ -269,19 +314,22 @@ function monthDifferences(expected, current) {
     out.push({ what: 'medals', reason: 'have changed' });
   }
   const marker = (current.board || {})[BOARD_FORMULA_FIELD] || null;
-  if (expected.marker !== marker) out.push({ what: 'formula marker', reason: 'has changed' });
+  const generation = (current.board || {})[BOARD_GENERATION_FIELD] || null;
+  if (expected.marker !== marker || expected.generation !== generation) {
+    out.push({ what: 'formula marker', reason: 'has changed' });
+  }
   return out;
 }
 
 // ── Comparing and repairing ─────────────────────────────────────────────────
 
 /**
- * Compares every month that was complete when [baseline] was made. Read-only.
+ * Compares every month that was closed when [baseline] was made. Read-only.
  * Returns [{ periodKey, differences, removed, returned, unsure }], which
  * includes any such month that has appeared since.
  */
 async function compare(baseline) {
-  const now = await completedMonths(baseline.currentMonth);
+  const now = await monthsBefore(baseline.openFrom);
   const out = [];
   for (const periodKey of [...new Set([...Object.keys(baseline.months), ...now])].sort()) {
     out.push(await atOneMoment((tx) => compareMonth(tx, baseline, periodKey)));
@@ -314,23 +362,34 @@ async function compareMonth(tx, baseline, periodKey) {
 }
 
 /**
- * Puts one completed month back to what it should hold, in ONE transaction
- * that also reads everyone's current choice. It never brings back someone who
- * has opted out or deleted their account, and changes nothing else.
+ * Puts one closed month back to what it should hold, in ONE transaction that
+ * also reads everyone's current choice. It never brings back someone who has
+ * opted out or deleted their account, and changes nothing else. The month can
+ * have closed before or after any activation: only its saved copy matters.
  *
- * Refuses, by throwing, any month that is not completed for this formula, is
- * not in [baseline], or whose medals someone has to decide.
+ * Refuses, by throwing:
+ *   * a release that has been replaced, or an authority that is damaged;
+ *   * a month that is not closed, or is not in [baseline];
+ *   * a month that was switched after the copy was made. An interrupted switch
+ *     can do that once, and its result is the approved one;
+ *   * a month whose medals someone has to decide.
  */
 async function restoreMonth(baseline, periodKey, options) {
   const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
   const result = await db().runTransaction(async (tx) => {
-    const activation = await readActivation(tx);
-    const firstMonth = activation ? activation.firstMonth : currentMonthKey(nowMs);
-    if (!isMonthPeriod(periodKey) || periodKey >= firstMonth) {
-      return { refused: `${periodKey} is not a completed month` };
+    const scoring = await readScoring(tx);
+    if (scoring.role === Role.SUPERSEDED || scoring.role === Role.UNKNOWN) {
+      return { refused: whyNotScoring(scoring) };
     }
-    if (!baseline.months[periodKey]) return { refused: `${periodKey} is not in this file` };
+    if (!isMonthPeriod(periodKey) || phaseOf(periodKey, nowMs) !== Phase.CLOSED) {
+      return { refused: `${periodKey} is not a closed month` };
+    }
+    const saved = baseline.months[periodKey];
+    if (!saved) return { refused: `${periodKey} is not in this file` };
     const { current, expected, differences, unsure } = await compareMonth(tx, baseline, periodKey);
+    if (switchedAt(current.board) > switchedAt(saved.board)) {
+      return { refused: `${periodKey} was switched after this copy was made` };
+    }
     if (!differences.length) return { writes: 0 };
     if (unsure) return { refused: `someone has to decide the medals of ${periodKey}` };
 
@@ -351,12 +410,11 @@ async function restoreMonth(baseline, periodKey, options) {
     if (changed('medals')) {
       const ref = medalsFs.medalsRef(periodKey);
       const was = (current.medals && current.medals.revision) || 0;
-      const saved = baseline.months[periodKey].medals;
-      if (!saved) ops.push(() => tx.delete(ref));
+      if (!saved.medals) ops.push(() => tx.delete(ref));
       else {
-        ops.push(() => tx.set(ref, Object.assign({}, saved, {
+        ops.push(() => tx.set(ref, Object.assign({}, saved.medals, {
           categories: expected.medals,
-          revision: Math.max(was, saved.revision || 0) + 1,
+          revision: Math.max(was, saved.medals.revision || 0) + 1,
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
         })));
       }
@@ -364,6 +422,7 @@ async function restoreMonth(baseline, periodKey, options) {
     if (changed('formula marker')) {
       ops.push(() => tx.set(boardRef(periodKey), {
         [BOARD_FORMULA_FIELD]: expected.marker || admin.firestore.FieldValue.delete(),
+        [BOARD_GENERATION_FIELD]: expected.generation || admin.firestore.FieldValue.delete(),
       }, { merge: true }));
     }
     if (ops.length > MAX_WRITES) {

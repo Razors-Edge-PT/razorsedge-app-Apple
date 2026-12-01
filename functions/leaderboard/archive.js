@@ -1,24 +1,27 @@
-// Privacy removals, and the results of completed months.
+// Privacy removals, and the results of months that are over.
 //
-// A completed month keeps its original points, rankings and awards for good.
-// No edit, rebuild, formula change or recovery may change them (the "archived"
-// state in board_formula.js). The only exception is the athlete's own privacy:
+// A closed month keeps its original points, rankings and awards for good. No
+// edit, rebuild, formula change or recovery may change them (board_formula.js).
+// The only exception is the athlete's own privacy:
 //
-//   * opting out removes them from every board, completed months included;
+//   * opting out removes them from every board, closed months included;
 //   * deleting the account removes them too, and keeps no copy.
 //
+// Both work in every release, whatever its role, and on every board.
+//
 // ── Opting back in ──────────────────────────────────────────────────────────
-// A live board is rebuilt from the athlete's training. A completed month
-// cannot be: its formula may be gone, and their training may have changed. So
-// opting out first saves exactly what is being removed, in the SAME
-// transaction:
+// A live board is rebuilt from the athlete's training. A closed month cannot
+// be: its formula may be gone, and their training may have changed. So opting
+// out first saves exactly what is being removed, in the SAME transaction:
 //
 //   users/{uid}/showcase/archivedEntries          (server-written, private)
 //       boards.{periodKey} = { entry, age, silver }
 //
 // Opting back in puts those documents back unchanged and deletes the copy.
-// Nothing is re-scored. Only months that were over when the athlete opted out
-// are saved. A month that ended while they were hidden never included them.
+// Nothing is re-scored, and the release that closed the month makes no
+// difference. Only months that were over when the athlete opted out are saved,
+// including one that was still settling, because it can close before they
+// return. A month that ended while they were hidden never included them.
 
 'use strict';
 
@@ -32,9 +35,7 @@ const {
 } = require('./eligibility');
 const {
   BOARD_FORMULA_FIELD,
-  BoardState,
   boardRef,
-  boardStateOf,
   currentMonthKey,
   isBoardPeriod,
 } = require('./board_formula');
@@ -124,15 +125,16 @@ async function removeFromBoards(uid, { nowMs, deleted, alsoDelete }) {
 }
 
 /**
- * Puts back what opting out removed from [uid]'s completed months, exactly as
+ * Puts back what opting out removed from [uid]'s finished months, exactly as
  * it was, and deletes the copy. Does nothing unless they are visible now.
  * Returns the months whose medals need a refresh.
  *
- * A month still on this code's formula is left to the ordinary rebuild. A
- * month whose board has since moved to another formula is never given an
- * entry from the old one.
+ * Only months that were over are ever saved, so each one is closed or still
+ * settling. A settling month can be updated again by the rebuild that opting
+ * in also requests. A month whose board has since moved to another formula is
+ * never given an entry from the old one.
  */
-async function restoreArchivedEntries(uid, nowMs) {
+async function restoreArchivedEntries(uid) {
   if (!isLeaderboardEligibleUid(uid)) return [];
   return db().runTransaction(async (tx) => {
     const [userSnap, savedSnap] = await tx.getAll(userRef(uid), savedRef(uid));
@@ -141,11 +143,10 @@ async function restoreArchivedEntries(uid, nowMs) {
     const saved = savedSnap.get('boards') || {};
     const restore = [];
     for (const p of Object.keys(saved).filter(isMonthPeriod).sort()) {
-      const { state } = await boardStateOf(p, tx, nowMs);
       const [board, entry] = await tx.getAll(boardRef(p), entryRef(p, uid));
       const formula = board.exists ? board.get(BOARD_FORMULA_FIELD) : undefined;
       const sameFormula = !formula || formula === saved[p].entry.formulaVersion;
-      if (state === BoardState.ARCHIVED && sameFormula && !entry.exists) restore.push(p);
+      if (sameFormula && !entry.exists) restore.push(p);
     }
     for (const p of restore) {
       const { entry, age, silver } = saved[p];

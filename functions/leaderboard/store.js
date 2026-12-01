@@ -126,10 +126,27 @@ function legacyDates(live, monthDays) {
 }
 
 /**
+ * Throws an error with `staleDays` set unless every day score in [days] used
+ * this code's formula. A total carries one formula, so adding up any other
+ * would mix formulas and hide it. This can happen while two releases run side
+ * by side. The caller's transaction writes nothing, and a full rebuild must be
+ * requested instead.
+ */
+function assertOneFormula(days, periodKey) {
+  const other = days.find((d) => d && d.formulaVersion !== LEADERBOARD_FORMULA_VERSION);
+  if (!other) return;
+  throw Object.assign(
+    new Error(`a score in ${periodKey} is on ${other.formulaVersion || 'no formula'}`),
+    { staleDays: true },
+  );
+}
+
+/**
  * Publishes the monthly profile snapshot from [monthDays], which must hold
  * every live month. Returns 'set', or 'unchanged' (nothing is written).
  */
 async function publishMonthly(store, live, monthDays) {
+  for (const p of live) assertOneFormula(monthDays.get(p), p);
   const next = monthlySnapshot(live, monthDays, LEADERBOARD_FORMULA_VERSION);
   if (sameDoc(next, await store.getMonthlySnapshot())) return 'unchanged';
   await store.setMonthlySnapshot(next);
@@ -220,6 +237,7 @@ async function recomputeDates(store, dateKeys, v2ByDate) {
   }
 
   for (const p of periods) {
+    assertOneFormula(monthDays.get(p), p);
     const entry = visible ? monthEntryFromDays(store.uid, p, monthDays.get(p), identity) : null;
     if (entry) await store.setEntry(p, entry);
     else await store.deleteEntry(p);
@@ -235,6 +253,7 @@ async function recomputeDates(store, dateKeys, v2ByDate) {
  */
 async function recomputeMonth(store, periodKey) {
   const days = await store.listRePointDaysForPeriod(periodKey);
+  assertOneFormula(days, periodKey);
   const identity = await store.getPublicProfile();
   const visible = await visibleOf(store);
   const entry = visible ? monthEntryFromDays(store.uid, periodKey, days, identity) : null;

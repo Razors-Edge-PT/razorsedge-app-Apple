@@ -10,11 +10,13 @@ const {
   parseArgs, report, inventoryReport, RECOVERY,
 } = require('../scripts/cutover_leaderboard_formula');
 const {
-  planAthlete, planBoard, isSettled, isClosedMonth, asOfKey,
+  planAthlete, planBoard, isSettled, isOver,
   proposedPeriods, boardProblems, recoveryState,
 } = require('../leaderboard/cutover');
-const { activationFrom, currentMonthKey, isBoardPeriod } = require('../leaderboard/board_formula');
-const { keepHeldAgeResult } = require('../leaderboard/age_firestore');
+const {
+  BASE_FORMULA, activationFrom, currentMonthKey, isBoardPeriod, markerFields, roleFrom,
+} = require('../leaderboard/board_formula');
+const { asOfKey, keepHeldAgeResult } = require('../leaderboard/age_firestore');
 const age = require('../leaderboard/age');
 const {
   LEADERBOARD_FORMULA_VERSION: NOW_ON,
@@ -23,6 +25,10 @@ const { EXCLUDED_LEADERBOARD_UIDS } = require('../leaderboard/eligibility');
 
 const OLD = 'lb2-agg2-re4-e1rm1';
 const NOW = Date.UTC(2026, 11, 5); // 5 December 2026
+
+/** This release, once it has been approved. */
+const AUTHORITY = { generation: 1, formulaVersion: NOW_ON };
+const MARKED = markerFields(AUTHORITY);
 
 const day = (dateKey, units, formulaVersion = NOW_ON) => ({
   formulaVersion,
@@ -79,13 +85,13 @@ test('a dry run is the default, and unsafe or unknown options are refused', () =
   }
 });
 
-test('only months that have ended are completed', () => {
-  assert.equal(isClosedMonth('2026-11', NOW), true);
-  assert.equal(isClosedMonth('2026-12', NOW), false);
-  assert.equal(isClosedMonth('all_time', NOW), false);
+test('New Zealand decides which months have ended', () => {
+  assert.equal(isOver('2026-11', NOW), true);
+  assert.equal(isOver('2026-12', NOW), false);
+  assert.equal(isOver('all_time', NOW), false);
   // New Zealand decides: it is already 1 December there.
-  assert.equal(isClosedMonth('2026-11', Date.UTC(2026, 10, 30, 12)), true);
-  assert.equal(isClosedMonth('2026-11', Date.UTC(2026, 10, 30, 10)), false);
+  assert.equal(isOver('2026-11', Date.UTC(2026, 10, 30, 12)), true);
+  assert.equal(isOver('2026-11', Date.UTC(2026, 10, 30, 10)), false);
   assert.equal(asOfKey('2026-11', NOW), '2026-11-30');
   assert.equal(asOfKey('2028-02', Date.UTC(2028, 5, 1)), '2028-02-29');
   assert.equal(asOfKey('2026-12', NOW), '2026-12-05');
@@ -145,7 +151,8 @@ test('the board plan counts ranks and removals, and settles only when nothing is
     board: {},
     ageBoard: null,
     medals: null,
-    closed: false,
+    authority: AUTHORITY,
+    over: false,
     live: true,
     asOf: '2026-12-05',
     ...extra,
@@ -163,7 +170,7 @@ test('the board plan counts ranks and removals, and settles only when nothing is
   const settled = planBoard(P, input({
     entries: new Map([...plan.next].map(([k, v]) => [k, { ...v, updatedAt: 1 }])),
     ages: new Map([...plan.nextAge].map(([k, v]) => [k, { ...v, updatedAt: 1 }])),
-    board: { entryFormulaVersion: NOW_ON },
+    board: MARKED,
     ageBoard: {
       ageModelVersion: age.AGE_MODEL_VERSION, silverUids: [], rankedCount: 0, incompleteCount: 2,
     },
@@ -182,7 +189,7 @@ test('the board plan counts ranks and removals, and settles only when nothing is
     const p = planBoard(P, input({
       entries: plan.next,
       ages: plan.nextAge,
-      board: { entryFormulaVersion: NOW_ON },
+      board: MARKED,
       ageBoard: { ageModelVersion: age.AGE_MODEL_VERSION, silverUids: [], ...counts },
       medals: plan.medals,
     }));
@@ -192,7 +199,7 @@ test('the board plan counts ranks and removals, and settles only when nothing is
   }
   // An empty live board must say zero.
   const empty = (ageBoard) => planBoard(P, input({
-    athletes: [], entries: new Map(), board: { entryFormulaVersion: NOW_ON }, medals: plan.medals, ageBoard,
+    athletes: [], entries: new Map(), board: MARKED, medals: plan.medals, ageBoard,
   })).ageBoard;
   const zero = { silverUids: [], rankedCount: 0, incompleteCount: 0 };
   assert.deepEqual(empty({ ageModelVersion: age.AGE_MODEL_VERSION, silverUids: [], rankedCount: 1 }), zero);
@@ -208,12 +215,31 @@ test('the board plan counts ranks and removals, and settles only when nothing is
   }));
   assert.equal(unmarked.writes, 1);
   assert.equal(isSettled(unmarked), false);
+
+  // The formula alone never makes it this release's board.
+  const right = {
+    entries: plan.next, ages: plan.nextAge, medals: plan.medals,
+    ageBoard: {
+      ageModelVersion: age.AGE_MODEL_VERSION, silverUids: [], rankedCount: 0, incompleteCount: 2,
+    },
+  };
+  for (const [board, authority] of [
+    [{ entryFormulaVersion: NOW_ON }, AUTHORITY], // no generation
+    [{ ...MARKED, entryGeneration: 2 }, AUTHORITY], // another generation
+    [MARKED, { generation: 2, formulaVersion: 'lb2-agg2-re6-e1rm3' }], // another release
+    [{}, { generation: 0, formulaVersion: BASE_FORMULA }], // not approved yet
+    [MARKED, null], // a damaged authority
+  ]) {
+    const p = planBoard(P, input({ ...right, board, authority }));
+    assert.deepEqual([p.open, p.writes], [false, 1], JSON.stringify([board, authority]));
+  }
+  assert.equal(planBoard(P, input({ ...right, board: MARKED })).open, true);
 });
 
 // ── Approval and recovery ───────────────────────────────────────────────────
 
 const approval = (extra) => ({
-  formulaVersion: NOW_ON,
+  ...AUTHORITY,
   firstMonth: '2026-12',
   periods: ['2026-12', '2027-01', 'all_time'],
   approvedOn: '2026-12-05',
@@ -224,10 +250,23 @@ const DONE = { settled: settledAll, published: 1 };
 const board = (periodKey, kind, extra) => ({
   periodKey, kind, marker: null, entries: { [OLD]: 3 }, ages: {}, medals: OLD, ...extra,
 });
-const onNew = { marker: NOW_ON, entries: { [NOW_ON]: 3 }, ages: { [NOW_ON]: 3 }, medals: NOW_ON };
-const inventory = (boards, saved) => ({
-  current: '2026-12', boards, approvalExists: !!saved, approval: saved || null,
-});
+const onNew = {
+  marker: NOW_ON, generation: 1, entries: { [NOW_ON]: 3 }, ages: { [NOW_ON]: 3 }, medals: NOW_ON,
+};
+const BASE = { generation: 0, formulaVersion: BASE_FORMULA };
+const inventory = (boards, saved) => {
+  const authority = saved ? AUTHORITY : BASE;
+  return {
+    current: '2026-12',
+    settling: null,
+    boards,
+    authority,
+    approval: saved || null,
+    approvalExists: !!saved,
+    role: roleFrom(authority, saved || null, !!saved),
+    closedSteps: {},
+  };
+};
 
 test('an approval counts only when it is complete and covers no earlier month', () => {
   assert.ok(activationFrom(approval()));
@@ -235,6 +274,10 @@ test('an approval counts only when it is complete and covers no earlier month', 
     null, {},
     approval({ formulaVersion: OLD }),
     approval({ formulaVersion: undefined }),
+    approval({ generation: undefined }),
+    approval({ generation: 0 }), // generation 0 is never approved
+    approval({ generation: 1.5 }),
+    approval({ generation: '1' }),
     approval({ firstMonth: undefined }),
     approval({ firstMonth: 'all_time' }),
     approval({ firstMonth: '2027-01' }), // it would then cover an earlier month
@@ -256,7 +299,7 @@ test('the proposed boards are this month, the next, any later board and all time
   assert.deepEqual(proposedPeriods(inventory([])), ['2026-12', '2027-01', 'all_time']);
   assert.deepEqual(
     proposedPeriods(inventory([
-      board('2026-11', 'completed'),
+      board('2026-11', 'closed'),
       board('2026-12', 'current'),
       board('2027-04', 'future', { entries: {} }),
       board('all_time', 'all time'),
@@ -267,17 +310,18 @@ test('the proposed boards are this month, the next, any later board and all time
 
 test('a board is a problem only when it uses the new formula the wrong way', () => {
   const ok = [
-    [board('2026-11', 'completed'), null],
-    [board('2026-11', 'completed', { entries: { [OLD]: 2, 'lb2-agg2-re3-e1rm1': 1, '(none)': 1 } }), approval()],
+    [board('2026-11', 'closed'), null],
+    [board('2026-11', 'closed', { entries: { [OLD]: 2, 'lb2-agg2-re3-e1rm1': 1, '(none)': 1 } }), approval()],
     [board('2026-12', 'current', onNew), approval()],
     [board('2027-03', 'future', { ...onNew, ages: {} }), approval()],
     [board('2027-03', 'future', { ...onNew, entries: {}, ages: {}, medals: null }), approval()],
   ];
-  for (const [b, a] of ok) assert.deepEqual(boardProblems(b, a), [], b.periodKey);
+  const problems = (b, a) => boardProblems(b, inventory([b], a));
+  for (const [b, a] of ok) assert.deepEqual(problems(b, a), [], b.periodKey);
 
   const wrong = [
     [board('2026-12', 'current', onNew), null, /not approved/],
-    [board('2026-11', 'completed', onNew), approval(), /not approved/],
+    [board('2026-11', 'closed', onNew), approval(), /not approved/],
     [board('2026-12', 'current', { entries: { [NOW_ON]: 1 } }), approval(), /not marked/],
     [board('2026-12', 'current', { ages: { [NOW_ON]: 1 } }), approval(), /not marked/],
     [board('2026-12', 'current', { medals: NOW_ON }), approval(), /not marked/],
@@ -285,12 +329,15 @@ test('a board is a problem only when it uses the new formula the wrong way', () 
     [board('2026-12', 'current', { ...onNew, entries: { [NOW_ON]: 2, '(none)': 1 } }), approval(), /entries are not/],
     [board('2026-12', 'current', { ...onNew, ages: { [OLD]: 1 } }), approval(), /age entries are not/],
     [board('2026-12', 'current', { ...onNew, medals: OLD }), approval(), /medals are not/],
+    [board('2026-12', 'current', { ...onNew, generation: 2 }), approval(), /approved generation/],
+    [board('2026-12', 'current', { ...onNew, generation: null }), approval(), /do not go together/],
+    [board('2026-12', 'current', { generation: 1 }), approval(), /do not go together/],
   ];
-  for (const [b, a, why] of wrong) assert.match(boardProblems(b, a).join('; '), why);
+  for (const [b, a, why] of wrong) assert.match(problems(b, a).join('; '), why);
 });
 
 test('recovery depends on what the boards hold, and old functions are refused in every state', () => {
-  const old = [board('2026-11', 'completed'), board('2026-12', 'current'), board('all_time', 'all time')];
+  const old = [board('2026-11', 'closed'), board('2026-12', 'current'), board('all_time', 'all time')];
   const start = recoveryState(inventory(old));
   assert.equal(start.state, 'not-started');
   assert.deepEqual(start.waiting, []);
@@ -323,13 +370,26 @@ test('recovery depends on what the boards hold, and old functions are refused in
   assert.match(stray.refusals.join('; '), /mix formulas on 2026-12/);
   const damaged = recoveryState({ ...inventory(old), approvalExists: true });
   assert.equal(damaged.state, 'unclear');
+  const lost = recoveryState({ ...inventory(all, approval()), authority: BASE, role: 'unknown' });
+  assert.equal(lost.state, 'unclear', 'approved, but the authority was lost');
+  assert.match(lost.problems.map((p) => p.problem).join('; '), /do not agree/);
+  const broken = recoveryState({ ...inventory(old), authority: null, role: 'unknown' });
+  assert.match(broken.problems.map((p) => p.problem).join('; '), /authority is damaged/);
+  const replaced = recoveryState({
+    ...inventory(all, approval({ phases: DONE })),
+    authority: { generation: 2, formulaVersion: 'lb2-agg2-re6-e1rm3' },
+    role: 'superseded',
+  });
+  assert.equal(replaced.state, 'superseded', 'even when every step is done');
 
-  for (const s of [start, part, stray, damaged, recoveryState(inventory([]))]) {
+  for (const s of [start, part, stray, damaged, lost, broken, replaced, recoveryState(inventory([]))]) {
     assert.ok(s.refusals.length > 0, s.state);
     assert.ok(RECOVERY[s.state], s.state);
   }
   const text = inventoryReport(inventory([board('2026-12', 'current', { entries: { [NOW_ON]: 1 } })]), stray);
   assert.match(text, /Approved: nothing/);
+  assert.match(text, new RegExp(`Scoring now: generation 0, ${BASE_FORMULA}`));
+  assert.match(text, /This release: candidate/);
   assert.match(text, /PROBLEM 2026-12: it uses the new formula, but is not approved for it/);
 });
 
@@ -338,7 +398,7 @@ test('the report shows counts and hashes, never who', () => {
     athletes: [ready('uid-secret', [day('2026-12-02', 5, OLD)], { dob: '1980-05-01' })],
     entries: new Map([['uid-secret', { uid: 'uid-secret', username: 'Name', totalPointsUnits: 5, formulaVersion: OLD }]]),
     ages: new Map(), board: null, ageBoard: null, medals: null,
-    closed: false, live: true, asOf: '2026-12-05',
+    over: false, live: true, asOf: '2026-12-05',
   });
   const text = report(plan, 450);
   assert.match(text, /BLOCKED by 1/);

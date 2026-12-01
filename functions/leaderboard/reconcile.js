@@ -67,7 +67,8 @@ async function runReconciliation(deps, limits) {
 
   const current = deps.currentPeriodKey();
   for (const p of await deps.listOpenPeriods()) {
-    if (isMonthPeriod(p) && p < current) {
+    const closed = deps.isClosed ? deps.isClosed(p) : p < current;
+    if (isMonthPeriod(p) && closed) {
       await deps.closePeriod(p);
       counts.periodsClosed += 1;
     }
@@ -154,8 +155,9 @@ async function runReconciliation(deps, limits) {
         if (failures.length < 20) failures.push({ periodKey: item.periodKey, error: String(err && err.message) });
       }
     }
-    for (const p of [current, deps.allTimePeriodKey || 'all_time']) {
-      if (done.has(p)) continue;
+    const settling = deps.settlingMonth ? deps.settlingMonth() : null;
+    for (const p of [settling, current, deps.allTimePeriodKey || 'all_time']) {
+      if (!p || done.has(p)) continue;
       try {
         await refresh(p);
       } catch (err) {

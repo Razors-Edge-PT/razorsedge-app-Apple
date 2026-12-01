@@ -357,6 +357,13 @@ async function stepLbMonths(io, job) {
  * Runs ONE bounded step of the athlete's active job. Returns
  * { done: boolean, phase, committed }. Never throws for a step failure: the
  * failure is recorded on the job (attempts / lastError / status 'error').
+ *
+ * There are two exceptions:
+ *   * If this release has been replaced, it throws and leaves the job as it
+ *     is. The worker's event is then retried, or the daily job nudges the job,
+ *     until the current release runs it.
+ *   * If a day score is on another formula (leaderboard/store.js), the whole
+ *     job starts again, which scores every day with this one.
  */
 async function rebuildStep(io) {
   const job = await io.getJob();
@@ -396,6 +403,12 @@ async function rebuildStep(io) {
     const after = await io.getJob();
     return { done: !isActive(after), phase: after && after.phase, committed: !!committed };
   } catch (err) {
+    if (err.superseded) throw err;
+    if (err.staleDays) {
+      const committed = await io.unit(job, async ({ job: fresh }) =>
+        newJob(fresh, { mode: 'full', reason: 'mixed-days' }, io.now()));
+      return { done: false, phase: Phase.DAYS, committed: !!committed };
+    }
     const attempts = (job.attempts || 0) + 1;
     await io.unit(job, async () => ({
       attempts,
