@@ -23,6 +23,7 @@ const { canonicalJson, memoryStore, rebuildAll } = require('./store');
 const { dayDocIdV2, isCurrentState } = require('./store_v2');
 const { summarizeWorkoutDayV2 } = require('./reducer_v2');
 const { scoringSexOf } = require('./re_points');
+const { matchRecords, recordDayKey } = require('./saved_records');
 const { replay } = require('./rebuild_dry_run');
 const { isActive } = require('./rebuild_job');
 const {
@@ -339,44 +340,31 @@ function entryDifference(want, have) {
 
 /**
  * Counts the workouts whose id is not a date (pure). Scoring has never used
- * them, and this does not change that. It only shows whether any holds a set
- * that is recorded nowhere else:
- *   ineligible  no exercise that earns RE Points
- *   noDate      no usable date
- *   duplicate   the workout for its date already holds the same best sets
- *   unique      at least one of its best sets is not there. Needs a decision.
+ * them, and this does not change that. Each is counted once:
+ *   nonScoring  no exercise that earns RE Points. It can still be the only
+ *               record of that training.
+ *   noDate      its day cannot be known
+ *   exact, ambiguous, wrongDay, similar, unique
+ *               how ALL its sets compare with the athlete's other records
+ *               (saved_records.js), and not only its best ones. Two records
+ *               can share a best set while one holds training found nowhere
+ *               else.
+ *
+ * These counts are never evidence that a workout can be changed or deleted,
+ * not even an exact one. That needs its own review and approval.
  */
 function classifyLegacyWorkouts(allWorkouts, sex) {
-  const out = { total: 0, ineligible: 0, noDate: 0, duplicate: 0, unique: 0 };
-  const byDate = new Map(allWorkouts.filter(([id]) => DATE_KEY_RE.test(id)));
+  const out = {
+    total: 0, nonScoring: 0, noDate: 0, exact: 0, ambiguous: 0, wrongDay: 0, similar: 0, unique: 0,
+  };
   const options = { bodyweight: null, sex: scoringSexOf(sex) };
-  const bestSets = (day) => ['bestE1rm', 'heaviest', 'bestPoints']
-    .map((f) => day[f])
-    .filter(Boolean)
-    .map((s) => `${s.weight}x${s.reps}`);
+  const matches = matchRecords(allWorkouts);
   for (const [id, data] of allWorkouts) {
-    if (DATE_KEY_RE.test(id)) continue;
+    if (!matches.has(id)) continue; // a day's own record
     out.total += 1;
-    const raw = data && data.date;
-    const text = raw && typeof raw.toDate === 'function' ? raw.toDate().toISOString() : String(raw || '');
-    const dateKey = text.slice(0, 10);
-    const mine = summarizeWorkoutDayV2(DATE_KEY_RE.test(dateKey) ? dateKey : '2000-01-01', data, options);
-    if (!Object.keys(mine).length) out.ineligible += 1;
-    else if (!DATE_KEY_RE.test(dateKey)) out.noDate += 1;
-    else {
-      const other = byDate.has(dateKey)
-        ? summarizeWorkoutDayV2(dateKey, byDate.get(dateKey), options)
-        : {};
-      const held = (slot) => {
-        if (!other[slot]) return false;
-        const sets = new Set([
-          ...bestSets(other[slot]),
-          ...(other[slot].sets || []).map((s) => `${s.weight}x${s.reps}`),
-        ]);
-        return bestSets(mine[slot]).every((s) => sets.has(s));
-      };
-      out[Object.keys(mine).every(held) ? 'duplicate' : 'unique'] += 1;
-    }
+    const dateKey = recordDayKey(id, data && data.date) || '2000-01-01';
+    const scores = Object.keys(summarizeWorkoutDayV2(dateKey, data, options)).length > 0;
+    out[scores ? matches.get(id) : 'nonScoring'] += 1;
   }
   return out;
 }

@@ -44,6 +44,10 @@ async function lifter(uid) {
   await makeV1Old(uid);
 }
 
+// Other specs share this emulator. An approval or an old board left behind would
+// rightly make the guard hold theirs.
+test.after(() => reset());
+
 // ── The V1 rebuild ──────────────────────────────────────────────────────────
 
 test('a V1 rebuild keeps every insert, edit and delete, whenever it is saved', async () => {
@@ -347,21 +351,38 @@ test('workouts not saved under a date are counted, and never scored', async () =
   await athlete('amy', 100);
   const col = db().collection('users').doc('amy').collection('workouts');
   const before = JSON.stringify((await lb.daysCol('amy').get()).docs.map((d) => d.data()));
-  const legacy = [
-    { date: `${LIVE}-01T00:00:00.000`, ...workout([BENCH, 100, 5]) }, // already saved
-    { date: `${LIVE}-01T00:00:00.000`, ...workout([BENCH, 190, 5]) }, // a set found nowhere else
-    { date: admin.firestore.Timestamp.fromMillis(Date.UTC(2025, 4, 6)), ...workout([SQUAT, 99, 5]) },
-    { ...workout([BENCH, 100, 5]) }, // no date
-    { date: `${LIVE}-01T00:00:00.000`, exercises: [{ exerciseId: 'other', name: 'Plank', sets: [] }] },
-  ];
-  for (const data of legacy) await col.add(data);
+  // Amy's own records: bench 100 x 5 and squat 140 x 3 on the 1st of the live
+  // month, and bench 100 x 5 on the 5th of the closed one.
+  const date = `${LIVE}-01T00:00:00.000`;
+  const { exercises: [bench, squat] } = workout([BENCH, 100, 5], [SQUAT, 140, 3]);
+  const { exerciseId, ...squatWithNoId } = squat;
+  const legacy = {
+    a_exact: { date, exercises: [squat, bench] },
+    b_bestSetsAndOneMore: { date, ...workout([BENCH, 100, 5], [SQUAT, 140, 3], [BENCH, 52.5, 10]) },
+    c_byName: { date, exercises: [bench, squatWithNoId] },
+    d_newSet: { date, ...workout([BENCH, 190, 5]) },
+    e_otherDay: {
+      date: admin.firestore.Timestamp.fromMillis(Date.UTC(2025, 4, 6)), ...workout([SQUAT, 99, 5]),
+    },
+    f_noDate: workout([BENCH, 100, 5]),
+    g_nonScoring: { date, exercises: [{ exerciseId: 'other', name: 'Plank', sets: [] }] },
+    h_dayAfter: { date: `${CLOSED}-06T00:00:00.000`, ...workout([BENCH, 100, 5]) },
+  };
+  for (const [id, data] of Object.entries(legacy)) await col.doc(id).set(data);
+  const saved = JSON.stringify((await col.get()).docs.map((d) => [d.id, d.data()]));
   const { legacy: counts, problems } = await checkV2('amy');
-  assert.deepEqual(counts, { total: 5, ineligible: 1, noDate: 1, duplicate: 1, unique: 2 });
+  assert.deepEqual(counts, {
+    total: 8, nonScoring: 1, noDate: 1, exact: 1, ambiguous: 1, wrongDay: 1, similar: 1, unique: 2,
+  });
   assert.deepEqual(problems, [], 'and they change nothing');
   assert.equal(JSON.stringify((await lb.daysCol('amy').get()).docs.map((d) => d.data())), before);
-  assert.deepEqual(classifyLegacyWorkouts([], null),
-    { total: 0, ineligible: 0, noDate: 0, duplicate: 0, unique: 0 });
+  assert.deepEqual(classifyLegacyWorkouts([], null), {
+    total: 0, nonScoring: 0, noDate: 0, exact: 0, ambiguous: 0, wrongDay: 0, similar: 0, unique: 0,
+  });
   const out = runScript('backfill_profile_showcase_v2.js', ['--verify']).out;
-  assert.match(out, /never scored\)\n {2}total: 5/);
-  assert.match(out, /Decide what to do with the unique and noDate ones/);
+  assert.match(out, /never scored\)\n {2}total: 8/);
+  assert.match(out, /never\n {2}show that a workout can be changed or deleted/);
+  for (const id of Object.keys(legacy)) assert.ok(!out.includes(id), 'counts only');
+  assert.equal(JSON.stringify((await col.get()).docs.map((d) => [d.id, d.data()])), saved,
+    'no workout was changed');
 });

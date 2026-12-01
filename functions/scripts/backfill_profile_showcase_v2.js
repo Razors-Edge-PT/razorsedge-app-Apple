@@ -221,8 +221,9 @@ async function main() {
     // For information only: scoring has never used these (replay_check.js).
     process.stdout.write('\nWORKOUTS NOT SAVED UNDER A DATE (never scored)\n');
     for (const [k, v] of Object.entries(legacy)) process.stdout.write(`  ${k}: ${v}\n`);
-    if (legacy.unique || legacy.noDate) {
-      process.stdout.write('  Decide what to do with the unique and noDate ones before the cut-over.\n');
+    if (legacy.total) {
+      process.stdout.write('  Decide what to do with each group before the cut-over. These counts never\n' +
+        '  show that a workout can be changed or deleted, not even an exact one.\n');
     }
     const clean = counts.verifiedMismatch === 0 && counts.errors === 0;
     process.stdout.write(`\nVerification: ${clean ? 'CLEAN' : 'NOT CLEAN'}\n`);
