@@ -192,11 +192,13 @@ async function stepDays(io, job) {
     const existing = await v2.listDaysInRange(from, nextFrom);
     const produced = new Set();
     let latest = job.latestDateKey || '';
-    for (const [dateKey, data] of rows) {
+    for (const [dateKey, data, savedMs] of rows) {
       const bw = bwByDate.has(dateKey)
         ? bwByDate.get(dateKey)
         : (await io.v2.bodyweightsForDates([dateKey])).get(dateKey) || null;
       const next = summarizeWorkoutDayV2(dateKey, data, { bodyweight: bw, sex });
+      // The commit time of this workout version (closing.js).
+      if (Number.isFinite(savedMs)) for (const slot of Object.keys(next)) next[slot].sourceMs = savedMs;
       for (const slot of Object.keys(next)) {
         produced.add(`${slot}__${dateKey}`);
         const prev = existing.find((d) => d.slot === slot && d.dateKey === dateKey);
@@ -405,7 +407,8 @@ async function rebuildStep(io) {
     const after = await io.getJob();
     return { done: !isActive(after), phase: after && after.phase, committed: !!committed };
   } catch (err) {
-    if (err.superseded) throw err;
+    // Replaced, or no positive authority: the job is left exactly as it is.
+    if (err.superseded || err.indeterminate) throw err;
     if (err.staleDays) {
       const committed = await io.unit(job, async ({ job: fresh }) =>
         newJob(fresh, { mode: 'full', reason: 'mixed-days' }, io.now()));

@@ -22,15 +22,20 @@ leaderboards/{periodKey}                { entryFormulaVersion, entryGeneration, 
 All three are written only by the server. Clients cannot read the first two, and can only read the third. **The existing rules already cover this.**
 
 - **The authority** names the one release that may score. Only an approval changes it, in the same transaction that saves the approval. The generation only ever goes up, and a formula can be approved only once.
-- **With no authority document,** the generation is 0: `lb2-agg2-re4-e1rm1`, the formula 1.7.61 used. It was never approved, and it never marked its boards.
-- **If the documents are damaged or disagree,** every board is held. Nothing guesses.
+- **Generation 0** is `lb2-agg2-re4-e1rm1`, the formula 1.7.61 used. It was never approved, and it never marked its boards. It exists only as an **explicit document** that `cutover_leaderboard_formula.js --bootstrap --apply` creates once, before the guard release is deployed. That command refuses if any approval exists or any board is marked. 1.7.61 never reads the document.
+- **A missing authority is never generation 0.** It means the authority was lost. A damaged one, or one whose own approval is missing or carries another generation, means the same. All of them are **indeterminate** (CR01.a):
+  - every board is held;
+  - no release writes private scoring data, hands an athlete over, or advances a rebuild job;
+  - privacy removals still run.
+
+  The event is retried. The workouts themselves are never touched, so a rebuild after the authority is repaired loses nothing. Nothing guesses.
 
 | Role | When | What it may do |
 |---|---|---|
-| **Active** | The authority names its formula. From generation 1, the approval must have the same generation. | Score |
-| **Candidate** | It has never been approved, and its version is **newer** than the authority's | Prepare private data. Score nothing. |
-| **Superseded** | Any other release. The authority has moved on from it, or a later release was approved before it was. | Score nothing and rebuild nothing. Hand training over (below). |
-| **Unknown** | The documents disagree | Score nothing |
+| **Active** | The authority names its formula. From generation 1, the approval must have the same generation. | Score, and write private data |
+| **Candidate** | It has never been approved, its version is **newer** than the authority's, and the authority is confirmed (generation 0, or its own approval agrees with it) | Prepare private data. Score nothing. |
+| **Superseded** | Any other release, under a confirmed authority. The authority has moved on from it, or a later release was approved before it was. | Score nothing and rebuild nothing. Hand training over (below). |
+| **Unknown** | The authority is missing or damaged, or it and an approval disagree | Score nothing, write nothing private, hand nothing over |
 
 **Newer** means that no version number in the formula is lower, and at least one is higher. Version numbers are never reused, so a release that was passed over can never be approved. If it stayed a candidate, it would keep taking training that the active release never sees.
 
@@ -45,7 +50,7 @@ A superseded worker leaves the job exactly as it is. If nothing else starts it, 
 
 ## 2. When a month closes
 
-This uses the New Zealand clock and **nothing that is stored**, so nothing can keep a month open.
+This uses the New Zealand clock and **nothing that is stored**, so nothing can keep a month open. **What counts is when a change was saved**, not when it is processed (CR02.a). A change saved before noon on the 1st counts, even if its trigger arrives after noon. A change saved at or after noon never counts.
 
 | Phase | When | What can change it |
 |---|---|---|
@@ -59,10 +64,47 @@ This uses the New Zealand clock and **nothing that is stored**, so nothing can k
 - **While a month settles,** its age scores, silver and medals still follow its entries. Ages are taken on **the last day of the month**. At 3:30 am, the nightly job retries waiting work, and logs an error if anything is left. That leaves hours to fix it before noon.
 - **After a month closes,** later changes to its training never change its result. They still count for the athlete's profile, personal analytics and All Time.
 
+### The closing window and the eligible state
+A month's **closing window** runs from its noon deadline until the end of the next month (`closingWindowMonth`). In the window, the month's board can still take an entry, age entry and medals, but **only ones worked out from each athlete's eligible state**, in the same transaction (`boardStateOf(…, { eligible: true })`). That is how a change saved at 11:59 and delivered at 12:01 is still placed. Nothing else writes to the board. After the window, the month is final.
+
+**An athlete's eligible state.** Until something they save at or after the deadline would change their scores for that month, their stored day scores **are** their eligible state. The first such change creates
+
+```
+users/{uid}/showcase/closing-{periodKey}
+```
+
+in the same transaction, **before** that change is applied. Only the active release creates it, and only for a month whose board is its own: switched to it, or approved and waiting for its switch. It is server-only, the owner can read it, and the existing rules already cover it. It holds:
+- the day score of each date's last version saved before the deadline, on the writer's formula;
+- the bodyweight used for every date;
+- sex, birth date and visibility as they were when the month closed.
+
+Every writer of a scoring input creates it: the workout trigger, the weigh-in and sex triggers, the birth-date and visibility triggers, and the rebuild worker.
+
+**Commit times decide.** Every Firestore update time and event time is read through `board_formula.clock`. A date's version is replaced only by **newer** evidence:
+
+| Evidence | Final? |
+|---|---|
+| The workout as stored now, when it was saved before the deadline | Yes |
+| The before-image of the first change after the deadline, when that image was saved before it | Yes |
+| A pre-close save or deletion delivered late, newer than the version held | No |
+| What was processed when the record was created | No |
+
+A final version is never replaced. Two final versions that disagree, a weigh-in edited after the deadline, or a late pre-close weigh-in, sex, birth-date or visibility change after the record exists all mark the record **`unresolved`**, log an error, and are reported. A switch then refuses the month. Nothing is guessed, and nothing falls back to current data.
+
+V2 contributions record `sourceMs`, the commit time of the workout version they came from. It is private. It never decides whether a day changed, and the replay check ignores it.
+
+**Workouts, not events.** Every workout transaction derives V1 and V2 from the workout **as stored now**, read inside it (CR04.a). The event only says when the change was saved and what it replaced. A duplicate, delayed or reordered delivery then always converges on the latest saved workout, and a deleted workout can never come back.
+
+**Time is read again by every attempt (CR02.b).** `approve`, `switchBoard`, `settleBoard`, `publishLive` and every trigger transaction read the clock inside each attempt. An approval retried after midnight on the 1st sees the new month and refuses. A switch retried after noon uses the eligible state.
+
 ### A switch that was interrupted
-This is the **only** exception. If an approved month closes before its switch, its board is missing the training saved while it was held. The cut-over command can still switch it, but:
+This is the **only** exception. If an approved month closes before its switch, its board is missing the training saved while it was held. The cut-over command can still switch it, **from each athlete's eligible state** (hidden at the deadline means not listed), but:
 - **only while it is the month before the current one.** After that it has **lapsed**. It keeps its old result for good, and is reported. The other boards can still finish.
 - **only once.** The transaction that switches it also records it as settled.
+- **only when every change around the deadline is placed.** It refuses the whole board, and reports how many athletes are affected, if:
+  - a record is `unresolved` or on another formula;
+  - a workout in the month was saved after the deadline and is still waiting to be processed;
+  - a recalculation is queued.
 
 Triggers and rebuilds can never use this exception. A month that switched before it closed is already final, so it is only recorded. None of these months is ever compared with later training.
 
@@ -103,16 +145,17 @@ The marker decides a board's formula, not its entries. So one late entry from an
 
 | Writer | How it follows the rules |
 |---|---|
-| Workout, weigh-in and sex triggers, the rebuild worker and the retry queue | `leaderboardStore.setEntry` and `deleteEntry` check the authority and month phase. Every private write also checks that its release has not been replaced. |
+| Workout, weigh-in and sex triggers, the rebuild worker and the retry queue | `leaderboardStore.setEntry` and `deleteEntry` check the authority and month phase. Every private write needs positive authority (`assertMayWritePrivate`). The workout transactions read the stored workout. Each writer creates the closing record before applying a change saved after a deadline. During a closing window, entries come only from the eligible state (`writeEligible`). |
 | Opting out, deletion and excluded accounts (`archive.js`) | Always allowed, because they only remove |
 | Opting back in (`archive.js`) | Restores exact copies. It never re-scores. |
 | Names and photos | Live boards only, and never scores |
-| Age trigger and nightly age job | Live and settling months, and All Time. On a closed month, they can only remove. |
-| Medals | Worked out only from the entries. A board this release cannot score keeps its formula. A closed month that had no medals never gains any. |
+| Age trigger and nightly age job | Live and settling months, and All Time. In a closing window, from the eligible state only (days, birth date and visibility at the deadline). Otherwise, on a closed month, they can only remove. |
+| Medals | Worked out only from the entries. A board this release cannot score keeps its formula. In its closing window, a board that is this release's follows its eligible entries. After that, a closed month that had no medals never gains any. |
 | Nightly job | Finishes any clean-up that was left part-way. Then it does nothing more if its release has been replaced. Opens only boards the active release may open. |
 | Cleaning up after a removal (the trigger, and the hourly and nightly jobs) | Always allowed. Works only from the current entries, and never scores. See above. |
 | Publishers | Copy stored entries and never score. They have their own fence (`age_firestore.js`). |
-| Cut-over (`cutover.js`) | Every step checks the authority, in the same transaction as its write |
+| Cut-over (`cutover.js`) | Every step checks the authority, in the same transaction as its write, with the time of that attempt. An interrupted month is switched only from eligible states. |
+| Visibility and birth-date triggers | After a deadline, they first record the eligible state with the value from before the change (`closing.noteInputChange`). Privacy runs first. |
 | Archive copy and repair (`archive_baseline.js`) | The copy reads everything **twice**, and starts again if anything changed. The repair works on any closed month in the file. It refuses a replaced release, and a board that was switched after the copy was made. |
 | `backfill_leaderboard_medals.js`, `backfill_month_exercise_breakdown.js` | Change only boards that are open to the active release |
 
@@ -142,6 +185,10 @@ The only scoring differences between P and G are the curve and its two version n
 | What | Where |
 |---|---|
 | Phases, roles, board ownership, interrupted switches and handing over | `functions/test/leaderboard_lifecycle.test.js` |
+| Positive authority: lost, damaged and disagreeing documents (CR01.a) | `functions/test/leaderboard_authority.test.js`, and the emulator lifecycle spec |
+| Closing by save time: evidence, final versions, unresolved (CR02.a) | `functions/test/leaderboard_closing.test.js` |
+| Interrupted switch, late pre-close saves, ordinary closing window and retried attempts (CR02.a, CR02.b) | `functions/test-emulator/leaderboard_closing.spec.js` |
+| Delivery order, duplicates and deletions (CR04.a) | `functions/test-emulator/showcase_event_order.spec.js` |
 | The rules with real writes, across several month ends | `functions/test-emulator/leaderboard_lifecycle.spec.js` |
 | **The real 1.7.61, P and G running together,** with every board checked after each step | `functions/test-emulator/leaderboard_mixed_release.spec.js` (needs the full git history) |
 | Cleaning up after someone leaves, stopped at every step, and slow publishers | `functions/test-emulator/leaderboard_withdrawal.spec.js` |

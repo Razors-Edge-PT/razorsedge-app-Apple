@@ -50,12 +50,16 @@ function db() {
 }
 const dataOf = (snap) => (snap && snap.exists ? snap.data() : null);
 
-/** [doc] without the stamps that change on every write. */
+/**
+ * [doc] without the stamps that change on every write. `sourceMs` records
+ * WHEN the workout version was saved (closing.js), never what it scores.
+ */
 function bare(doc) {
   if (!doc) return null;
   const copy = Object.assign({}, doc);
   delete copy.updatedAt;
   delete copy.updatedAtMs;
+  delete copy.sourceMs;
   return copy;
 }
 const same = (a, b) => canonicalJson(bare(a)) === canonicalJson(bare(b));
@@ -285,7 +289,8 @@ async function checkV2(uid, { nowMs, periods, planEntry } = {}) {
     ));
   }
 
-  const hasAccount = !!a.user || !!a.publicData;
+  // The account is users/{uid}, as for the boards (CR05.b).
+  const hasAccount = !!a.user;
   const visible = isLeaderboardVisible(a.user);
   const shown = hasAccount && visible && isLeaderboardEligibleUid(uid);
   for (const periodKey of periods || []) {

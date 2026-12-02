@@ -55,6 +55,7 @@ test('a dry run is the default, and unsafe or unknown options are refused', () =
     apply: false,
     verify: false,
     inventory: false,
+    bootstrap: false,
     help: false,
   });
   assert.deepEqual(
@@ -263,7 +264,8 @@ const inventory = (boards, saved) => {
     authority,
     approval: saved || null,
     approvalExists: !!saved,
-    role: roleFrom(authority, saved || null, !!saved),
+    // A consistent authority: generation 0, or confirmed by its approval.
+    role: roleFrom(authority, saved || null, !!saved, true),
     closedSteps: {},
   };
 };
@@ -374,7 +376,7 @@ test('recovery depends on what the boards hold, and old functions are refused in
   assert.equal(lost.state, 'unclear', 'approved, but the authority was lost');
   assert.match(lost.problems.map((p) => p.problem).join('; '), /do not agree/);
   const broken = recoveryState({ ...inventory(old), authority: null, role: 'unknown' });
-  assert.match(broken.problems.map((p) => p.problem).join('; '), /authority is damaged/);
+  assert.match(broken.problems.map((p) => p.problem).join('; '), /authority is missing or damaged/);
   const replaced = recoveryState({
     ...inventory(all, approval({ phases: DONE })),
     authority: { generation: 2, formulaVersion: 'lb2-agg2-re6-e1rm3' },

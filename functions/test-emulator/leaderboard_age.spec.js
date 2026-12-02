@@ -25,6 +25,8 @@ test.before(() => {
   if (!admin.apps.length) admin.initializeApp({ projectId: process.env.GCLOUD_PROJECT || 'rules-test' });
   ageFs = require('../leaderboard/age_firestore');
   age = require('../leaderboard/age');
+  // Private scoring writes need positive authority (CR01.a).
+  return require('./helpers/activation').bootstrapLegacyAuthority();
 });
 
 const db = () => admin.firestore();

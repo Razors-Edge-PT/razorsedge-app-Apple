@@ -67,14 +67,16 @@ const {
   ALL_TIME_PERIOD,
   isMonthPeriod,
   identityOf,
+  monthEntryFromDays,
   sameIdentity,
 } = require('./reducer');
 const { liveWindow, nextPeriodKey } = require('./monthly_performance');
 const {
   BoardState,
   Phase,
-  assertNotSuperseded,
+  assertMayWritePrivate,
   boardStateOf,
+  closingWindowMonth,
   currentMonthKey,
   heldBoards,
   isBoardPeriod,
@@ -83,7 +85,7 @@ const {
   settlingMonth,
 } = require('./board_formula');
 const archive = require('./archive');
-const { isBuilt, applyRequest, refreshAllTime } = require('./store');
+const { isBuilt, applyRequest, refreshAllTime, sameDoc } = require('./store');
 const { runReconciliation, requestsOfItem, mergeQueueItem } = require('./reconcile');
 const medalsFs = require('./medals_firestore');
 const { medalSnapshotNames } = require('./medals');
@@ -154,6 +156,8 @@ function currentPeriodKey(nowMs) {
 function leaderboardStore(uid, reader, nowMs) {
   const v2 = showcaseFs.bufferedStore(uid, reader, showcaseFs.LAYOUT_V2);
   const pending = new Map();
+  // Day scores queued in this transaction: dateKey -> doc, or null (deleted).
+  const dayOverlay = new Map();
   let profile;
   let visible; // undefined until read: setEntry refuses to publish before
   let showcaseV2;
@@ -228,9 +232,11 @@ function leaderboardStore(uid, reader, nowMs) {
       return docs(await reader.query(daysCol(uid)));
     },
     async setRePointDay(d, doc) {
+      dayOverlay.set(d, doc);
       queueSet(daysCol(uid).doc(d), Object.assign({}, doc, { updatedAt: serverTime() }));
     },
     async deleteRePointDay(d) {
+      dayOverlay.set(d, null);
       queueDelete(daysCol(uid).doc(d));
     },
     async setEntry(p, entry) {
@@ -250,8 +256,10 @@ function leaderboardStore(uid, reader, nowMs) {
         return;
       }
       // After the removals above, which must always happen. A held or archived
-      // board keeps the entry it has (board_formula.js).
+      // board keeps the entry it has (board_formula.js), except in its
+      // closing window, from the eligible state only.
       const { state, open } = await boardStateOf(p, reader, nowMs);
+      if (state === BoardState.ARCHIVED) return this.writeEligible(p);
       if (state !== BoardState.OPEN) return;
       if (open) queueSet(periodRef(p), open, { merge: true });
       queueSet(entryRef(p, uid), Object.assign({}, entry, { updatedAt: serverTime() }));
@@ -260,8 +268,49 @@ function leaderboardStore(uid, reader, nowMs) {
     // left to score never changes a completed result.
     async deleteEntry(p) {
       const shown = isLeaderboardEligibleUid(uid) && (await this.getLeaderboardVisible());
-      if (shown && (await boardStateOf(p, reader, nowMs)).state === BoardState.ARCHIVED) return;
+      if (shown && (await boardStateOf(p, reader, nowMs)).state === BoardState.ARCHIVED) {
+        return this.writeEligible(p);
+      }
       queueDelete(entryRef(p, uid));
+    },
+    /**
+     * A closed month in its closing window (closing.js): the entry is worked
+     * out again from the athlete's ELIGIBLE state for it, never from the
+     * caller's current scores. A change saved before the deadline but
+     * processed after it is placed this way, and nothing saved after it can
+     * be. Outside the window, or on a board that is not this release's, it
+     * does nothing.
+     */
+    async writeEligible(p) {
+      if (closingWindowMonth(nowMs) !== p) return;
+      if ((await boardStateOf(p, reader, nowMs, { eligible: true })).state !== BoardState.OPEN) return;
+      const closing = require('./closing');
+      // Without a closing record, the stored day scores, with any this
+      // transaction has just worked out.
+      const current = new Map((await this.listRePointDaysForPeriod(p)).map((d) => [d.dateKey, d]));
+      for (const [d, doc] of dayOverlay) {
+        if (!d.startsWith(`${p}-`)) continue;
+        if (doc) current.set(d, doc);
+        else current.delete(d);
+      }
+      const eligible = await closing.eligibleState(reader, uid, p, [...current.values()]);
+      const why = closing.whyNotUsable(eligible.record);
+      if (why) {
+        logger.error('closing: an eligible entry could not be worked out', { uid, periodKey: p, why });
+        return;
+      }
+      // A total never mixes formulas (store.js). A rebuild puts it right.
+      if (eligible.days.some((d) => d.formulaVersion !== LEADERBOARD_FORMULA_VERSION)) return;
+      const next = eligible.visible
+        ? monthEntryFromDays(uid, p, eligible.days, await this.getPublicProfile())
+        : null;
+      const prev = await reader.get(entryRef(p, uid));
+      if (!next) {
+        if (prev.exists) queueDelete(entryRef(p, uid));
+        return;
+      }
+      if (prev.exists && sameDoc(prev.data(), next)) return;
+      queueSet(entryRef(p, uid), Object.assign({}, next, { updatedAt: serverTime() }));
     },
     liveMonths: () => liveWindow(currentPeriodKey(nowMs)),
     async getMonthlySnapshot() {
@@ -292,7 +341,7 @@ async function applyRequestForUser(uid, request, nowMs) {
   const req = request || {};
   const result = await rebuildInstead(uid, () => db().runTransaction(async (tx) => {
     const reader = showcaseFs.transactionReader(tx);
-    await assertNotSuperseded(reader);
+    await assertMayWritePrivate(reader);
     const store = leaderboardStore(uid, reader, nowMs);
     const job = await store.getRebuildJob();
     const { isActive } = require('../showcase/rebuild_job');
@@ -486,7 +535,7 @@ async function refreshAllTimeForUser(uid, reason) {
   const res = await db().runTransaction(async (tx) => {
     const reader = showcaseFs.transactionReader(tx);
     // Throwing makes the trigger retry until the current release handles it.
-    await assertNotSuperseded(reader);
+    await assertMayWritePrivate(reader);
     const store = leaderboardStore(uid, reader);
     const r = await refreshAllTime(store);
     await store.flush();
@@ -703,19 +752,28 @@ async function refreshMedalBoards(periodKeys, reason) {
  *             entries back on completed months (archive.js)
  *   deleted → withdrawUser, keeping no copy
  */
-async function handleVisibilityWrite(uid, before, after, nowMs) {
+async function handleVisibilityWrite(uid, before, after, nowMs, eventTimeMs) {
   if (before && !after) {
     const gone = await withdrawUser(uid, nowMs, { deleted: true });
     return gone ? 'deleted' : 'ignored';
   }
   if (isLeaderboardVisible(before) === isLeaderboardVisible(after)) return 'ignored';
   if (!isLeaderboardEligibleUid(uid)) return 'excluded';
+  // After a month's deadline, its eligible state keeps the choice the athlete
+  // had when it closed (closing.js): someone hidden then never joins it.
+  const noteClosing = () => require('./closing').noteInputChange(uid, 'visibility', {
+    timeMs: Number.isFinite(eventTimeMs) ? eventTimeMs : null,
+    pre: { visible: isLeaderboardVisible(before) },
+  });
   const [snap] = await db().getAll(userRef(uid), { fieldMask: [LEADERBOARD_VISIBLE_FIELD] });
   if (!isLeaderboardVisible(snap.exists ? snap.data() : null)) {
+    // Privacy first: nothing may delay a withdrawal.
     const res = await withdrawUser(uid, nowMs);
     logger.info('leaderboard visibility: withdrawn', { uid, boards: res ? res.entries.length : 0 });
+    await noteClosing();
     return 'withdrawn';
   }
+  await noteClosing();
   await showcaseFs.requestRebuildFor(uid, { mode: 'leaderboard', reason: 'visible' });
   await refreshMedalBoards(await archive.restoreArchivedEntries(uid), 'restore');
   logger.info('leaderboard visibility: rebuild requested', { uid });
@@ -731,7 +789,8 @@ const leaderboardOnVisibilityWrite = onDocumentWritten(
     const uid = event.params.uid;
     const side = (s) => (s && s.exists ? s.data() : null);
     try {
-      await handleVisibilityWrite(uid, side(event.data && event.data.before), side(event.data && event.data.after));
+      await handleVisibilityWrite(uid, side(event.data && event.data.before), side(event.data && event.data.after),
+        undefined, require('./closing').eventMs(event));
     } catch (err) {
       logger.error('leaderboardOnVisibilityWrite failed', { uid, error: err });
       throw err;
@@ -925,7 +984,7 @@ async function runDailyLeaderboardMaintenance(nowMs, deps) {
   if (!deps) {
     // Privacy comes first, and never depends on which release this is.
     await finishPendingWithdrawals(50, nowMs);
-    await assertNotSuperseded();
+    await assertMayWritePrivate();
   }
   const d = deps || {
     settling: unsettledWork,

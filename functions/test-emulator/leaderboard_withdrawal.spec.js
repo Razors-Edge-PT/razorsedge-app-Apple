@@ -344,9 +344,20 @@ test('a publisher starts again if an account it would show is deleted after its 
   assert.deepEqual([result.outcome, result.attempts], ['published', 2]);
 });
 
-test('an entry whose account was already gone when it was read can still be published', async () => {
+// CR05.b: the account is users/{uid}. A public profile that outlives it, or
+// an entry its removal has not reached yet, never puts them back on show.
+test('an entry whose account was already gone when it was read is never published', async () => {
   await team();
+  // The account has gone, its public profile survives, and its removal has
+  // not run yet: its entries are all still there.
   await db().collection('users').doc('cat').delete();
-  const result = await ageFs.publishBoard(LIVE);
-  assert.deepEqual([result.outcome, result.attempts], ['published', 1]);
+  assert.ok((await traces('cat')).includes(`leaderboards/${LIVE}/entries/cat`));
+  for (const p of [LIVE, 'all_time']) {
+    const result = await ageFs.publishBoard(p);
+    assert.deepEqual([result.outcome, result.attempts], ['published', 1], p);
+  }
+  const shown = (await traces('cat')).filter((path) => /^leaderboardPublic\//.test(path) ||
+    /^(leaderboards|leaderboardsAge)\/[^/]+_(male|female)$/.test(path));
+  const live = shown.filter((path) => path.includes(LIVE) || path.includes('all_time'));
+  assert.deepEqual(live, [], 'no published variant of either live board names them');
 });

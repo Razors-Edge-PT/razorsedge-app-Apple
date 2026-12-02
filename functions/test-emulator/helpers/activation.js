@@ -34,6 +34,21 @@ async function activateScoring() {
 }
 
 /**
+ * The legacy authority, generation 0, as `cutover_leaderboard_formula.js
+ * --bootstrap` creates it before the guard release (ROLLOUT.md). Specs that
+ * write private data without approving a formula start from here. Leaves an
+ * existing authority alone.
+ */
+async function bootstrapLegacyAuthority() {
+  if (!process.env.FIRESTORE_EMULATOR_HOST) throw new Error('emulator only');
+  const guard = require('../../leaderboard/board_formula');
+  await admin.firestore().runTransaction(async (tx) => {
+    const snap = await tx.get(guard.authorityRef());
+    if (!snap.exists) tx.set(guard.authorityRef(), guard.baseAuthorityDoc());
+  });
+}
+
+/**
  * Moves this process's clock to noon (UTC) on [dateKey], so that month and
  * every later one can be scored. Processes a spec starts keep the real time.
  */
@@ -43,4 +58,4 @@ function setClock(dateKey) {
   require('../../leaderboard/board_formula').clock.now = () => at;
 }
 
-module.exports = { activateScoring, setClock };
+module.exports = { activateScoring, bootstrapLegacyAuthority, setClock };

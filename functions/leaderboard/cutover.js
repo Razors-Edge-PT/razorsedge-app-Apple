@@ -99,15 +99,21 @@ const {
   LEADERBOARD_VISIBLE_FIELD,
 } = require('./eligibility');
 const {
+  AUTHORITY_ID,
   BASE_FORMULA,
   BOARD_FORMULA_FIELD,
   BOARD_GENERATION_FIELD,
   Phase,
   Role,
+  activationCollection,
   activationRef,
+  authorityFrom,
   authorityRef,
+  baseAuthorityDoc,
   belongsTo,
   boardRef,
+  clock,
+  closingTimeOf,
   currentMonthKey,
   isBoardPeriod,
   markerFields,
@@ -125,6 +131,15 @@ const READ_CONCURRENCY = 10;
 
 function db() {
   return admin.firestore();
+}
+/**
+ * The time for one decision (CR02.b). A test may fix it with options.nowMs.
+ * Otherwise the clock is read again by every call, so each transaction
+ * attempt, including a retry, decides with the time it commits at.
+ */
+function timeOf(options) {
+  const fixed = options && options.nowMs;
+  return () => (typeof fixed === 'number' ? fixed : clock.now());
 }
 function serverTime() {
   return admin.firestore.FieldValue.serverTimestamp();
@@ -184,6 +199,15 @@ function planAthlete(periodKey, a) {
   if (!isLeaderboardEligibleUid(a.uid)) return { none: 'excluded' };
   if (!a.hasAccount) return { none: 'no-account' };
   if (!a.visible) return { none: 'hidden' };
+  // An interrupted month is switched only from each athlete's eligible state
+  // (closing.js), and only once every change around its deadline is placed.
+  if (a.closing) {
+    if (a.closing.why) return { block: a.closing.why };
+    if (a.closing.pending.length) {
+      return { block: `a change saved after the deadline is still being processed (${a.closing.pending[0]})` };
+    }
+    if (a.closing.queued) return { block: 'a recalculation is still queued' };
+  }
   if (isActive(a.job)) return { block: 'a rebuild is still running' };
   if (!isBuilt(a.state)) {
     return a.hasWorkouts || a.hasEntry
@@ -354,7 +378,7 @@ function countBy(docs, field) {
  * unmarked, so no score can be overlooked.
  */
 async function inventory(options) {
-  const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
+  const { nowMs } = Object.assign({ nowMs: clock.now() }, options);
   const ids = new Set();
   for (const name of ['leaderboards', ageFs.AGE_COLLECTION, MEDALS_COLLECTION]) {
     for (const ref of await db().collection(name).listDocuments()) {
@@ -493,7 +517,12 @@ function recoveryState(inv) {
   }
   const damaged = inv.approvalExists && !inv.approval;
   if (damaged) problems.push({ periodKey: null, problem: 'the saved approval is damaged' });
-  if (!inv.authority) problems.push({ periodKey: null, problem: 'the scoring authority is damaged' });
+  if (!inv.authority) {
+    problems.push({
+      periodKey: null,
+      problem: 'the scoring authority is missing or damaged. Only a first installation may bootstrap it (--bootstrap)',
+    });
+  }
   else if (inv.role === Role.UNKNOWN && !damaged) {
     problems.push({ periodKey: null, problem: whyNotScoring(inv) });
   }
@@ -509,6 +538,67 @@ function recoveryState(inv) {
   const completed = inv.boards.filter((b) => b.kind === 'closed' && Object.keys(b.entries).length);
   if (completed.length) refusals.push(`they could change ${completed.length} completed month(s)`);
   return { state, waiting, lapsed: lapsedMonths(inv), problems, refusals };
+}
+
+/**
+ * Why the legacy authority (generation 0) cannot be created now, as a list
+ * (pure). Empty when it can, or `already` when this exact one exists.
+ *   activation  { id → data } of leaderboardActivation
+ *   boards      [{ id, marker, generation }] of leaderboards
+ */
+function bootstrapProblems(activation, boards) {
+  const problems = [];
+  let already = false;
+  for (const [id, data] of Object.entries(activation)) {
+    if (id !== AUTHORITY_ID) {
+      problems.push(`an approval exists (${id}), so the authority was lost, not never created`);
+    } else if (authorityFrom(data) && authorityFrom(data).generation === 0) {
+      already = true;
+    } else {
+      problems.push('an authority already exists, and it is not generation 0');
+    }
+  }
+  for (const b of boards) {
+    if (b.marker || b.generation) problems.push(`${b.id} is marked by a release, so a formula was approved`);
+  }
+  return { problems, already: already && problems.length === 0 };
+}
+
+/**
+ * Creates the legacy authority, generation 0, in one transaction: the formula
+ * production used before there was an authority (board_formula.js, section 1).
+ * Run it once, before the guard release is deployed. Until then the guard
+ * release scores nothing. 1.7.61 never reads it.
+ *
+ * It refuses if any approval exists or any board is marked: then the
+ * authority was lost after an activation, and must never be replaced by
+ * generation 0. Returns { created, already, problems }. [apply] false: reads
+ * only.
+ */
+async function bootstrapAuthority(options) {
+  const { apply } = Object.assign({ apply: false }, options);
+  const inspect = async (reader) => {
+    const [activation, boards] = await Promise.all([
+      reader.get(activationCollection()),
+      reader.get(db().collection('leaderboards')),
+    ]);
+    return bootstrapProblems(
+      Object.fromEntries(activation.docs.map((d) => [d.id, d.data()])),
+      boards.docs.map((d) => ({
+        id: d.id, marker: d.get(BOARD_FORMULA_FIELD) || null, generation: d.get(BOARD_GENERATION_FIELD) || null,
+      })),
+    );
+  };
+  if (!apply) {
+    const found = await inspect({ get: (q) => q.get() });
+    return { created: false, ...found };
+  }
+  return db().runTransaction(async (tx) => {
+    const found = await inspect(tx);
+    if (found.problems.length || found.already) return { created: false, ...found };
+    tx.create(authorityRef(), Object.assign(baseAuthorityDoc(), { createdAt: serverTime() }));
+    return { created: true, ...found };
+  });
 }
 
 /**
@@ -537,12 +627,21 @@ async function transactionOrRefuse(fn) {
  * itself. Naming a longer one can only add months that are not over.
  */
 async function approve(periods, options) {
-  const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
+  const now = timeOf(options);
   const wanted = [...new Set(periods)].sort();
   wanted.forEach(assertBoard);
-  const inv = await inventory({ nowMs });
-  const proposed = proposedPeriods(inv);
+  const inv = await inventory({ nowMs: now() });
   return transactionOrRefuse(async (tx) => {
+    // Every attempt works out the month, its settling and the proposed list
+    // again with the time it commits at (CR02.b). Crossing midnight or noon
+    // on the 1st after the inventory can only make it refuse.
+    const nowMs = now();
+    const current = currentMonthKey(nowMs);
+    if (current !== inv.current) {
+      return { refused: `the New Zealand month changed to ${current} since the boards were listed. Run the dry run again` };
+    }
+    const settling = settlingMonth(nowMs);
+    const proposed = proposedPeriods(Object.assign({}, inv, { current }));
     const scoring = await readScoring(tx);
     const { role, authority, approval: saved, approvalExists } = scoring;
     if (approvalExists && !saved) return { refused: 'the saved approval is damaged' };
@@ -563,15 +662,15 @@ async function approve(periods, options) {
       return { refused: `${LEADERBOARD_FORMULA_VERSION} already scores every board` };
     }
     if (role !== Role.CANDIDATE) return { refused: whyNotScoring(scoring) };
-    if (inv.settling) {
-      return { refused: `${inv.settling} is still settling on ${authority.formulaVersion}` };
+    if (settling) {
+      return { refused: `${settling} is still settling on ${authority.formulaVersion}` };
     }
     if (canonicalJson(wanted) !== canonicalJson([...proposed].sort())) {
       return { refused: `the boards to approve are ${proposed.join(',')} and not ${wanted.join(',')}` };
     }
     const boards = await tx.get(db().collection('leaderboards').select());
     const missed = boards.docs.map((d) => d.id)
-      .filter((id) => isMonthPeriod(id) && id > inv.current && !proposed.includes(id));
+      .filter((id) => isMonthPeriod(id) && id > current && !proposed.includes(id));
     if (missed.length) {
       return { refused: `a new board has just been created: ${missed.join(', ')}. Run the dry run again` };
     }
@@ -581,7 +680,7 @@ async function approve(periods, options) {
     };
     const approval = {
       ...next,
-      firstMonth: inv.current,
+      firstMonth: current,
       periods: wanted,
       approvedOn: ageFs.todayKeyOf(nowMs),
     };
@@ -608,11 +707,17 @@ async function candidateUids(periodKey) {
   return [...new Set([...users.docs, ...entries.docs, ...ages.docs].map((d) => d.id))].sort();
 }
 
-/** One athlete's sources, all read through the transaction. */
-async function readAthlete(tx, periodKey, uid, hasEntry, nowMs) {
+/**
+ * One athlete's sources, all read through the transaction. For a month whose
+ * switch was interrupted ([interrupted]), these are their ELIGIBLE state for
+ * it (closing.js): its days, birth date and visibility as of its deadline,
+ * and whatever around that deadline is not placed yet.
+ */
+async function readAthlete(tx, periodKey, uid, hasEntry, nowMs, interrupted) {
   const base = { uid, hasEntry };
   if (!isLeaderboardEligibleUid(uid)) return base;
-  const store = lbFs.leaderboardStore(uid, showcaseFs.transactionReader(tx), nowMs);
+  const reader = showcaseFs.transactionReader(tx);
+  const store = lbFs.leaderboardStore(uid, reader, nowMs);
   const userRef = db().collection('users').doc(uid);
   const [[userSnap], profile, state, job] = await Promise.all([
     tx.getAll(userRef, { fieldMask: ['dob', LEADERBOARD_VISIBLE_FIELD] }),
@@ -622,13 +727,34 @@ async function readAthlete(tx, periodKey, uid, hasEntry, nowMs) {
   ]);
   const user = userSnap.exists ? userSnap.data() : null;
   const out = Object.assign(base, {
-    hasAccount: userSnap.exists || !!profile,
+    // The account is users/{uid}. A public profile that outlives it never
+    // lists anyone (CR05.b).
+    hasAccount: userSnap.exists,
     visible: isLeaderboardVisible(user),
     dob: user ? user.dob : undefined,
     profile,
     state,
     job,
   });
+  if (interrupted && out.hasAccount && out.visible) {
+    const closing = require('./closing');
+    const eligible = await closing.eligibleState(reader, uid, periodKey);
+    const deadline = closingTimeOf(periodKey);
+    const savedAfter = [...(await closing.monthWorkouts(reader, uid, periodKey))]
+      .filter(([, w]) => w.savedMs === null || w.savedMs >= deadline).map(([d]) => d);
+    out.visible = eligible.visible;
+    out.dob = eligible.dob;
+    out.closing = {
+      why: closing.whyNotUsable(eligible.record),
+      // With no record, nothing saved after the deadline has been processed.
+      pending: eligible.record ? closing.pendingDates(eligible.record, savedAfter) : savedAfter,
+      queued: (await tx.get(db().collection('leaderboardRecalcQueue').doc(uid))).exists,
+    };
+    if (out.visible && isBuilt(state)) {
+      out.days = eligible.days;
+      return out;
+    }
+  }
   if (!out.hasAccount || !out.visible) return out;
   if (!isBuilt(state)) {
     out.hasWorkouts = !(await tx.get(userRef.collection('workouts').limit(1))).empty;
@@ -639,7 +765,8 @@ async function readAthlete(tx, periodKey, uid, hasEntry, nowMs) {
   return out;
 }
 
-async function planInTransaction(tx, periodKey, uids, opts, authority) {
+async function planInTransaction(tx, periodKey, uids, opts, authority, approval) {
+  const interrupted = !!approval && closedStep(periodKey, approval, opts.nowMs) === 'interrupted';
   const board = boardRef(periodKey);
   const ageBoard = ageFs.ageBoardRef(periodKey);
   const [boardSnap, entrySnap, ageSnap, ageBoardSnap, medalSnap] = await Promise.all([
@@ -654,7 +781,7 @@ async function planInTransaction(tx, periodKey, uids, opts, authority) {
   const ages = byId(ageSnap);
   const all = [...new Set([...uids, ...entries.keys(), ...ages.keys()])].sort();
   const athletes = await inBatches(all, READ_CONCURRENCY, (uid) =>
-    readAthlete(tx, periodKey, uid, entries.has(uid), opts.nowMs));
+    readAthlete(tx, periodKey, uid, entries.has(uid), opts.nowMs, interrupted));
   const data = (s) => (s.exists ? s.data() : null);
   return planBoard(periodKey, {
     athletes,
@@ -712,11 +839,11 @@ function writePlan(tx, plan, authority) {
 /** The plan for [periodKey] from one consistent read. Writes nothing. */
 async function previewBoard(periodKey, options) {
   assertBoard(periodKey);
-  const opts = Object.assign({ nowMs: Date.now() }, options);
+  const now = timeOf(options);
   const uids = await candidateUids(periodKey);
   return db().runTransaction(async (tx) => {
-    const { authority } = await readScoring(tx);
-    return planInTransaction(tx, periodKey, uids, opts, authority);
+    const { authority, approval } = await readScoring(tx);
+    return planInTransaction(tx, periodKey, uids, { nowMs: now() }, authority, approval);
   }, { readOnly: true });
 }
 
@@ -728,7 +855,7 @@ async function previewBoard(periodKey, options) {
  * Returns { checked, problems: [{ uid, reason }] }.
  */
 async function checkAgainstWorkouts(periods, options) {
-  const opts = Object.assign({ nowMs: Date.now() }, options);
+  const opts = Object.assign({ nowMs: clock.now() }, options);
   const uids = new Set();
   for (const p of periods) for (const uid of await candidateUids(p)) uids.add(uid);
   const planEntry = (periodKey, athlete) => planAthlete(periodKey, athlete).entry || null;
@@ -774,9 +901,11 @@ const settledField = (periodKey) => new admin.firestore.FieldPath('phases', 'set
  */
 async function switchBoard(periodKey, options) {
   assertBoard(periodKey);
-  const opts = Object.assign({ nowMs: Date.now() }, options);
+  const now = timeOf(options);
   const uids = await candidateUids(periodKey);
   return transactionOrRefuse(async (tx) => {
+    // Every attempt decides with the time it commits at (CR02.b).
+    const opts = Object.assign({}, options, { nowMs: now() });
     const scoring = await readScoring(tx);
     const why = whyNotApproved(periodKey, scoring);
     if (why) return { refused: why };
@@ -795,7 +924,7 @@ async function switchBoard(periodKey, options) {
         return { refused: `${periodKey} closed before its switch, too long ago. It keeps its old result` };
       }
     }
-    const plan = await planInTransaction(tx, periodKey, uids, opts, authority);
+    const plan = await planInTransaction(tx, periodKey, uids, opts, authority, approval);
     if (plan.blockers.length || plan.writes > MAX_WRITES || isSettled(plan)) {
       return Object.assign(plan, { applied: false });
     }
@@ -843,12 +972,16 @@ function recordStep(field, check) {
  */
 async function settleBoard(periodKey, options) {
   assertBoard(periodKey);
-  const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
-  if (phaseOf(periodKey, nowMs) === Phase.CLOSED) return { refreshed: 0, checked: 0, closed: true };
+  const now = timeOf(options);
+  if (phaseOf(periodKey, now()) === Phase.CLOSED) return { refreshed: 0, checked: 0, closed: true };
   await assertSwitched(periodKey);
   const uids = (await candidateUids(periodKey)).filter(isLeaderboardEligibleUid);
   const results = await inBatches(uids, READ_CONCURRENCY, (uid) => lbFs.rebuildInstead(uid, () =>
     db().runTransaction(async (tx) => {
+      // A month that closes while this runs is never refreshed: it would be
+      // scored from today's training (CR02.b).
+      const nowMs = now();
+      if (phaseOf(periodKey, nowMs) === Phase.CLOSED) return 'closed';
       const reader = showcaseFs.transactionReader(tx);
       await assertSwitched(periodKey, reader);
       const store = lbFs.leaderboardStore(uid, reader, nowMs);
@@ -859,7 +992,8 @@ async function settleBoard(periodKey, options) {
       return 'refreshed';
     })));
   await recordStep(settledField(periodKey), (tx) => assertSwitched(periodKey, tx));
-  return { refreshed: results.filter((r) => r === 'refreshed').length, checked: uids.length };
+  const closedNow = results.includes('closed');
+  return { refreshed: results.filter((r) => r === 'refreshed').length, checked: uids.length, closed: closedNow };
 }
 
 /**
@@ -867,8 +1001,9 @@ async function settleBoard(periodKey, options) {
  * after every approved board has switched. A month that has lapsed never will.
  */
 async function publishLive(options) {
-  const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
+  const now = timeOf(options);
   const check = async (reader) => {
+    const nowMs = now();
     const { approval } = await readScoring(reader);
     const periods = approval ? approval.periods : [ALL_TIME_PERIOD];
     for (const p of periods) {
@@ -877,7 +1012,7 @@ async function publishLive(options) {
     }
   };
   await check();
-  const results = await ageFs.publishAll(nowMs);
+  const results = await ageFs.publishAll(now());
   await recordStep(new admin.firestore.FieldPath('phases', 'published'), check);
   return results;
 }
@@ -887,7 +1022,7 @@ async function publishLive(options) {
  * [{ periodKey, problem }]. See ageFs.checkPublished for what it cannot see.
  */
 async function checkLive(options) {
-  const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
+  const { nowMs } = Object.assign({ nowMs: clock.now() }, options);
   const out = [];
   for (const periodKey of ageFs.liveBoards(nowMs)) {
     for (const problem of await ageFs.checkPublished(periodKey, nowMs)) out.push({ periodKey, problem });
@@ -897,6 +1032,8 @@ async function checkLive(options) {
 
 module.exports = {
   MAX_WRITES,
+  bootstrapAuthority,
+  bootstrapProblems,
   planAthlete,
   planBoard,
   isSettled,

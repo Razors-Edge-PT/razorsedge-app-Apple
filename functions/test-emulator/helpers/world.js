@@ -34,6 +34,23 @@ const { medalRankKeysOf } = require('../../leaderboard/medals');
 
 const db = () => admin.firestore();
 const NEW = () => reducer.LEADERBOARD_FORMULA_VERSION;
+
+/**
+ * A month closes by when each change was SAVED (leaderboard/closing.js). The
+ * emulator stamps saves with the real time, but these specs move the clock.
+ * Every save made here is therefore recorded as made at the clock's time, and
+ * board_formula.clock.commitMs reads it back. Anything else keeps its real
+ * commit time.
+ */
+const savedAt = new Map();
+function recordSave(writeResult) {
+  savedAt.set(writeResult.writeTime.toMillis(), guard.clock.now());
+}
+const modelledCommitMs = (ts) => {
+  const real = typeof ts === 'number' ? ts : ts.toMillis();
+  return savedAt.has(real) ? savedAt.get(real) : real;
+};
+guard.clock.commitMs = modelledCommitMs;
 const LIVE = lb.currentPeriodKey();
 const NEXT = nextPeriodKey(LIVE);
 const LATER = nextPeriodKey(NEXT);
@@ -86,8 +103,7 @@ const workout = (...rows) => ({
 /** What showcaseOnWorkoutWrite and the rebuild worker do. [data] null = deleted. */
 async function log(uid, dateKey, data) {
   const ref = db().collection('users').doc(uid).collection('workouts').doc(dateKey);
-  if (data) await ref.set(data);
-  else await ref.delete();
+  recordSave(data ? await ref.set(data) : await ref.delete());
   await retrying(() => showcase.applyWorkoutDayTransactionally(uid, dateKey, data)); // V1
   const v2 = await retrying(() => showcase.applyWorkoutDayV2Transactionally(uid, dateKey, data));
   if (v2.changed && v2.path !== 'queued') await retrying(() => lb.applyForWorkout(uid, dateKey));
@@ -97,10 +113,11 @@ async function log(uid, dateKey, data) {
 
 async function weighIn(uid, dateKey, kg) {
   // Midday in Auckland, so it counts for that date.
-  await db().collection('users').doc(uid).collection('weights').add({
+  const ref = db().collection('users').doc(uid).collection('weights').doc();
+  recordSave(await ref.set({
     weight: kg, unit: 'kg', tod: 'am',
     timestamp: admin.firestore.Timestamp.fromMillis(Date.parse(`${dateKey}T00:00:00Z`)),
-  });
+  }));
 }
 
 async function athlete(uid, bench, extra) {
@@ -152,7 +169,9 @@ async function setVisible(uid, visible, nowMs) {
   await ref.update({ leaderboardVisible: visible });
   const after = (await ref.get()).data();
   // The same clock as everything else, in case a test has moved it.
-  return retrying(() => lb.handleVisibilityWrite(uid, before, after, nowMs || guard.clock.now()));
+  // The event's time is when the choice was saved: the clock's time here.
+  const at = nowMs || guard.clock.now();
+  return retrying(() => lb.handleVisibilityWrite(uid, before, after, at, at));
 }
 
 const entriesOf = async (p) => {
@@ -197,7 +216,9 @@ async function makeOld(periods) {
     }, { merge: true });
   }
   await guard.activationRef().delete();
-  await guard.authorityRef().delete();
+  // The legacy authority is bootstrapped before the guard release (CR01.a):
+  // generation 0 is an explicit document, never a missing one.
+  await guard.authorityRef().set(guard.baseAuthorityDoc());
   for (const p of periods) {
     assert.deepEqual(await formulasOn(p), [OLD]);
     // Any medals here were awarded on the new formula. A held board keeps its
@@ -264,6 +285,7 @@ module.exports = {
   BENCH, SQUAT, CHIN, OLD, OLDER, CLOSED, LIVE, NEXT, LATER, NEW, PROJECT,
   admin, db, showcase, lb, ageFs, medalsFs, cutover, guard, nextPeriodKey,
   reset, approveAll, retrying, workout, log, weighIn, athlete, scoreClosed, setVisible,
+  modelledCommitMs, recordSave,
   entriesOf, formulasOn, pointerOf, total, dayTotal, makeOld,
   dump, completedMonth, publicMonth, awards, runScript,
 };

@@ -60,7 +60,8 @@ const {
   LEADERBOARD_VISIBLE_FIELD,
 } = require('./eligibility');
 const {
-  BOARD_FORMULA_FIELD, Phase, assertNotSuperseded, boardRef, clock, phaseOf, settlingMonth,
+  BOARD_FORMULA_FIELD, BoardState, Phase, assertMayWritePrivate, boardRef, boardStateOf, clock,
+  closingWindowMonth, phaseOf, settlingMonth,
 } = require('./board_formula');
 const { canonicalJson } = require('../showcase/store');
 const { localDateKey } = require('../coach/coverage');
@@ -209,9 +210,22 @@ async function recomputeAthleteBoard(uid, periodKey, nowMs) {
     const raw = rawSnap.exists ? rawSnap.data() : null;
     const prev = ageSnap.exists ? ageSnap.data() : null;
     const board = ageBoardRef(periodKey);
-    const { dob, visible } = await readAgeInputs(reader, uid);
+    let { dob, visible } = await readAgeInputs(reader, uid);
+    let eligibleDays = null;
+    if (!!raw && visible && isLeaderboardEligibleUid(uid) && phaseOf(periodKey, nowMs) === Phase.CLOSED) {
+      // A closed month changes only in its closing window, and only from the
+      // athlete's eligible state, birth date included (closing.js).
+      const closing = require('./closing');
+      const r = closing.txReader(tx);
+      if (closingWindowMonth(nowMs) !== periodKey) return 'skipped';
+      if ((await boardStateOf(periodKey, r, nowMs, { eligible: true })).state !== BoardState.OPEN) return 'skipped';
+      const eligible = await closing.eligibleState(r, uid, periodKey);
+      if (closing.whyNotUsable(eligible.record)) return 'skipped';
+      ({ visible } = eligible);
+      dob = eligible.dob;
+      eligibleDays = eligible.days;
+    }
     const listed = !!raw && visible && isLeaderboardEligibleUid(uid);
-    if (listed && phaseOf(periodKey, nowMs) === Phase.CLOSED) return 'skipped';
     if (!listed || !Number.isSafeInteger(raw.totalPointsUnits) || raw.totalPointsUnits <= 0) {
       if (prev) tx.delete(ageEntryRef(periodKey, uid));
       if (prev && prev.silverEligible) {
@@ -220,16 +234,17 @@ async function recomputeAthleteBoard(uid, periodKey, nowMs) {
       return prev ? 'deleted' : 'unchanged';
     }
     // Throwing makes the trigger retry until the current release handles it.
-    await assertNotSuperseded(tx);
+    await assertMayWritePrivate(tx);
     let result;
     if (periodKey === ALL_TIME_PERIOD) {
       result = age.adjustAllTime(raw, dob, asOf);
     } else {
-      const days = await tx.get(db().collection('users').doc(uid).collection('rePointDays').where('periodKey', '==', periodKey));
+      const days = eligibleDays || (await tx.get(db().collection('users').doc(uid).collection('rePointDays')
+        .where('periodKey', '==', periodKey))).docs.map((d) => d.data());
       result = keepHeldAgeResult(
         raw,
         prev,
-        age.adjustMonth(Object.assign({ periodKey }, raw), days.docs.map((d) => d.data()), dob, asOf),
+        age.adjustMonth(Object.assign({ periodKey }, raw), days, dob, asOf),
       );
     }
     const silver = age.silverEligible(dob, asOf, periodKey, raw.totalPointsUnits);
@@ -452,9 +467,11 @@ async function readBoardSources(tx, periodKey) {
   const users = await readFields(tx, 'users', uids, ['sex', LEADERBOARD_VISIBLE_FIELD]);
   // Only the explicit profile choice is used. Unknown and "Yes." stay in All.
   const sexes = new Map([...users].map(([uid, u]) => [uid, sexFilterOf(u ? u.sex : null)]));
-  // Opted-out athletes are dropped BEFORE ranking, so everyone below moves
-  // up and every top 20 is refilled from the next eligible athlete.
-  const shows = (uid) => isLeaderboardVisible(users.get(uid));
+  // Opted-out athletes, and anyone whose account (users/{uid}) is gone, are
+  // dropped BEFORE ranking, so everyone below moves up and every top 20 is
+  // refilled from the next eligible athlete. A public profile that outlives
+  // the account never shows anyone (CR05.b).
+  const shows = (uid) => !!users.get(uid) && isLeaderboardVisible(users.get(uid));
   const raws = rawsAll.filter(e => shows(e.uid));
   const adjusted = adjustedAll.filter(e => shows(e.uid));
   const groups = SEX_FILTERS.map(sex => ({ sex,
@@ -471,8 +488,6 @@ async function readBoardSources(tx, periodKey) {
     sexes,
     groups,
     shownUids,
-    // Who still had an account. A deleted one has no choice left to read.
-    shownAccounts: new Set(shownUids.filter(uid => users.get(uid))),
     profiles: await readFields(tx, 'users_public', shownUids, ['username']),
     counts: {
       rankedCount: adjusted.length,
@@ -544,9 +559,9 @@ async function commitSnapshots(src, snapshots) {
     if (canonicalJson(stateOf(...stateSnaps)) !== canonicalJson(src.state)) {
       return { outcome: 'changed', changed: new Set() };
     }
+    // Everyone shown must still have an account and still be shown now.
     const users = await readFields(tx, 'users', src.shownUids, [LEADERBOARD_VISIBLE_FIELD]);
-    const left = (uid) => !isLeaderboardVisible(users.get(uid)) ||
-      (src.shownAccounts.has(uid) && !users.get(uid));
+    const left = (uid) => !users.get(uid) || !isLeaderboardVisible(users.get(uid));
     if (src.shownUids.some(left)) {
       return { outcome: 'changed', changed: new Set() };
     }

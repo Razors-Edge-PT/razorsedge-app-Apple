@@ -31,8 +31,10 @@ const DAY = 24 * HOUR;
 const PERIODS = [LIVE, NEXT, 'all_time'];
 
 const realNow = guard.clock.now;
+const realCommitMs = guard.clock.commitMs;
 test.beforeEach(() => {
   guard.clock.now = realNow;
+  guard.clock.commitMs = realCommitMs;
 });
 // Other specs share this emulator. Leave the real clock and no old boards.
 test.after(async () => {
@@ -144,15 +146,79 @@ test('a marker never opens a board without the whole authority, live or later', 
     const before = (await lb.periodRef(LATER).get()).data();
     const live = await publicMonth(LIVE);
     const was = await total(LIVE, 'amy');
+    const daysBefore = await dayTotal('amy', LATER);
 
-    await log('amy', `${LATER}-03`, workout([BENCH, 110 + Math.random(), 5]));
-    await log('amy', `${LIVE}-04`, workout([BENCH, 150 + Math.random(), 5]));
+    if (liveIsOpen) {
+      await log('amy', `${LATER}-03`, workout([BENCH, 110 + Math.random(), 5]));
+      await log('amy', `${LIVE}-04`, workout([BENCH, 150 + Math.random(), 5]));
+    } else {
+      // CR01.a: an indeterminate authority writes nothing private and hands
+      // nothing over. The workouts themselves are saved, so nothing is lost.
+      for (const [dateKey, kg] of [[`${LATER}-03`, 110], [`${LIVE}-04`, 150]]) {
+        await assert.rejects(() => log('amy', dateKey, workout([BENCH, kg + Math.random(), 5])),
+          (err) => err.indeterminate === true, name);
+        assert.ok((await db().doc(`users/amy/workouts/${dateKey}`).get()).exists, `${name}: the workout is saved`);
+      }
+    }
     assert.equal(await guard.openBoard(LATER), false, name);
     assert.equal((await entriesOf(LATER)).size, 0, `${name}: nothing was scored`);
     assert.deepEqual((await lb.periodRef(LATER).get()).data(), before, `${name}: its marker is the same`);
-    if (liveIsOpen) assert.notEqual(await total(LIVE, 'amy'), was, `${name}: a good board still updates`);
-    else assert.deepEqual(await publicMonth(LIVE), live, `${name}: the live board is the same`);
-    assert.ok(await dayTotal('amy', LATER) > 0, `${name}: the training is kept`);
+    if (liveIsOpen) {
+      assert.notEqual(await total(LIVE, 'amy'), was, `${name}: a good board still updates`);
+      assert.ok(await dayTotal('amy', LATER) > 0, `${name}: the training is scored privately`);
+    } else {
+      assert.deepEqual(await publicMonth(LIVE), live, `${name}: the live board is the same`);
+      assert.equal(await dayTotal('amy', LATER), daysBefore, `${name}: no private score moved`);
+    }
+  }
+});
+
+test('with no positive authority, a queued rebuild step and every private writer advance nothing', async () => {
+  // CR01.a, the register's interleaving: approve, lose only the authority,
+  // keep the approval, open an unmarked next month, then replay the trigger
+  // and the queued worker. Also a negative and a disagreeing generation.
+  await reset();
+  await athlete('amy', 100);
+  const approval = (await guard.activationRef().get()).data();
+  for (const [name, authority] of [
+    ['authority removed, approval kept', null],
+    ['negative generation', { generation: -1, formulaVersion: NEW() }],
+    ['authority and approval disagree', { generation: approval.generation + 1, formulaVersion: NEW() }],
+  ]) {
+    await setScoring({ authority, approval });
+    await lb.periodRef(LATER).set({ periodKey: LATER, kind: 'month', status: 'open' });
+    const dateKey = `${LATER}-07`;
+    const data = workout([BENCH, 130 + Math.random(), 5]);
+    await db().doc(`users/amy/workouts/${dateKey}`).set(data);
+    await db().doc('profileRebuildJobs/amy').set({
+      ...((await db().doc('profileRebuildJobs/amy').get()).data() || {}),
+      status: 'queued', mode: 'full', phase: 'days', cursor: '', step: 40, generation: 9,
+    });
+    const before = JSON.stringify(await dump());
+    const job = (await db().doc('profileRebuildJobs/amy').get()).data();
+    const privateState = async () => JSON.stringify([
+      (await lb.daysCol('amy').get()).docs.map((d) => [d.id, d.data()]),
+      (await showcase.daysV2Col('amy').get()).docs.map((d) => d.id),
+      (await showcase.stateV2Ref('amy').get()).data(),
+    ]);
+    const privateBefore = await privateState();
+    for (const fn of [
+      () => showcase.applyWorkoutDayTransactionally('amy', dateKey, data),
+      () => showcase.applyWorkoutDayV2Transactionally('amy', dateKey, data),
+      () => showcase.refreshV2Transactionally('amy', { bodyweight: true, sinceDateKey: dateKey }),
+      () => lb.applyRequestForUser('amy', { dateKeys: [dateKey] }),
+      () => lb.refreshAllTimeForUser('amy', 'test'),
+      () => showcase.runRebuildFor('amy'),
+      () => lb.runDailyLeaderboardMaintenance(Date.now()),
+    ]) {
+      await assert.rejects(fn, (err) => err.indeterminate === true, `${name}: ${fn}`);
+    }
+    assert.equal(await guard.openBoard(LATER), false, name);
+    assert.equal(JSON.stringify(await dump()), before, `${name}: no board, marker or award moved`);
+    assert.equal(await privateState(), privateBefore, `${name}: no private score moved`);
+    assert.deepEqual((await db().doc('profileRebuildJobs/amy').get()).data(), job,
+      `${name}: the job did not advance and was not restarted`);
+    await db().doc('profileRebuildJobs/amy').delete();
   }
 });
 
@@ -272,7 +338,8 @@ test('an approval refuses while last month is settling, and if a new board has j
   moveClock(startOf(NEXT) + 11 * HOUR);
   const nowMs = guard.clock.now();
   await refused(() => approveAll({ nowMs }), new RegExp(`${LIVE} is still settling on ${OLD}`));
-  assert.equal((await guard.authorityRef().get()).exists, false);
+  assert.deepEqual(guard.authorityFrom((await guard.authorityRef().get()).data()),
+    { generation: 0, formulaVersion: guard.BASE_FORMULA }, 'still the bootstrapped generation 0');
   assert.equal((await cutover.inventory({ nowMs })).settling, LIVE);
 
   guard.clock.now = realNow;
@@ -294,7 +361,8 @@ test('an approval refuses while last month is settling, and if a new board has j
     admin.firestore.Transaction.prototype.get = get;
   }
   assert.equal(added, true);
-  assert.equal((await guard.authorityRef().get()).exists, false, 'nothing was approved');
+  assert.deepEqual(guard.authorityFrom((await guard.authorityRef().get()).data()),
+    { generation: 0, formulaVersion: guard.BASE_FORMULA }, 'nothing was approved');
   assert.equal((await guard.activationRef().get()).exists, false);
 });
 
@@ -519,8 +587,14 @@ test('an interrupted switch can finish once after its month closes, with all the
   const held = await publicMonth(LIVE);
   const at = startOf(NEXT) + 3 * DAY;
   moveClock(at);
-  // Nothing but the command can use the exception.
+  // CR02.a: a workout saved on the third day, dated in the closed month, was
+  // saved after its deadline. It counts for Bea's profile and All Time, never
+  // for that month, not even through this switch.
+  const beaAtNoon = await dayTotal('bea', LIVE);
+  // Nothing but the command can use the exception. (log() saves it at the
+  // clock's time: the third day.)
   await log('bea', `${LIVE}-08`, workout([BENCH, 120, 5]));
+  assert.ok(await dayTotal('bea', LIVE) > beaAtNoon, 'her personal data has it');
   await lb.runDailyLeaderboardMaintenance(at);
   assert.deepEqual(await publicMonth(LIVE), held);
   const copy = await baselines.capture({ nowMs: at });
@@ -531,7 +605,10 @@ test('an interrupted switch can finish once after its month closes, with all the
   const plan = await cutover.switchBoard(LIVE, { nowMs: at });
   assert.equal(plan.applied, true);
   assert.deepEqual(await formulasOn(LIVE), [NEW()]);
-  for (const uid of ['amy', 'bea', 'cat']) assert.equal(await total(LIVE, uid), await dayTotal(uid, LIVE), uid);
+  // Amy's training saved while the board was held counts. Bea's day-three
+  // workout does not.
+  for (const uid of ['amy', 'cat']) assert.equal(await total(LIVE, uid), await dayTotal(uid, LIVE), uid);
+  assert.equal(await total(LIVE, 'bea'), beaAtNoon, 'only what was saved before noon on the 1st');
   assert.ok((await guard.activationRef().get()).get('phases').settled[LIVE], 'recorded in the same commit');
 
   // It is now closed like any other month.

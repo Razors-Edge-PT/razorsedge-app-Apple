@@ -145,7 +145,11 @@ test('nothing is remembered between transactions, so a later switch stops this c
   await guard.activationRef().set({
     formulaVersion: NEW(), firstMonth: '2000-01', periods: ['2000-01', LIVE, 'all_time'],
   });
-  await log('amy', `${LIVE}-02`, workout([BENCH, 160, 5]));
+  // The approval no longer agrees with the authority, so nothing private is
+  // written either (CR01.a). The workout itself is saved.
+  await assert.rejects(() => log('amy', `${LIVE}-02`, workout([BENCH, 160, 5])),
+    (err) => err.indeterminate === true);
+  assert.ok((await db().doc(`users/amy/workouts/${LIVE}-02`).get()).exists);
   assert.equal(JSON.stringify([...(await entriesOf(LIVE))]), before);
 });
 

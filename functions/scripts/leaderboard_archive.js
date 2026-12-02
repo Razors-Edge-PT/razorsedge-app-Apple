@@ -36,6 +36,9 @@ function usage() {
     '  node scripts/leaderboard_archive.js --project goodlift-us-storage --restore --file "<file>" \\',
     '       --apply --periods "<YYYY-MM,...>" --sha256 <the file\'s hash>',
     '',
+    'Add --orphans remove to repair a month that still lists someone whose account was already',
+    'gone when the copy was made. It is refused until then. They are removed, never restored.',
+    '',
     'The file must be outside the repository. It holds names, IDs and scores, so keep it private.',
   ].join('\n');
 }
@@ -48,6 +51,7 @@ function parseArgs(argv) {
     apply: false,
     periods: [],
     sha256: null,
+    orphans: null,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -63,6 +67,10 @@ function parseArgs(argv) {
     else if (arg === '--periods') out.periods = value().split(',').map((p) => p.trim());
     else if (arg === '--sha256') out.sha256 = value().toLowerCase();
     else if (arg === '--apply') out.apply = true;
+    else if (arg === '--orphans') {
+      out.orphans = value();
+      if (out.orphans !== 'remove') throw new Error('--orphans only accepts "remove"');
+    }
     else if (arg === '--help' || arg === '-h') out.help = true;
     else if (['--capture', '--compare', '--restore'].includes(arg)) {
       if (out.mode) throw new Error('Choose only one of --capture, --compare and --restore');
@@ -79,6 +87,7 @@ function parseArgs(argv) {
   }
   if (out.apply && out.mode !== 'restore') throw new Error('--apply only works with --restore');
   if (out.periods.length && !out.apply) throw new Error('--periods only works with --apply');
+  if (out.orphans && !out.apply) throw new Error('--orphans only works with --apply');
   if (out.apply) {
     if (!out.periods.length) throw new Error('--apply must name each month with --periods');
     if (!out.sha256) throw new Error('--apply needs the approved file\'s --sha256');
@@ -97,11 +106,15 @@ function report(r) {
   const notes = [];
   if (r.removed.length) notes.push(`${r.removed.length} removed for privacy`);
   if (r.returned.length) notes.push(`${r.returned.length} opted back in`);
+  if (r.orphans && r.orphans.length) notes.push(`${r.orphans.length} whose account was already gone when the copy was made`);
   const lines = [
     `${r.periodKey}: ${r.differences.length ? `${r.differences.length} DIFFERENCE(S)` : 'unchanged'}` +
     `${notes.length ? ` (${notes.join(', ')})` : ''}`,
   ];
   if (r.unsure) lines.push('  DECIDE: these medals cannot be worked out again from the entries');
+  if (r.orphans && r.orphans.length) {
+    lines.push('  DECIDE: some entries belong to accounts that were already gone. They are never restored (--orphans remove)');
+  }
   for (const d of r.differences.slice(0, 20)) {
     lines.push(`  ${d.uid ? `${hash(d.uid)} ` : ''}${d.what} ${d.reason}`);
   }
@@ -171,7 +184,7 @@ async function main(argv) {
   w('');
   for (const p of options.periods) {
     try {
-      const { writes } = await baselines.restoreMonth(baseline, p);
+      const { writes } = await baselines.restoreMonth(baseline, p, { orphans: options.orphans });
       w(`${p}: ${writes ? `RESTORED (${writes} writes in one transaction)` : 'already right'}`);
     } catch (err) {
       if (!err.refused) throw err;

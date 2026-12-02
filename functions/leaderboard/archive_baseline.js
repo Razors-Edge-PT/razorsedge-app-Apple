@@ -8,10 +8,24 @@
 //
 // ── What a month should hold now ────────────────────────────────────────────
 // The saved copy, changed only by privacy (expectedMonth):
-//   * someone who has opted out, or has deleted their account since, is gone;
+//   * someone who has opted out, or whose account is gone, is gone. An
+//     account is its users/{uid} document: a public profile that survives the
+//     account never brings anyone back (CR05.b);
 //   * someone who had opted out, and has returned, has the exact entry that
 //     opting out saved for them;
-//   * an entry whose account was already gone when the copy was made stays.
+//   * an entry whose account was already gone when the copy was made is an
+//     orphan. Nobody can tell whether that account was deleted, so a repair
+//     refuses the month until the operator says what to do (`orphans:
+//     'remove'`). It is never restored.
+//
+// ── One committed state, or nothing (CR05.a) ────────────────────────────────
+// The copy is read at ONE moment: a read-only transaction at a single read
+// time T0 covers every closed month, every saved copy, everyone's choice and
+// every withdrawal still being cleaned up. As a check that also holds where
+// read times are not kept (the emulator), every document read must have been
+// written at or before T0, both reads must match, and no withdrawal may be in
+// progress. Otherwise it tries again, then refuses. Two matching reads, or a
+// matching file hash, are never enough by themselves.
 // Medals stay exactly as they were while the same people are listed. Otherwise
 // they are worked out again from the original entries. Training after the copy
 // was made is never part of it, and workouts and media are never touched.
@@ -26,6 +40,7 @@ const medalsFs = require('./medals_firestore');
 const archive = require('./archive');
 const { CATEGORY_KEYS, allocateMedals } = require('./medals');
 const { isMonthPeriod } = require('./reducer');
+
 const { canonicalJson } = require('../showcase/store');
 const {
   LEADERBOARD_VISIBLE_FIELD,
@@ -38,6 +53,7 @@ const {
   Phase,
   Role,
   boardRef,
+  clock,
   currentMonthKey,
   phaseOf,
   readScoring,
@@ -108,14 +124,21 @@ const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
 // ── Reading ─────────────────────────────────────────────────────────────────
 
-function choiceOf(uid, user, hasPublicProfile) {
+/**
+ * One athlete's choice (pure). Their account is their users/{uid} document,
+ * and nothing else: a public profile that outlives it never counts (CR05.b).
+ */
+function choiceOf(uid, user) {
   if (!isLeaderboardEligibleUid(uid)) return Choice.EXCLUDED;
-  if (!user && !hasPublicProfile) return Choice.GONE;
+  if (!user) return Choice.GONE;
   return isLeaderboardVisible(user) ? Choice.SHOWN : Choice.HIDDEN;
 }
 
-/** Each athlete's choice now, read through [reader]: the database, or a transaction. */
-async function readChoices(reader, uids) {
+/**
+ * Each athlete's choice now, read through [reader]: the database, or a
+ * transaction. [seen] is told about every document read.
+ */
+async function readChoices(reader, uids, seen) {
   const out = {};
   for (let i = 0; i < uids.length; i += 100) {
     const part = uids.slice(i, i + 100);
@@ -123,19 +146,16 @@ async function readChoices(reader, uids) {
       ...part.map((uid) => db().collection('users').doc(uid)),
       { fieldMask: [LEADERBOARD_VISIBLE_FIELD] },
     );
-    const profiles = await reader.getAll(
-      ...part.map((uid) => db().collection('users_public').doc(uid)),
-      { fieldMask: ['username'] },
-    );
+    if (seen) users.forEach(seen);
     part.forEach((uid, j) => {
-      out[uid] = choiceOf(uid, dataOf(users[j]), profiles[j].exists);
+      out[uid] = choiceOf(uid, dataOf(users[j]));
     });
   }
   return out;
 }
 
-/** Everything public about one month, read through [tx]. */
-async function readMonth(tx, periodKey) {
+/** Everything public about one month, read through [tx]. [seen] sees each document. */
+async function readMonth(tx, periodKey, seen) {
   const [board, entries, ageBoard, ages, medals] = await Promise.all([
     tx.get(boardRef(periodKey)),
     tx.get(boardRef(periodKey).collection('entries')),
@@ -143,6 +163,10 @@ async function readMonth(tx, periodKey) {
     tx.get(ageFs.ageBoardRef(periodKey).collection('entries')),
     tx.get(medalsFs.medalsRef(periodKey)),
   ]);
+  if (seen) {
+    for (const snap of [board, ageBoard, medals]) seen(snap);
+    for (const q of [entries, ages]) q.docs.forEach(seen);
+  }
   const byId = (q) => Object.fromEntries(q.docs.map((d) => [d.id, d.data()]));
   return {
     board: dataOf(board),
@@ -172,60 +196,95 @@ const MAX_CAPTURE_ATTEMPTS = 5;
 
 /**
  * Copies every closed month, what opting out has saved for anyone who may
- * return, and everyone's choice. Read-only.
+ * return, and everyone's choice, as ONE committed state (see the top of this
+ * file). Read-only.
  *
- * These are too many documents to read in one transaction, and someone may opt
- * out or back in part-way. Their entry could then be missing from both the
- * month and the saved copy. So everything is read twice, and the copy is used
- * only when both reads match. Nothing in it had changed at the moment between
- * the two reads, so it describes that moment.
- *
- * `betweenReads` lets a test make a change at that moment.
+ * `betweenReads` lets a test make a change between the two reads, and
+ * `during(attempt, read, step)` inside each read.
  */
 async function capture(options) {
-  const opts = Object.assign({ nowMs: Date.now() }, options);
+  const opts = Object.assign({ nowMs: clock.now() }, options);
+  let why = 'the boards or privacy choices kept changing';
   for (let attempt = 1; attempt <= MAX_CAPTURE_ATTEMPTS; attempt += 1) {
-    const first = await readEverything(opts.nowMs);
+    // T0: a read time from the server itself.
+    const t0 = (await db().collection('leaderboardActivation').limit(1).get()).readTime;
+    const first = await readEverything(opts, t0, attempt, 1);
     if (opts.betweenReads) await opts.betweenReads(attempt);
-    const second = await readEverything(opts.nowMs);
-    if (serialize(first) === serialize(second)) {
+    const second = await readEverything(opts, t0, attempt, 2);
+    const latest = Math.max(first.latestMs, second.latestMs);
+    if (first.withdrawing || second.withdrawing) {
+      why = 'a withdrawal is still being cleaned up';
+    } else if (latest > t0.toMillis()) {
+      why = 'something was written while it was being read';
+    } else if (serialize(first.copy) !== serialize(second.copy)) {
+      why = 'the two reads did not match';
+    } else {
       return Object.assign({
         schema: BASELINE_SCHEMA,
         capturedAt: new Date(opts.nowMs).toISOString(),
-      }, second);
+        readTime: t0.toDate().toISOString(),
+      }, second.copy);
     }
   }
-  throw Object.assign(
-    new Error('the boards or privacy choices kept changing, so no copy was made. Try again'),
-    { refused: true },
-  );
+  throw Object.assign(new Error(`${why}, so no copy was made. Try again when it is quieter`), { refused: true });
 }
 
-async function readEverything(nowMs) {
+/**
+ * A read-only transaction at [t0]. Where read times are not kept (the
+ * emulator only), a plain read-only transaction, checked by update times.
+ */
+async function atTime(t0, fn) {
+  try {
+    return await db().runTransaction(fn, { readOnly: true, readTime: t0 });
+  } catch (err) {
+    if (!process.env.FIRESTORE_EMULATOR_HOST || !/read.?time/i.test(String(err && err.message))) throw err;
+    return db().runTransaction(fn, { readOnly: true });
+  }
+}
+
+async function readEverything(opts, t0, attempt, read) {
   // The earliest month that is not closed. It and any later month have no
   // final result yet, so they are never in the copy.
-  const openFrom = settlingMonth(nowMs) || currentMonthKey(nowMs);
-  const months = {};
-  const uids = new Set((await db().collection('users').select().get()).docs.map((d) => d.id));
-  for (const p of await monthsBefore(openFrom)) {
-    months[p] = await atOneMoment((tx) => readMonth(tx, p));
-    for (const uid of listedIn(months[p])) uids.add(uid);
-  }
-  const all = [...uids].sort();
-  const saved = {};
-  for (let i = 0; i < all.length; i += 100) {
-    const part = all.slice(i, i + 100);
-    const snaps = await db().getAll(...part.map(archive.savedRef));
-    snaps.forEach((s, j) => {
-      if (s.exists && s.get('boards')) saved[part[j]] = s.get('boards');
-    });
-  }
-  return {
-    openFrom,
-    months,
-    saved,
-    choices: all.length ? await readChoices(db(), all) : {},
+  const openFrom = settlingMonth(opts.nowMs) || currentMonthKey(opts.nowMs);
+  const periods = await monthsBefore(openFrom);
+  const step = async (name) => {
+    if (opts.during) await opts.during(attempt, read, name);
   };
+  return atTime(t0, async (tx) => {
+    let latestMs = 0;
+    const seen = (snap) => {
+      const t = snap && snap.exists && snap.updateTime;
+      if (t && t.toMillis() > latestMs) latestMs = t.toMillis();
+    };
+    const users = await tx.get(db().collection('users').select());
+    users.docs.forEach(seen);
+    const uids = new Set(users.docs.map((d) => d.id));
+    const months = {};
+    for (const p of periods) {
+      months[p] = await readMonth(tx, p, seen);
+      for (const uid of listedIn(months[p])) uids.add(uid);
+    }
+    await step('months');
+    const all = [...uids].sort();
+    const saved = {};
+    for (let i = 0; i < all.length; i += 100) {
+      const part = all.slice(i, i + 100);
+      const snaps = await tx.getAll(...part.map(archive.savedRef));
+      snaps.forEach((s, j) => {
+        seen(s);
+        if (s.exists && s.get('boards')) saved[part[j]] = s.get('boards');
+      });
+    }
+    await step('saved');
+    const choices = all.length ? await readChoices(tx, all, seen) : {};
+    const withdrawals = await tx.get(archive.pendingCol().limit(1));
+    withdrawals.docs.forEach(seen);
+    return {
+      copy: { openFrom, months, saved, choices },
+      latestMs,
+      withdrawing: !withdrawals.empty,
+    };
+  });
 }
 
 // ── What a month should hold (pure) ─────────────────────────────────────────
@@ -258,8 +317,9 @@ function medalsCanBeWorkedOut(month) {
  */
 function expectedMonth(baseline, periodKey, choices) {
   const month = baseline.months[periodKey];
-  const keep = (uid) => choices[uid] === Choice.SHOWN ||
-    (choices[uid] === Choice.GONE && baseline.choices[uid] === Choice.GONE);
+  // Only someone whose account exists now, and who is shown, is kept. A
+  // deleted account never comes back, whatever the copy holds (CR05.b).
+  const keep = (uid) => choices[uid] === Choice.SHOWN;
   const kept = (docs) => Object.fromEntries(Object.entries(docs).filter(([uid]) => keep(uid)));
   const entries = kept(month.entries);
   const ages = kept(month.ages);
@@ -279,6 +339,8 @@ function expectedMonth(baseline, periodKey, choices) {
     returned.push(uid);
   }
   const removed = [...listedIn(month)].filter((uid) => !keep(uid)).sort();
+  // Listed, but their account was already gone when the copy was made.
+  const orphans = removed.filter((uid) => baseline.choices[uid] === Choice.GONE);
   let medals = null;
   let unsure = false;
   if (month.medals) {
@@ -290,7 +352,7 @@ function expectedMonth(baseline, periodKey, choices) {
   }
   return {
     entries, ages, silver: [...silver].sort(), medals, marker, generation,
-    removed, returned: returned.sort(), unsure,
+    removed, returned: returned.sort(), unsure, orphans,
   };
 }
 
@@ -358,6 +420,7 @@ async function compareMonth(tx, baseline, periodKey) {
     removed: expected.removed,
     returned: expected.returned,
     unsure: expected.unsure,
+    orphans: expected.orphans.filter((uid) => listedIn(current).has(uid)),
   };
 }
 
@@ -372,10 +435,13 @@ async function compareMonth(tx, baseline, periodKey) {
  *   * a month that is not closed, or is not in [baseline];
  *   * a month that was switched after the copy was made. An interrupted switch
  *     can do that once, and its result is the approved one;
- *   * a month whose medals someone has to decide.
+ *   * a month whose medals someone has to decide;
+ *   * a month that still lists someone whose account was already gone when
+ *     the copy was made, unless options.orphans is 'remove'. They are never
+ *     restored.
  */
 async function restoreMonth(baseline, periodKey, options) {
-  const { nowMs } = Object.assign({ nowMs: Date.now() }, options);
+  const { nowMs, orphans: orphanChoice } = Object.assign({ nowMs: clock.now() }, options);
   const result = await db().runTransaction(async (tx) => {
     const scoring = await readScoring(tx);
     if (scoring.role === Role.SUPERSEDED || scoring.role === Role.UNKNOWN) {
@@ -386,11 +452,17 @@ async function restoreMonth(baseline, periodKey, options) {
     }
     const saved = baseline.months[periodKey];
     if (!saved) return { refused: `${periodKey} is not in this file` };
-    const { current, expected, differences, unsure } = await compareMonth(tx, baseline, periodKey);
+    const { current, expected, differences, unsure, orphans } = await compareMonth(tx, baseline, periodKey);
     if (switchedAt(current.board) > switchedAt(saved.board)) {
       return { refused: `${periodKey} was switched after this copy was made` };
     }
     if (!differences.length) return { writes: 0 };
+    if (orphans.length && orphanChoice !== 'remove') {
+      return {
+        refused: `${periodKey} lists ${orphans.length} athlete(s) whose account was already gone when this copy `
+          + 'was made. Nobody can tell whether they deleted it, so someone has to decide (--orphans remove)',
+      };
+    }
     if (unsure) return { refused: `someone has to decide the medals of ${periodKey}` };
 
     const ops = [];

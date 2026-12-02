@@ -102,12 +102,18 @@ test('age scores follow a settling month, on its last day, and it is never publi
 
 // ── Authority ───────────────────────────────────────────────────────────────
 
-test('no authority means the base formula, and a damaged one means nothing', () => {
-  assert.deepEqual(guard.authorityFrom(null), { generation: 0, formulaVersion: guard.BASE_FORMULA });
+test('only a bootstrapped document is the base formula; a missing or damaged one means nothing', () => {
+  // CR01.a: a missing document means the authority was lost. Generation 0 is
+  // the explicit, bootstrapped document (cutover.bootstrapAuthority).
+  assert.equal(guard.authorityFrom(null), null);
+  assert.deepEqual(guard.authorityFrom(guard.baseAuthorityDoc()),
+    { generation: 0, formulaVersion: guard.BASE_FORMULA });
   assert.deepEqual(guard.authorityFrom({ generation: 3, formulaVersion: THEIRS, extra: 1 }),
     { generation: 3, formulaVersion: THEIRS });
   for (const bad of [
     {},
+    { generation: 0 },
+    { generation: 0, formulaVersion: THEIRS },
     { generation: 1 },
     { formulaVersion: MINE },
     { generation: 0, formulaVersion: MINE },
@@ -124,7 +130,7 @@ test('no authority means the base formula, and a damaged one means nothing', () 
 });
 
 test('only an agreeing authority and approval make a release active', () => {
-  const base = guard.authorityFrom(null);
+  const base = guard.authorityFrom(guard.baseAuthorityDoc());
   const mine = (generation) => ({ generation, formulaVersion: MINE });
   const theirs = { generation: 2, formulaVersion: THEIRS };
   const earlier = { generation: 1, formulaVersion: EARLIER };
@@ -145,9 +151,21 @@ test('only an agreeing authority and approval make a release active', () => {
     [null, { generation: 1 }, true, Role.UNKNOWN],
     [null, null, false, Role.UNKNOWN],
   ]) {
-    const got = guard.roleFrom(authority, approval, approved);
+    // readScoring confirms these authorities: generation 0, or their own
+    // approval agrees. An unconfirmed one is covered below.
+    const got = guard.roleFrom(authority, approval, approved, true);
     assert.equal(got, role, JSON.stringify([authority, approval, approved]));
     assert.equal(guard.whyNotScoring({ role: got, authority }) === null, role === Role.ACTIVE);
+  }
+  // An authority whose own approval is missing or disagrees is indeterminate
+  // for every other release: no candidate prepares, and nobody hands over.
+  for (const [authority, approval, approved] of [
+    [theirs, null, false],
+    [theirs, { generation: 1 }, true],
+    [earlier, null, false],
+  ]) {
+    assert.equal(guard.roleFrom(authority, approval, approved, false), Role.UNKNOWN,
+      JSON.stringify([authority, approved]));
   }
 });
 
@@ -185,7 +203,7 @@ test('a board belongs to an authority only when its formula and generation both 
     assert.equal(guard.belongsTo(board, authority), false, JSON.stringify(board));
   }
   // Generation 0 never marked its boards, so any mark belongs to someone else.
-  const base = guard.authorityFrom(null);
+  const base = guard.authorityFrom(guard.baseAuthorityDoc());
   assert.deepEqual(guard.markerFields(base), {});
   assert.equal(guard.belongsTo(null, base), true);
   assert.equal(guard.belongsTo({ formulaVersion: guard.BASE_FORMULA }, base), true);

@@ -11,8 +11,17 @@
 //   leaderboardActivation/authority = { generation, formulaVersion }
 //
 // Only an approval (cutover.js) changes it, and the generation only goes up.
-// Without this document, the generation is 0: the formula production used
-// before there was one (BASE_FORMULA). A damaged document holds every board.
+// Generation 0 is the formula production used before there was an authority
+// (BASE_FORMULA). It exists only as an explicit document, created once by
+// `cutover_leaderboard_formula.js --bootstrap` before the guard release is
+// deployed, and only when no approval or marked board exists.
+//
+// A missing document is therefore never generation 0. It means the authority
+// was lost, and so does a damaged one, or one whose own approval is missing or
+// disagrees. All of them are indeterminate: every board is held, and no
+// release writes private scoring data or advances a rebuild job. Privacy
+// removals still run. That is how a first installation is told apart from an
+// authority lost after activation.
 //
 // Each approval is saved in the same transaction, under its formula. A formula
 // can be approved only once:
@@ -32,7 +41,10 @@
 //   superseded  any other release. The authority has moved on from it, or
 //               passed it before it was ever approved. It scores nothing and
 //               rebuilds nothing. It hands training to the current release.
-//   unknown     the documents do not agree. It scores nothing.
+//   unknown     the documents are missing, damaged or do not agree. It scores
+//               nothing, writes nothing private and hands nothing over.
+// A role other than unknown needs the authority to be confirmed: generation 0
+// as bootstrapped, or the authority's own approval with the same generation.
 //
 // ── 2. A month closes, whatever its formula ─────────────────────────────────
 //   live      until the New Zealand month ends (later months count as live)
@@ -136,8 +148,17 @@ function isBoardPeriod(id) {
 
 // ── Months ──────────────────────────────────────────────────────────────────
 
-/** The server's clock. Only tests ever replace `now`. */
-const clock = { now: () => Date.now() };
+/**
+ * The server's clock. Only tests ever replace these.
+ *   now()          the time a decision is made. Every transaction attempt
+ *                  reads it again (CR02.b).
+ *   commitMs(ts)   the commit time a Firestore Timestamp records: when a
+ *                  change was SAVED, which decides the month it counts for.
+ */
+const clock = {
+  now: () => Date.now(),
+  commitMs: (ts) => (typeof ts === 'number' ? ts : ts.toMillis()),
+};
 
 /** The current month in New Zealand, where competitions start and end. */
 function currentMonthKey(nowMs) {
@@ -162,6 +183,37 @@ function settlingMonth(nowMs) {
   return previousMonthKey(today.slice(0, 7));
 }
 
+/**
+ * The instant [periodKey] closes for good: noon on the New Zealand clock on
+ * the 1st of the next month (pure). A change saved before it counts for that
+ * month, even if it is processed later. One saved at or after it never does.
+ */
+function closingTimeOf(periodKey) {
+  const [y, m] = periodKey.split('-').map(Number);
+  const nextFirst = new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 10);
+  // Noon there is 23:00 UTC the day before (daylight saving) or 00:00 UTC.
+  // Find the first quarter hour its own clock calls 12:00 on the 1st.
+  const start = Date.parse(`${nextFirst}T00:00:00Z`) - 2 * 60 * 60 * 1000;
+  for (let at = start; at < start + 4 * 60 * 60 * 1000; at += 15 * 60 * 1000) {
+    if (localDateKey(new Date(at), BODYWEIGHT_TZ) === nextFirst && Number(HOUR_IN_NZ.format(new Date(at))) >= CLOSING_HOUR) {
+      return at;
+    }
+  }
+  throw new Error(`no closing time for ${periodKey}`);
+}
+
+/**
+ * The month whose closing window is open at [nowMs], or null (pure): the
+ * month before the current one, once it has closed. Until the current month
+ * ends, a change saved before that month's closing time can still be placed
+ * in it, from its eligible state only (closing.js).
+ */
+function closingWindowMonth(nowMs) {
+  const now = nowMs || clock.now();
+  const previous = previousMonthKey(currentMonthKey(now));
+  return now >= closingTimeOf(previous) ? previous : null;
+}
+
 /** Where [periodKey] is in its life. All time is always live. */
 function phaseOf(periodKey, nowMs) {
   const now = nowMs || clock.now();
@@ -174,14 +226,22 @@ function phaseOf(periodKey, nowMs) {
 const isGeneration = (g) => Number.isInteger(g) && g >= 1;
 
 /**
- * The authority in [data] (null = no document), or null when it is damaged
- * (pure). Generation 0 exists only as a missing document.
+ * The authority in [data] (null = no document), or null when it is missing or
+ * damaged (pure). Generation 0 must be the bootstrapped base formula.
  */
 function authorityFrom(data) {
-  if (!data) return { generation: 0, formulaVersion: BASE_FORMULA };
+  if (!data) return null;
   const { generation, formulaVersion } = data;
+  if (generation === 0) {
+    return formulaVersion === BASE_FORMULA ? { generation: 0, formulaVersion: BASE_FORMULA } : null;
+  }
   const named = typeof formulaVersion === 'string' && formulaVersion && formulaVersion !== BASE_FORMULA;
   return isGeneration(generation) && named ? { generation, formulaVersion } : null;
+}
+
+/** The bootstrapped generation 0 document (cutover.bootstrapAuthority). */
+function baseAuthorityDoc() {
+  return { generation: 0, formulaVersion: BASE_FORMULA, bootstrap: true };
 }
 
 /**
@@ -215,18 +275,29 @@ function isNewer(a, b) {
   return x.every((v, i) => v >= y[i]) && x.some((v, i) => v > y[i]);
 }
 
-/** This code's role (pure). See section 1. [approved]: its approval document exists. */
-function roleFrom(authority, approval, approved) {
+/**
+ * This code's role (pure). See section 1.
+ *   [approval]   this code's own approval, or null when missing or damaged
+ *   [approved]   this code's approval document exists
+ *   [confirmed]  the authority is confirmed: generation 0, or its own
+ *                approval exists with the same generation (readScoring)
+ *   [mine]       this code's formula (tests evaluate another release's view)
+ */
+function roleFrom(authority, approval, approved, confirmed, mine = LEADERBOARD_FORMULA_VERSION) {
   if (!authority) return Role.UNKNOWN;
-  if (authority.formulaVersion === LEADERBOARD_FORMULA_VERSION) {
+  if (authority.formulaVersion === mine) {
     if (authority.generation === 0) return approved ? Role.UNKNOWN : Role.ACTIVE;
     return approval && approval.generation === authority.generation ? Role.ACTIVE : Role.UNKNOWN;
   }
-  // An approval without any authority means the authority was lost.
+  // An approval of this code under generation 0 means the authority was lost
+  // and replaced by something that never approved anything.
   if (authority.generation === 0 && approved) return Role.UNKNOWN;
+  // An authority whose own approval is missing or disagrees is indeterminate,
+  // for every release: nothing may prepare, score or hand over from it.
+  if (confirmed !== true) return Role.UNKNOWN;
   // A release that was passed over can never be approved. If it counted as a
   // candidate, it would keep taking training that the active one never sees.
-  if (approved || !isNewer(LEADERBOARD_FORMULA_VERSION, authority.formulaVersion)) return Role.SUPERSEDED;
+  if (approved || !isNewer(mine, authority.formulaVersion)) return Role.SUPERSEDED;
   return Role.CANDIDATE;
 }
 
@@ -236,21 +307,42 @@ function read(reader, target) {
 }
 const dataOf = (snap) => (snap.exists ? snap.data() : null);
 
+/** Whether [data] is an intact approval of [formulaVersion] at [generation] (pure). */
+function confirmsAuthority(data, { formulaVersion, generation }) {
+  return !!data && data.formulaVersion === formulaVersion && data.generation === generation &&
+    isMonthPeriod(data.firstMonth) && Array.isArray(data.periods) && data.periods.includes(ALL_TIME_PERIOD);
+}
+
 /**
- * { role, authority, approval, approvalExists }, read through [reader].
- * `authority` is null when it is damaged. `approval` is this code's own, or
- * null when it is missing or damaged.
+ * { role, authority, approval, approvalExists, confirmed }, read through
+ * [reader]. `authority` is null when it is missing or damaged. `approval` is
+ * this code's own, or null when it is missing or damaged. `confirmed` says
+ * whether the authority's own approval agrees with it (always true for the
+ * bootstrapped generation 0).
  */
 async function readScoring(reader) {
   const authority = authorityFrom(dataOf(await read(reader, authorityRef())));
   const approvalSnap = await read(reader, activationRef());
   const approval = activationFrom(dataOf(approvalSnap));
+  let confirmed = false;
+  if (authority && authority.generation === 0) confirmed = true;
+  else if (authority && authority.formulaVersion === LEADERBOARD_FORMULA_VERSION) {
+    confirmed = !!approval && approval.generation === authority.generation;
+  } else if (authority) {
+    const theirs = await read(reader, activationCollection().doc(authority.formulaVersion));
+    confirmed = confirmsAuthority(dataOf(theirs), authority);
+  }
   return {
-    role: roleFrom(authority, approval, approvalSnap.exists),
+    role: roleFrom(authority, approval, approvalSnap.exists, confirmed),
     authority,
     approval,
     approvalExists: approvalSnap.exists,
+    confirmed,
   };
+}
+
+function activationCollection() {
+  return db().collection(ACTIVATION_COLLECTION);
 }
 
 /** Why a release with [role] may not score, or null when it may (pure). */
@@ -261,19 +353,28 @@ function whyNotScoring({ role, authority }) {
     return `${LEADERBOARD_FORMULA_VERSION} was replaced by ${authority.formulaVersion} `
       + `(generation ${authority.generation})`;
   }
+  if (!authority) return 'the scoring authority is missing or damaged';
   return 'the scoring authority and approval do not agree';
 }
 
 /**
- * Throws an error with `superseded` set if this release has been replaced.
- * Call it in every transaction that writes private scoring data. Whatever
- * threw must hand the athlete over (showcase/firestore_store.js), so that no
- * training is lost.
+ * Throws unless this release may write private scoring data: it must be
+ * active, or a candidate under a confirmed authority. Call it in every
+ * transaction that writes private scoring data, or a rebuild job's progress.
+ *
+ *   superseded     throws with `superseded` set. Whatever threw must hand the
+ *                  athlete over (showcase/firestore_store.js), so that no
+ *                  training is lost.
+ *   unknown        throws with `indeterminate` set. Nothing is written and
+ *                  nothing is handed over. The event is retried, and the
+ *                  workouts themselves are untouched, so a later rebuild from
+ *                  a repaired authority loses nothing.
  */
-async function assertNotSuperseded(reader) {
+async function assertMayWritePrivate(reader) {
   const scoring = await readScoring(reader);
-  if (scoring.role !== Role.SUPERSEDED) return;
-  throw Object.assign(new Error(whyNotScoring(scoring)), { superseded: true });
+  if (scoring.role === Role.ACTIVE || scoring.role === Role.CANDIDATE) return scoring;
+  const flag = scoring.role === Role.SUPERSEDED ? 'superseded' : 'indeterminate';
+  throw Object.assign(new Error(whyNotScoring(scoring)), { [flag]: true });
 }
 
 // ── Boards ──────────────────────────────────────────────────────────────────
@@ -308,9 +409,14 @@ function markerFields(authority) {
  * Pass the transaction (or the store's transactional reader) before deciding
  * whether to write a score. Without one, the answer is only a snapshot.
  */
-async function boardStateOf(periodKey, reader, nowMs) {
+async function boardStateOf(periodKey, reader, nowMs, options) {
   // Nothing that is stored can reopen a closed month, so check this first.
-  if (phaseOf(periodKey, nowMs) === Phase.CLOSED) {
+  // The one way in is its closing window, for a writer that works only from
+  // each athlete's eligible state (closing.js): it sees the board as open if
+  // it is this release's, and it never opens one.
+  const eligible = !!(options && options.eligible);
+  if (phaseOf(periodKey, nowMs) === Phase.CLOSED &&
+    !(eligible && closingWindowMonth(nowMs) === periodKey)) {
     return { state: BoardState.ARCHIVED, reason: 'a closed month', open: null };
   }
   const held = (reason) => ({ state: BoardState.HELD, reason, open: null });
@@ -320,6 +426,14 @@ async function boardStateOf(periodKey, reader, nowMs) {
 
   const { authority, approval } = scoring;
   const board = dataOf(await read(reader, boardRef(periodKey)));
+  if (phaseOf(periodKey, nowMs) === Phase.CLOSED) {
+    // In its closing window. Only a board that already belongs to this
+    // release, as it was when the month closed, takes an eligible write.
+    // (Generation 0 never needed a board document.)
+    return belongsTo(board, authority)
+      ? { state: BoardState.OPEN, reason: null, open: null }
+      : held('a closed month that is not on this formula');
+  }
   if (belongsTo(board, authority)) {
     // Only generation 0 can have a board without a document.
     const open = board ? null : openedBoard(periodKey, false, authority);
@@ -391,13 +505,18 @@ module.exports = {
   CLOSING_HOUR,
   activationFrom,
   activationRef,
-  assertNotSuperseded,
+  activationCollection,
+  assertMayWritePrivate,
   authorityFrom,
+  baseAuthorityDoc,
+  confirmsAuthority,
   authorityRef,
   belongsTo,
   boardRef,
   boardStateOf,
   clock,
+  closingTimeOf,
+  closingWindowMonth,
   currentMonthKey,
   heldBoards,
   isBoardPeriod,

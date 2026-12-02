@@ -150,7 +150,8 @@ test('1.7.61 and P can run together: live boards keep updating, and nothing is h
     await noMixing(name);
   };
   for (const trigger of ['OLD', 'P']) for (const worker of ['OLD', 'P']) await step(trigger, worker);
-  assert.equal((await guard.authorityRef().get()).exists, false);
+  assert.deepEqual(guard.authorityFrom((await guard.authorityRef().get()).data()),
+    { generation: 0, formulaVersion: guard.BASE_FORMULA }, 'still the bootstrapped generation 0');
 });
 
 test('from the protected copy on, every mix of P and G keeps closed months, privacy and training', async () => {

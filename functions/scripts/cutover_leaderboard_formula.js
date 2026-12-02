@@ -24,6 +24,10 @@
 //
 // Modes:
 //   (default)    dry run
+//   --bootstrap  creates the legacy authority (generation 0) once, before the
+//                guard release is deployed. A dry run unless --apply is given.
+//                It refuses if any approval exists or any board is marked:
+//                then the authority was lost, and must never be replaced.
 //   --inventory  what every board holds, and how to recover from there
 //   --apply      check every board, save the approval, switch the boards,
 //                settle them, publish the website and app snapshots, verify
@@ -44,6 +48,7 @@ function usage() {
   return [
     'Leaderboard formula cut-over (read docs/e1rm/ROLLOUT.md first)',
     '',
+    '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --bootstrap [--apply]',
     '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --inventory',
     '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage            (dry run)',
     '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --apply --periods "<the list from the dry run>"',
@@ -63,6 +68,7 @@ function parseArgs(argv) {
     apply: false,
     verify: false,
     inventory: false,
+    bootstrap: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -78,12 +84,14 @@ function parseArgs(argv) {
     else if (arg === '--apply') out.apply = true;
     else if (arg === '--verify') out.verify = true;
     else if (arg === '--inventory') out.inventory = true;
+    else if (arg === '--bootstrap') out.bootstrap = true;
     else if (arg === '--help' || arg === '-h') out.help = true;
     else throw new Error(`Unknown option: ${arg}`);
   }
-  if ([out.apply, out.verify, out.inventory].filter(Boolean).length > 1) {
-    throw new Error('Choose only one of --apply, --verify and --inventory');
+  if ([out.apply && !out.bootstrap, out.verify, out.inventory, out.bootstrap].filter(Boolean).length > 1) {
+    throw new Error('Choose only one of --apply, --verify, --inventory and --bootstrap');
   }
+  if (out.bootstrap && out.periods) throw new Error('--periods does not work with --bootstrap');
   if (out.periods) {
     if (!out.apply) throw new Error('--periods only works with --apply');
     for (const p of out.periods) {
@@ -195,8 +203,29 @@ async function main(argv) {
   const cutover = require('../leaderboard/cutover');
   const { LEADERBOARD_FORMULA_VERSION } = require('../leaderboard/reducer');
 
-  const nowMs = Date.now();
-  const opts = { nowMs };
+  if (options.bootstrap) {
+    w(`Scoring authority bootstrap — mode: ${options.apply ? 'APPLY' : 'dry run'}`);
+    w(`Project: ${options.projectId}
+`);
+    const r = await cutover.bootstrapAuthority({ apply: options.apply });
+    for (const p of r.problems) w(`  PROBLEM: ${p}`);
+    if (r.problems.length) {
+      w('REFUSED. Nothing was changed. This is not a first installation: see Recovery in ROLLOUT.md.');
+      return 1;
+    }
+    if (r.already) {
+      w('Already bootstrapped: generation 0 exists. Nothing was changed.');
+      return 0;
+    }
+    w(r.created ? 'CREATED the legacy authority, generation 0.'
+      : 'READY. This was a dry run and changed nothing. Add --apply to create it.');
+    return 0;
+  }
+
+  // No fixed time: each step, and each transaction attempt in it, reads the
+  // clock again (CR02.b). A run that crosses midnight or noon on the 1st then
+  // decides every write with the time it commits at.
+  const opts = {};
   let mode = 'dry run';
   if (options.apply) mode = 'APPLY';
   else if (options.verify) mode = 'verify';

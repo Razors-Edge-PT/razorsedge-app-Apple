@@ -28,7 +28,21 @@ test.before(() => {
     admin.initializeApp({ projectId: process.env.GCLOUD_PROJECT || 'rules-test' });
   }
   store = require('../showcase/firestore_store');
+  // Private scoring writes need positive authority (CR01.a).
+  return require('./helpers/activation').bootstrapLegacyAuthority();
 });
+
+/**
+ * What the app does, then the trigger it fires: the workout is saved (or
+ * deleted) first, and the transaction derives from the saved workout, never
+ * from a delivered copy (CR04.a).
+ */
+async function saveAndApply(uid, dateKey, data) {
+  const ref = admin.firestore().doc(`users/${uid}/workouts/${dateKey}`);
+  if (data) await ref.set(data);
+  else await ref.delete();
+  return store.applyWorkoutDayTransactionally(uid, dateKey, data);
+}
 
 function workout(exerciseId, sets) {
   return { exercises: [{ exerciseId, name: 'x', sets }] };
@@ -66,9 +80,9 @@ test('a Chin-Up record is published with the bodyweight for its own date', async
     await weighIn(uid, '2026-06-14', 83.4);
     await weighIn(uid, '2026-06-20', 80); // after both lifts
     // Best E1RM: 120 × 9 at 85 kg (+64.0); heaviest: 142 × 2 at 83.4 (+58.6).
-    await store.applyWorkoutDayTransactionally(uid, '2026-06-01',
+    await saveAndApply(uid, '2026-06-01',
       workout(CHIN, [{ weight: 120, reps: 9 }]));
-    await store.applyWorkoutDayTransactionally(uid, '2026-06-15',
+    await saveAndApply(uid, '2026-06-15',
       workout(CHIN, [{ weight: 142, reps: 2 }]));
 
     const chin = (await store.readPublishedSnapshot(uid)).lifts.chinUp;
@@ -90,7 +104,7 @@ test('with no weigh-in on or before the lift, no bodyweight is published', async
   try {
     await weighIn(uid, '2026-07-01', 80);
     await weighIn(uid, '2026-05-01', 190, { unit: 'lb' });
-    await store.applyWorkoutDayTransactionally(uid, '2026-06-01',
+    await saveAndApply(uid, '2026-06-01',
       workout(CHIN, [{ setIndex: 0, weight: 20, reps: 5 }]));
     const r = (await store.readPublishedSnapshot(uid)).lifts.chinUp.e1rm;
     assert.equal(r.loadBasis, 'added');
@@ -105,7 +119,7 @@ test('a weigh-in logged after training refreshes only the bodyweight, once', asy
   const uid = freshUid();
   try {
     await weighIn(uid, '2026-05-20', 86);
-    await store.applyWorkoutDayTransactionally(uid, '2026-06-01',
+    await saveAndApply(uid, '2026-06-01',
       workout(CHIN, [{ weight: 138.5, reps: 3 }]));
     const before = await store.readPublishedSnapshot(uid);
     assert.equal(before.lifts.chinUp.e1rm.bodyweightKg, 86);
@@ -128,7 +142,7 @@ test('a weigh-in logged after training refreshes only the bodyweight, once', asy
 test('a refresh for an account with no Chin-Up record writes nothing', async () => {
   const uid = freshUid();
   try {
-    await store.applyWorkoutDayTransactionally(uid, '2026-06-01',
+    await saveAndApply(uid, '2026-06-01',
       workout(BENCH, [{ weight: 120, reps: 3 }]));
     const before = await store.readPublishedSnapshot(uid);
     await weighIn(uid, '2026-06-01', 85);
@@ -145,13 +159,13 @@ test('a refresh racing a workout write loses neither', async () => {
   const uid = freshUid();
   try {
     await weighIn(uid, '2026-05-31', 85);
-    await store.applyWorkoutDayTransactionally(uid, '2026-06-01',
+    await saveAndApply(uid, '2026-06-01',
       workout(CHIN, [{ weight: 138.5, reps: 3 }]));
     await weighIn(uid, '2026-06-01', 84);
 
     await Promise.all([
       store.refreshBodyweightTransactionally(uid),
-      store.applyWorkoutDayTransactionally(uid, '2026-06-02',
+      saveAndApply(uid, '2026-06-02',
         workout(BENCH, [{ weight: 120, reps: 3 }])),
     ]);
 
@@ -169,10 +183,10 @@ test('a back-filled weigh-in re-ranks Chin-Up days inside the refresh transactio
   try {
     await weighIn(uid, '2026-04-01', 85);
     // Legacy +53.5 × 3 at 85 kg: +61.6.
-    await store.applyWorkoutDayTransactionally(uid, '2026-05-01',
+    await saveAndApply(uid, '2026-05-01',
       workout(CHIN, [{ weight: 138.5, weightAdded: 53.5, reps: 3 }]));
     // WES2 +70 × 3 on a day before any weigh-in: its E1RM is not known yet.
-    await store.applyWorkoutDayTransactionally(uid, '2026-03-10',
+    await saveAndApply(uid, '2026-03-10',
       workout(CHIN, [{ setIndex: 0, weight: 70, reps: 3 }]));
     let chin = (await store.readPublishedSnapshot(uid)).lifts.chinUp;
     assert.equal(chin.e1rm.dateKey, '2026-05-01');
@@ -205,7 +219,7 @@ test('the rebuild and the replay annotate exactly as the triggers do', async () 
     await weighIn(uid, '2026-05-31', 85);
     const day = workout(CHIN, [{ weight: 138.5, reps: 3 }]);
     await db.collection('users').doc(uid).collection('workouts').doc('2026-06-01').set(day);
-    await store.applyWorkoutDayTransactionally(uid, '2026-06-01', day);
+    await saveAndApply(uid, '2026-06-01', day);
     const published = await store.readPublishedSnapshot(uid);
 
     const { checkV1 } = require('../showcase/replay_check');
