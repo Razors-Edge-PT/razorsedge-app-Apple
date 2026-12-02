@@ -8,6 +8,7 @@ import 'dart:io';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:localtest222/SavedWorkoutsScreen.dart';
+import 'package:localtest222/profile/core/nz_calendar.dart';
 import 'package:localtest222/saved_record_match.dart';
 
 void main() {
@@ -73,27 +74,42 @@ void main() {
     });
   }
 
-  test("a moment in time is read in this device's own time zone", () {
-    String key(DateTime d) => d.toIso8601String().substring(0, 10);
-    for (final DateTime local in <DateTime>[
-      DateTime(2026, 11, 10, 0, 0, 1),
-      DateTime(2026, 11, 10, 12),
-      DateTime(2026, 11, 10, 23, 59, 59),
-      DateTime(2028, 2, 29, 23, 30),
+  // CR09.c: one record, one day, on every device. The server's inventory
+  // reads a moment in New Zealand (functions/test/saved_records.test.js uses
+  // the same instants), so the viewer does too, whatever zone it runs in.
+  test('a moment in time is read in New Zealand, and a local date as it is', () {
+    for (final (String utc, String nzDay) in const <(String, String)>[
+      ('2026-11-30T13:00:00Z', '2026-12-01'), // the reviewer's instant
+      ('2026-11-30T10:59:59Z', '2026-11-30'), // 11:59 pm, daylight saving
+      ('2026-11-30T11:00:00Z', '2026-12-01'),
+      ('2026-06-10T11:59:59Z', '2026-06-10'), // standard time
+      ('2026-06-10T12:00:00Z', '2026-06-11'),
+      ('2029-03-31T13:59:59Z', '2029-04-01'), // the clocks go back that night
+      ('2029-04-01T13:00:00Z', '2029-04-02'),
+      ('2028-02-29T10:30:00Z', '2028-02-29'),
     ]) {
-      expect(recordDayKey('x', local), key(local));
-      expect(recordDayKey('x', local.toIso8601String()), key(local));
-      final String utc = local.toUtc().toIso8601String();
-      expect(recordDayKey('x', utc), key(local), reason: utc);
-      expect(recordDayKey('x', utc.replaceFirst('Z', '+00:00')), key(local));
-      expect(recordDayKey('x', utc.replaceFirst('Z', '+0000')), key(local));
+      final DateTime at = DateTime.parse(utc);
+      // The same instant, written in UTC and in this device's own zone.
+      for (final DateTime instant in <DateTime>[at, at.toLocal()]) {
+        expect(recordDayKey('x', instant), nzDay, reason: utc);
+        expect(nzDateKeyOf(instant), nzDay, reason: utc);
+      }
+      expect(recordDayKey('x', utc), nzDay, reason: utc);
+      expect(recordDayKey('x', utc.replaceFirst('Z', '+00:00')), nzDay);
+      expect(recordDayKey('x', utc.replaceFirst('Z', '+0000')), nzDay);
+      expect(recordDayKey('x', at.toLocal().toIso8601String().substring(0, 19)),
+          isNotNull, reason: 'a local date and time keeps its own day');
 
       final grouped = groupSavedWorkouts([
-        (id: 'x', data: <String, dynamic>{'date': Timestamp.fromDate(local)}),
+        (id: 'x', data: <String, dynamic>{'date': Timestamp.fromDate(at)}),
       ]);
-      expect(grouped.byDay.keys.single,
-          DateTime(local.year, local.month, local.day));
+      final List<int> ymd = nzDay.split('-').map(int.parse).toList();
+      expect(grouped.byDay.keys.single, DateTime(ymd[0], ymd[1], ymd[2]),
+          reason: 'listed under its New Zealand day: $utc');
     }
+    // A date written without a time zone is already a local date.
+    expect(recordDayKey('x', '2026-11-30T23:59:59'), '2026-11-30');
+    expect(recordDayKey('x', '2026-11-30'), '2026-11-30');
   });
 
   test('a date is never rolled over, and an id that is not a day has none', () {

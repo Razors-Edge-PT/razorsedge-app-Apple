@@ -50,8 +50,10 @@ function setsOf(exercises) {
     const name = text(row.name);
     for (const s of row.sets) {
       if (!s || typeof s !== 'object') continue;
-      const weight = number(s.weight);
-      const reps = number(s.reps);
+      // The names older screens saved are read as scoring reads them (CR03.a).
+      const pick = (a, b) => (a !== null && a !== undefined ? a : b);
+      const weight = number(pick(s.weight, s.actualWeight));
+      const reps = number(pick(s.reps, s.actualReps));
       if (weight === null && reps === null) continue; // nothing was lifted
       const unit = text(s.unit !== null && s.unit !== undefined ? s.unit : row.unit) || 'kg';
       const added = number(s.weightAdded);
@@ -60,7 +62,7 @@ function setsOf(exercises) {
         identity: ids.length ? `id:${ids.join('/')}` : `name:${name}`,
         name,
         // A missing RIR is not a RIR of 0.
-        exact: [setLoadBasis(s), unit, weight, added !== null ? added : number(s.addedWeight), reps, number(s.rir)]
+        exact: [setLoadBasis(s), unit, weight, added !== null ? added : number(s.addedWeight), reps, number(pick(s.rir, s.actualRir))]
           .join('|'),
         load: `${weight} x ${reps}`,
       });
@@ -78,6 +80,8 @@ function count(keys) {
 /** The same sets, each the same number of times, with the same ids. */
 function sameIds(a, b) {
   if (a.length !== b.length) return false;
+  // Only a proven id makes an exact copy: a name alone never does (CR03.b).
+  if (a.some((s) => s.id === null) || b.some((s) => s.id === null)) return false;
   const key = (s) => `${s.identity}|${s.exact}`;
   const left = count(b.map(key));
   return [...count(a.map(key))].every(([k, n]) => left.get(k) === n);

@@ -13,14 +13,16 @@
 library;
 
 import 'bodyweight_load.dart';
+import 'profile/core/nz_calendar.dart';
 
 /// How a record compares with the records it could be a copy of.
 enum RecordMatch {
-  /// It holds exactly the same sets as another record for its day.
+  /// It holds exactly the same sets as another record for its day, and every
+  /// exercise in both is proven to be the same one by its id.
   exact,
 
   /// As [exact], but an exercise can only be matched by its name. Two
-  /// different exercises can share a name.
+  /// different exercises can share a name, so it is never called a copy.
   ambiguous,
 
   /// It holds the same sets as a record for the day before or after, which may
@@ -77,8 +79,9 @@ List<_Set> _setsOf(Object? exercises) {
       ..sort();
     for (final Object? s in row['sets'] as List<Object?>) {
       if (s is! Map) continue;
-      final double? weight = _number(s['weight']);
-      final double? reps = _number(s['reps']);
+      // The names older screens saved are read as scoring reads them.
+      final double? weight = _number(s['weight'] ?? s['actualWeight']);
+      final double? reps = _number(s['reps'] ?? s['actualReps']);
       if (weight == null && reps == null) continue; // nothing was lifted
       final String unit = _text(s['unit'] ?? row['unit']);
       out.add(_Set(
@@ -90,7 +93,8 @@ List<_Set> _setsOf(Object? exercises) {
           weight,
           _number(s['weightAdded']) ?? _number(s['addedWeight']),
           reps,
-          _number(s['rir']), // a missing RIR is not a RIR of 0
+          // A missing RIR is not a RIR of 0.
+          _number(s['rir'] ?? s['actualRir']),
         ].join('|'),
         '$weight x $reps',
       ));
@@ -107,9 +111,13 @@ Map<String, int> _count(Iterable<String> keys) {
   return out;
 }
 
-/// The same sets, each the same number of times, with the same ids.
+/// The same sets, each the same number of times, with the same ids. Every
+/// set must have exactly one id: a name alone never proves an exercise.
 bool _sameIds(List<_Set> a, List<_Set> b) {
   if (a.length != b.length) return false;
+  if (a.any((_Set s) => s.id == null) || b.any((_Set s) => s.id == null)) {
+    return false;
+  }
   final Map<String, int> left =
       _count(b.map((_Set s) => '${s.identity}|${s.exact}'));
   return _count(a.map((_Set s) => '${s.identity}|${s.exact}'))
@@ -202,17 +210,19 @@ DateTime? _realDay(String key) {
 
 /// The day a record is for, as `YYYY-MM-DD`, or null when it can't be known. It
 /// is never guessed. [date] is its stored date, with any Timestamp already
-/// changed to a local DateTime.
+/// changed to a DateTime. A moment in time (a Timestamp, or a date with a
+/// time zone) is read in New Zealand, as the server reads it, on every device.
+/// A date with no time zone is already a local one.
 String? recordDayKey(String id, Object? date) {
   if (isDayRecord(id)) return _realDay(id) == null ? null : id;
-  if (date is DateTime) return bodyweightDateKeyOf(date);
+  if (date is DateTime) return nzDateKeyOf(date);
   final String text = date is String ? date.trim() : '';
   final RegExpMatch? found = _stamp.firstMatch(text);
   final String? key = found?.group(1);
   if (key == null || _realDay(key) == null) return null;
   if (found!.group(2) == null) return key; // a local date
   final DateTime? at = DateTime.tryParse(text);
-  return at == null ? null : bodyweightDateKeyOf(at.toLocal());
+  return at == null ? null : nzDateKeyOf(at);
 }
 
 /// How each record that is NOT a day's own record compares with the others.
