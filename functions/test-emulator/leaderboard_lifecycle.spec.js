@@ -503,31 +503,41 @@ test('a month that closed after activation can be repaired, with privacy changes
   moveClock(nowMs);
   const result = await publicMonth(LIVE);
 
-  // Someone opts out between the two reads of the copy, so it starts again.
+  // CR05.a: the copy is ONE committed moment, read at one read time. A choice
+  // changed between its two reads is not part of it: it describes the moment
+  // it started, in one attempt.
   const seen = [];
-  const first = await baselines.capture({
+  const atStart = await baselines.capture({
     nowMs,
     betweenReads: async (attempt) => {
       seen.push(attempt);
       if (attempt === 1) await setVisible('cat', false, nowMs);
     },
   });
-  assert.deepEqual(seen, [1, 2]);
+  assert.deepEqual(seen, [1]);
+  assert.ok(atStart.months[LIVE].entries.cat, 'still in the month at that moment');
+  assert.equal(atStart.saved.cat, undefined);
+  assert.equal(atStart.choices.cat, baselines.Choice.SHOWN);
+  // Made after they left, the copy has their saved entry and not the month's.
+  const first = await baselines.capture({ nowMs });
   assert.equal(first.months[LIVE].entries.cat, undefined, 'they are not in the month');
   assert.ok(first.saved.cat[LIVE].entry, 'but their saved entry is in the copy');
   assert.equal(first.choices.cat, baselines.Choice.HIDDEN);
   assert.equal(first.openFrom, LATER);
   assert.ok(first.months[NEXT] === undefined || first.openFrom > NEXT);
-  // The same when they return part-way.
-  const second = await baselines.capture({
+  // The same when they return part-way: the moment before, then after.
+  const stillHidden = await baselines.capture({
     nowMs, betweenReads: async (attempt) => attempt === 1 && setVisible('cat', true, nowMs),
   });
+  assert.equal(stillHidden.months[LIVE].entries.cat, undefined);
+  assert.ok(stillHidden.saved.cat[LIVE].entry);
+  const second = await baselines.capture({ nowMs });
   assert.ok(second.months[LIVE].entries.cat);
   assert.equal(second.saved.cat, undefined);
-  let flips = 0;
-  await refused(() => baselines.capture({
-    nowMs, betweenReads: async () => setVisible('cat', (flips += 1) % 2 === 0, nowMs),
-  }), /kept changing/);
+  // While a withdrawal is still being cleaned up, no copy is made.
+  await archive.pendingRef('zed').set({ uid: 'zed', periods: [LIVE], token: 'pending' });
+  await refused(() => baselines.capture({ nowMs }), /withdrawal is still being cleaned up/);
+  await archive.pendingRef('zed').delete();
   await setVisible('cat', true, nowMs);
   assert.deepEqual(await publicMonth(LIVE), result);
 

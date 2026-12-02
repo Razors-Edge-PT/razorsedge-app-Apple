@@ -155,3 +155,40 @@ test('the manual script writes nothing itself: it uses the server\'s claim and r
   assert.ok(claim.indexOf('enrollment.rebaselineFields(') < claim.indexOf('e1rmFormulaVersion: E1RM_FORMULA_VERSION'),
     'the change is recorded before the new version');
 });
+
+// CR04.c: while a deployment is part-way, older coach code (the released
+// 1.7.61 is (6,1), GoodLift is (6,2)) can still be reached. It must never
+// claim, apply to, complete or report from analytics newer code owns.
+test('fence: older code never touches analytics a newer release owns or claimed', () => {
+  const OLDER = { formulaVersion: 1, analyticsVersion: 6 };
+  const NEWER = { formulaVersion: 2, analyticsVersion: 6 };
+  const now = 10_000_000;
+  const completedByNewer = {
+    enabledBy: { coach: true }, bootstrapStatus: 'complete',
+    e1rmFormulaVersion: 2, analyticsVersion: 6, bootstrapFormulaVersion: 2, bootstrapAnalyticsVersion: 6,
+  };
+  const crashedNewerRun = {
+    enabledBy: { coach: true }, bootstrapStatus: 'running', bootstrapAtMs: now - 60 * 60 * 1000,
+    e1rmFormulaVersion: 1, analyticsVersion: 6, bootstrapFormulaVersion: 2, bootstrapAnalyticsVersion: 6,
+  };
+  const newerSchema = { enabledBy: { coach: true }, bootstrapStatus: 'complete', e1rmFormulaVersion: 1, analyticsVersion: 7 };
+  for (const state of [completedByNewer, crashedNewerRun, newerSchema]) {
+    assert.equal(en.isNewerState(state, OLDER), true, JSON.stringify(state));
+    assert.equal(en.claimDecision(state, now, OLDER, false), 'skip-newer');
+    assert.equal(en.claimDecision(state, now, OLDER, true), 'skip-newer', 'not even a forced rebuild');
+    assert.equal(en.workoutTriggerDecision(state, OLDER), 'newer');
+  }
+  // The newer code itself carries on as before.
+  assert.equal(en.isNewerState(completedByNewer, NEWER), false);
+  assert.equal(en.claimDecision(completedByNewer, now, NEWER, false), 'skip-ready');
+  assert.equal(en.workoutTriggerDecision(completedByNewer, NEWER), 'apply');
+  assert.equal(en.claimDecision(crashedNewerRun, now, NEWER, false), 'claim', 'it may take over its own stale run');
+  // Older analytics are rebuilt by the newer code, never the other way round.
+  const older = { enabledBy: { coach: true }, bootstrapStatus: 'complete', e1rmFormulaVersion: 1, analyticsVersion: 6 };
+  assert.equal(en.isNewerState(older, NEWER), false);
+  assert.equal(en.claimDecision(older, now, NEWER, false), 'claim');
+  assert.equal(en.isNewerState(older, OLDER), false);
+  assert.equal(en.workoutTriggerDecision(older, OLDER), 'apply');
+  // Without versions, the decision is the one every release has always made.
+  assert.equal(en.workoutTriggerDecision(completedByNewer), 'apply');
+});

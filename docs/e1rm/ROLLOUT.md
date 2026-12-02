@@ -11,18 +11,20 @@
 | Scores | Exactly the same as 1.7.61's | GoodLift |
 | Rules that protect the boards | All of them | All of them |
 | When it is deployed | **Nothing is held, and nothing is rebuilt** | Boards are **held** until its approval |
-| Functions | 13 | 23: the same 13, and 10 for coaches |
+| Functions | 23: the 13 that write to a board or publish one, and the 10 for coaches | The same 23 |
 
 P is the commit just before G. It differs from G in only two files, `functions/showcase/e1rm_spec.js` and `functions/showcase/re_points.js`. Issue #12 records both exact commits.
 
-**Why two?** Each 1.7.61 function holds its own copy of the old leaderboard code, and its workout trigger can rescore a closed month by itself. P scores exactly as 1.7.61 does, so the two can safely run together while P takes over. After that, every function that writes to a board follows the rules, and G can be deployed **in any order**.
+**Why two?** Each 1.7.61 function holds its own copy of the old leaderboard code, and its workout trigger can rescore a closed month by itself. P scores exactly as 1.7.61 does, so the two can safely run together while P takes over. P cannot stop 1.7.61, though. So a protected copy is made **before** P is deployed. It is compared again after the old code has drained, and any change to a closed month in between stops the release (CR04.b).
+
+1.7.61's coach functions are the same: they would put their formula back over GoodLift analytics (CR04.c). P's coach functions never touch analytics that a newer release owns, so they replace 1.7.61's in step 3. After that, every function that writes to a board, or to coach analytics, follows the rules, and G can be deployed **in any order**.
 
 ## In short
 
 1. **Test the app** on Internal Testing, before anything changes on the server (D7).
 2. **Prove recovery works** (D8).
-3. **Deploy P** (13 functions), and **prove that no old code is still running**. Scores do not change.
-4. **Save the protected copy** of every closed month.
+3. **Bootstrap the scoring authority, save the protected copy, then deploy P** (23 functions), and **prove that no old code is still running**. Scores do not change.
+4. **Compare closed months with that copy, and replay private data,** before going on.
 5. **Deploy G** (23 functions). Standings do not change, but every live board is now **held**.
 6. **Rebuild every athlete's private data** from their workouts. Standings still do not change.
 7. **Approve the exact boards, then switch them.** This is the activation, and the only step that changes standings.
@@ -58,7 +60,8 @@ Record each one on [issue #12](https://github.com/Razors-Edge-PT/razorsedge-app-
 | 2 | The merge, the version and build number, and the Internal Testing upload | Step 1 |
 | 3 | The recovery method, and any cost (D8) | Step 2 |
 | 4 | The [managed Firestore rehearsal](MANAGED_REHEARSAL.md), and its cost | Before it runs. It must pass before step 7. |
-| 5 | **Deploying P's 13 functions.** This approval does not cover G. | Step 3 |
+| 5 | **Bootstrapping the authority, and deploying P's 23 functions.** This approval does not cover G. | Step 3 |
+| 5a | Any repair that the comparison in step 4 needs: the months, and the file's SHA-256 | Step 4 |
 | 6 | The longest acceptable hold, and the longest acceptable delay for old copies of the website (V01, V05) | Step 5 |
 | 7 | **Deploying G's 23 functions** | Step 5 |
 | 8 | Each rebuild `--apply`: V2 for a test account, V2 for everyone, then V1 | Step 6 |
@@ -85,7 +88,7 @@ The review set these checks, and **all six are still open**. Each is a separate 
 
 Nothing can add to a board, or change it, until that board is **open**. This is read in the same transaction as every score, and never cached. [LIFECYCLE.md](LIFECYCLE.md) has every rule, and lists everything that can write to a board.
 
-- **One release may score: the one the authority names.** With no authority document, that is 1.7.61's formula, which P uses too. Only an approval can change it. The same transaction saves the approval and moves the authority on by one generation, so the release it replaces can't score anything after that.
+- **One release may score: the one the authority names.** Before any approval, the authority is generation 0: 1.7.61's formula, which P uses too. It is an explicit document, bootstrapped once in step 3. **A missing, damaged or disagreeing authority is never generation 0:** every board is held, and no release writes private scores or advances a rebuild (CR01.a). Only an approval can change the authority. The same transaction saves the approval and moves the authority on by one generation, so the release it replaces can't score anything after that.
 - **A board is open** only if its formula **and** generation both match the authority. A marker on its own opens nothing.
 - **A release that was passed over can never be approved.** If the documents are damaged, every board is held.
 
@@ -107,7 +110,7 @@ Nothing can add to a board, or change it, until that board is **open**. This is 
 - **During the hold,** a profile can show GoodLift points beside an old-formula leaderboard.
 - **If a month closes before approval,** it stays on the old formula **without the training saved during the hold**. This is why the timing in D2 matters.
 - **If an approved month closes before it switches,** the cut-over command can still finish it, **once, and only while it is the month before the current one.** The switch then includes the training saved during the hold. After that, the month has **lapsed**: it keeps its old result for good, and the other boards can still finish.
-- **Late changes:** changes to a closed month's training never change its result. They still count for the athlete's profile, analytics and All Time.
+- **Late changes count by when they were saved.** A change saved before noon on the 1st still counts for that month, even if it is processed after noon. Until the next month ends, such a change is placed from the athlete's **eligible state** (LIFECYCLE.md). A change saved at or after noon never changes the month. It still counts for the athlete's profile, analytics and All Time.
 - **Opting out and back in:** opting out removes the athlete from every board. For every month that is over, including one still settling, it saves their exact entries privately. If they opt back in, those return unchanged. Deleting the account removes them permanently.
 - **An interrupted opt-out or deletion:** the boards that still need cleaning up are saved in the same transaction that removes the athlete. A retry, the hourly publisher or the nightly job finishes the work, whichever release is live.
 
@@ -124,7 +127,7 @@ It now uses each friend's entry on the server's All Time leaderboard (`lib/socia
 
 ## Before you start
 
-Run everything in PowerShell. **Use G's commit for everything except deploying P.** Every check below runs from G, even while P is live.
+Run everything in PowerShell. **Use G's commit for everything except bootstrapping the authority and deploying P.** Every check below runs from G, even while P is live.
 
 ```powershell
 Set-Location "C:\Projects\goodlift_app\GoodLift_production"
@@ -165,101 +168,136 @@ This only shows the setting. **It does not prove that a restore works.** If it i
 
 ## Step 3: deploy the guard release (P) 🔑
 
-**Never run `npm run deploy`, and never use `--force`.** Avoid the whole morning of the 1st, and the 3:30 am job.
+**Never run `npm run deploy`, and never use `--force`.** Avoid the whole morning of the 1st, and the 3:30 am job. Do 3a to 3f in order, and record each result.
 
-### Save what is live now
+### 3a. Bootstrap the scoring authority (from P)
 
-Save this list outside the repository, in a file with the date in its name. You need it to prove that the old code has stopped, and to recover.
+P scores nothing until the authority exists. 1.7.61 never reads it.
 
 ```powershell
-$revisions = "$HOME\Documents\goodlift-revisions-before-P-$(Get-Date -Format yyyyMMdd-HHmm).txt"
-gcloud run services list --project=goodlift-us-storage --format="table(metadata.name,status.latestReadyRevisionName,status.traffic)" | Out-File -Encoding utf8 $revisions
+git switch --detach $P
+Set-Location functions
+node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --bootstrap            # dry run
+node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --bootstrap --apply    # must say CREATED
+Set-Location ..
+git switch --detach $G
 ```
 
-In the Firestore console, `profileRebuildJobs` must have no document whose `status` is `queued`, `running` or `error`. **This matters because an old rebuild can change closed months.** Check again just before you deploy.
+It refuses if any approval exists or any board is marked. **That means the authority was lost after an activation. Never bootstrap then:** stop, and see [Recovery](#recovery).
 
-### Deploy it
+### 3b. Record everything that is live
 
-These are **all 13 functions that write to a board or publish one.** Leaving one out would leave 1.7.61's code writing.
+Save this outside the repository, in a file with the date in its name. **Every** revision that has any traffic, or a tag, counts, not a fixed number. So does every trigger route.
 
 ```powershell
-Set-Location "C:\Projects\goodlift_app\GoodLift_production"
-$writers = @('showcaseRebuildWorker','showcaseOnWorkoutWrite','showcaseOnWeightWrite','showcaseOnSexChange',
+$names = @('showcaseRebuildWorker','showcaseOnWorkoutWrite','showcaseOnWeightWrite','showcaseOnSexChange',
   'showcaseOnExerciseUnitWrite','leaderboardOnPublicProfileWrite','leaderboardOnShowcaseWrite',
   'leaderboardOnVisibilityWrite','leaderboardReconcileDaily','leaderboardMedalsOnEntryWrite',
-  'leaderboardAgeOnEntryWrite','leaderboardPublicPublisher','publicLeaderboard')
-if ($writers.Count -ne 13) { throw "Expected 13 functions" }
+  'leaderboardAgeOnEntryWrite','leaderboardPublicPublisher','publicLeaderboard',
+  'coachAnalyticsOnWorkoutWrite','coachAnalyticsOnWeightWrite','coachOnAthleteSettingsWritten',
+  'coachOnAthleteAssignmentsWritten','coachOnCoachAssignmentsWritten','coachCheckpointScheduler',
+  'coachReviewContext','coachPrepareCheckInCopy','coachUndoCheckIn','coachSkipCheckIn')
+if ($names.Count -ne 23) { throw "Expected 23 functions" }
+$live = "$HOME\Documents\goodlift-live-before-P-$(Get-Date -Format yyyyMMdd-HHmm).txt"
+foreach ($n in $names) {
+  $svc = $n.ToLower()
+  "== $n" | Out-File -Append -Encoding utf8 $live
+  gcloud run services describe $svc --project=goodlift-us-storage --region=us-central1 --format="yaml(status.traffic,spec.template.spec.timeoutSeconds)" | Out-File -Append -Encoding utf8 $live
+}
+# Firestore triggers live in the database's location, which can differ from the functions'.
+gcloud eventarc triggers list --project=goodlift-us-storage --location=- | Out-File -Append -Encoding utf8 $live
+```
+
+If `--location=-` is refused, run it once for `us-central1` and once for the location that `gcloud firestore databases describe --database="(default)" --project=goodlift-us-storage --format="value(locationId)"` prints. Every trigger route of the 23 functions must be in the file.
+
+- Write down **every** revision named under `traffic`, with or without a percentage, and the longest `timeoutSeconds`.
+- In the Firestore console, `profileRebuildJobs` must have no document whose `status` is `queued`, `running` or `error`.
+
+### 3c. Save the protected copy, before P (from G)
+
+**This copy is the protected result of every closed month.** It is made while only 1.7.61 is live, so a change made during P's deployment can never be blessed by a later copy.
+
+```powershell
+Set-Location functions
+$archive = "$HOME\Documents\goodlift-archive-before-P-$(Get-Date -Format yyyyMMdd-HHmm).json"
+node scripts/leaderboard_archive.js --project goodlift-us-storage --capture --file "$archive"
+Get-FileHash -Algorithm SHA256 $archive    # record only this hash
+Set-Location ..
+```
+
+- It reads everything in **one** read-only transaction at one moment, checks that nothing it read was written after that moment, and refuses while a withdrawal is being cleaned up. If it refuses, run it again when it is quieter.
+- **The file holds names, IDs and scores.** Keep it private, and outside the repository. Record only its SHA-256.
+- A month that closes later is added with a new copy **after its closing window ends**, at the end of the following month (LIFECYCLE.md). Keep every file.
+
+### 3d. Deploy all 23 of P's functions
+
+```powershell
 git switch --detach $P
 if ((git rev-parse HEAD) -ne (git rev-parse $P)) { throw "This is not P" }
 if (git status --short) { throw "The checkout is not clean" }
 if (Get-ChildItem functions -Filter *.log) { throw "Remove the emulator logs first" }
-$only = ($writers | ForEach-Object { "functions:$_" }) -join ','
+$only = ($names | ForEach-Object { "functions:$_" }) -join ','
 Get-Date
 firebase deploy --only $only --project goodlift-us-storage
 Write-Output "exit: $LASTEXITCODE"
 git switch --detach $G            # every other command runs from G
 ```
 
-- The known `publicLeaderboard` IAM warning can make it exit 2. Accept it only if all 13 functions updated, that function has 100% of its traffic on the new revision, and the website feed still works without signing in.
-- **If it fails part-way, deploy P again from the same commit.** P and 1.7.61 score identically, so scores stay right while both run, and nothing is held. But until the last old function stops, a closed month can still change, as it can today. **Do not go on to step 4.**
+- The known `publicLeaderboard` IAM warning can make it exit 2. Accept it only if all 23 functions updated, that function has 100% of its traffic on the new revision, and the website feed still works without signing in.
+- **If it fails part-way, deploy P again from the same commit.** P and 1.7.61 score identically, so scores stay right while both run. But until the last old function stops, 1.7.61 can still change a closed month. 3c's copy catches that in step 4. **Do not go on to step 5.**
 
-### Prove that no old code is running
+### 3e. Prove that no old code is running
 
 Do all of this, in order, and record the results. **A successful deploy does not prove it.**
 
-1. Run the `gcloud run services list` command again. **Each of the 13** must have a **new revision with 100% of the traffic**. No other revision may have any, including through a tag. Service names are in lower case.
-2. **Wait 10 minutes** after the last revision got all its traffic. Old code that had already started can keep running until then (the longest limit is 9 minutes). Event retries go to the new revision.
-3. Write down the time the wait ended, in UTC. Then check that none of the 13 **old** revisions, from your saved list, has logged anything since. This builds the filter and copies it:
+1. Run the commands in 3b again. Each of the 23 must have a **new revision with 100% of the traffic**. **No revision recorded in 3b** may keep any traffic, or a tag.
+2. **Wait the longest `timeoutSeconds` from 3b, plus 5 minutes,** after the last revision got all its traffic. Event retries go to the new revision.
+3. Write down the time the wait ended, in UTC. Check that **none of the revisions recorded in 3b** has logged anything since:
    ```powershell
    $since = "<that time, for example 2026-12-10T01:30:00Z>"
-   $old = @("<old revision 1>", "<...all 13 from your saved list>")
-   if ($old.Count -ne 13) { throw "Expected 13 old revisions" }
+   $old = @("<every revision recorded in 3b>")
    $names = ($old | ForEach-Object { 'resource.labels.revision_name="' + $_ + '"' }) -join ' OR '
    $filter = 'resource.type="cloud_run_revision" AND timestamp>="' + $since + '" AND (' + $names + ')'
    $filter | Set-Clipboard
    $filter
    ```
-   Paste it into **Logs Explorer** for `goodlift-us-storage`, with a time range that covers it. It must find nothing. **Don't pass this filter to `gcloud` from PowerShell 5.1.** It removes the quotes, so the filter would be wrong.
-
-   Then change only the time, to one **before** the deployment, and run it again. It **must** find entries. If it finds none, the filter is wrong and proves nothing. Quiet functions may log nothing at all, so this check supports steps 1 and 2 and **never replaces them**.
-4. In the Firestore console, `profileRebuildJobs` must have nothing `queued`, `running` or `error`. Any error must be understood first.
+   Paste it into **Logs Explorer** for `goodlift-us-storage`, with a time range that covers it. It must find nothing. **Don't pass this filter to `gcloud` from PowerShell 5.1.** It removes the quotes. Then change only the time, to one **before** the deployment, and run it again. It **must** find entries, or the filter is wrong and proves nothing.
+4. In the Firestore console, `profileRebuildJobs` must have nothing `queued`, `running` or `error`.
 5. Confirm that nobody is running a script from an older checkout.
 
-If any of this is unclear, **stop**. Closed months are not protected yet. Deploying P again is safe.
+If any of this is unclear, **stop**. Deploying P again is safe.
+
+### 3f. Check P
 
 With a test account, log, edit and delete a set. Its board must follow each time, on the old formula. **If P's scores differ from 1.7.61's in any way, stop.**
 
-## Step 4: save the protected copy of every closed month
+## Step 4: compare closed months, and replay private data
 
-**Only after step 3 is proved.** From now on, every writer protects closed months, so this copy is how you prove that they never change. A copy made earlier could be out of date straight away. Run it **from G**. It only reads.
+**Only after step 3 is proved.** Everything here only reads. Run it from G.
 
 ```powershell
 Set-Location "C:\Projects\goodlift_app\GoodLift_production\functions"
-$archive = "$HOME\Documents\goodlift-archive-$(Get-Date -Format yyyyMMdd-HHmm).json"
-node scripts/leaderboard_archive.js --project goodlift-us-storage --capture --file "$archive"
 node scripts/leaderboard_archive.js --project goodlift-us-storage --compare --file "$archive"   # must be UNCHANGED
-node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --inventory           # must be State: not-started
+node scripts/backfill_profile_showcase_v2.js --project goodlift-us-storage --verify              # must be CLEAN
+node scripts/backfill_profile_showcase.js --project goodlift-us-storage --verify                 # must be clean
+node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --inventory            # must be State: not-started
 ```
 
-- The copy reads everything **twice**, and starts again if anything changed. If it can't get two matching reads, it stops and saves nothing. Run it again when things are quieter.
-- **The file holds names, IDs and scores.** Keep it private, and outside the repository. Record only its SHA-256, and any month marked `NOTE`.
-- Keep using this same PowerShell window, or write down the file's path. You will need it again.
-- **If another month closes before step 7, make a new copy after noon on the 1st, and keep both.** The first file doesn't include that month.
+- **`UNCHANGED` means only privacy has changed a closed month since the copy.** Opting out, returning and deleted accounts are listed separately, and are allowed.
+- **`DIFFERENT` means something else changed a completed result while P was being deployed.** Usually it was a 1.7.61 function. **Stop.** Find the cause. Then 🔑 repair exactly those months from the copy made before P, with the dry run's `--apply --periods "<months>" --sha256 <hash>`. The repair keeps everyone's **current** privacy choice, and refuses an entry whose account had already gone (add `--orphans remove` only after deciding it). Then `--compare` again.
+- **The replays** compare every athlete's private data with their workouts. A 1.7.61 function that handled a late event after P had taken over can leave old training there. Rebuild each athlete reported (🔑, as in step 6), then replay again.
 
 ## Step 5: deploy GoodLift (G) 🔑
 
 **The hold starts now.** Do steps 5 to 7 in one sitting. Before starting, check that the time left before the month ends is comfortably longer than the agreed hold. Never start on the morning of the 1st.
 
-Check again, from G, that the archive is `UNCHANGED`, the inventory says `State: not-started`, and all 13 functions are still on P's revisions. Save a new list of live revisions, as in step 3, with a name that says `before-G`.
+Check again, from G, that the archive is `UNCHANGED`, the inventory says `State: not-started`, and all 23 functions are still on P's revisions. Save a new record of everything live, as in 3b, with a name that says `before-G`.
 
-A trace of every deployed function found 38 that load a changed file. These 23 can behave differently. The other 15 are in `coach/coach_mode.js`. They only call `reevaluateEnrollment`, which has not changed, so they are not deployed. **They can be deployed in any order**, because P and G both follow the same rules.
+A trace of every deployed function found 38 that load a changed file. These 23 can behave differently. The other 15 are in `coach/coach_mode.js`. They only call `reevaluateEnrollment`, which has not changed, so they are not deployed. **They can be deployed in any order**, because P and G both follow the same rules. P's coach functions never claim, rebuild, apply to or report from analytics that G has rebuilt. A workout event that reaches one fails, and is retried until it reaches G.
 
 ```powershell
 Set-Location "C:\Projects\goodlift_app\GoodLift_production"
-$coach = @('coachAnalyticsOnWorkoutWrite','coachAnalyticsOnWeightWrite','coachOnAthleteSettingsWritten',
-  'coachOnAthleteAssignmentsWritten','coachOnCoachAssignmentsWritten','coachCheckpointScheduler',
-  'coachReviewContext','coachPrepareCheckInCopy','coachUndoCheckIn','coachSkipCheckIn')
-$all = $writers + $coach
+$all = $names                     # the same 23 as step 3
 if ($all.Count -ne 23) { throw "Expected 23 functions" }
 if ((git rev-parse HEAD) -ne (git rev-parse $G)) { throw "This is not G" }
 if (git status --short) { throw "The checkout is not clean" }
@@ -270,7 +308,7 @@ firebase deploy --only $only --project goodlift-us-storage
 Write-Output "exit: $LASTEXITCODE"
 ```
 
-- **Prove that every function is on G, as in step 3,** for all 23: a new revision with 100% of the traffic, a 10-minute wait, and the logs of the 23 previous revisions (change both counts of 13 in that check to 23). Until all 23 are on G, do not start step 6. A rebuild could be handed between P and G.
+- **Prove that every function is on G, as in 3e,** for all 23: a new revision with 100% of the traffic, the longest timeout plus 5 minutes, and the logs of **every** revision recorded in the `before-G` file. Until all 23 are on G, do not start step 6. A rebuild could be handed between P and G.
 - **If it fails part-way, deploy G again from the same commit.** Any mixture of P and G keeps closed months, privacy and training safe. Boards can be held while both run.
 - If the 3:30 am job runs during the hold, *"leaderboard boards need their formula cut-over"* is **expected**.
 - **To give up on G before step 7** 🔑, see [Going back to P](#going-back-to-p-only-before-approval).
@@ -362,7 +400,9 @@ node scripts/leaderboard_archive.js --project goodlift-us-storage --compare --fi
 
 | What you find | What it means | What to do |
 |---|---|---|
-| **P** is only partly deployed, or you can't prove that 1.7.61 has stopped | 1.7.61 may still be changing closed months | **Do not copy, rebuild or switch anything.** Deploy P again from the same commit, and repeat the whole proof in step 3. |
+| **P** is only partly deployed, or you can't prove that 1.7.61 has stopped | 1.7.61 may still be changing closed months | **Do not rebuild or switch anything.** Deploy P again from the same commit, and repeat the whole proof in 3e. Then step 4 compares with the copy made before P. |
+| The comparison in step 4 is `DIFFERENT` | Something other than privacy changed a closed month after the copy | **Stop.** Find the cause, then repair exactly those months from the copy made before P (step 4). A copy made after P is never the reference. |
+| The authority is missing, but an approval or a marked board exists | The authority was lost after an activation | **Treat it as switched.** Never bootstrap it again: `--bootstrap` refuses. Nothing scores or writes private data until it is restored from the approval's own record, which needs its own review. |
 | **G** is only partly deployed, or you can't tell which code is live | P and G may both be running. Both follow the rules. | **Do not rebuild or switch anything.** Deploy G again, or [go back to P](#going-back-to-p-only-before-approval). Prove which code is live, then run both commands again. |
 | A rebuild stopped or failed | Boards have not changed | Fix the cause and run the same rebuild again. Then run its `--verify`. |
 | `not-started` | Nothing is approved, and standings have not changed | Deploy G again, or [go back to P](#going-back-to-p-only-before-approval). A fix to G can keep its version numbers **only if its scores are exactly the same**. Otherwise, use a correction release. |
@@ -376,10 +416,10 @@ node scripts/leaderboard_archive.js --project goodlift-us-storage --compare --fi
 
 ### Going back to P (only before approval)
 
-🔑 This needs its own approval. **It is safe only if the inventory, run from G, says `State: not-started`, and no approval has been tried.** If an approval may have succeeded, or the state is anything else, **do not do this**.
+🔑 This needs its own approval. **It is safe only if the inventory, run from G, says `State: not-started`: the authority exists, at generation 0, and no approval has been tried.** A missing authority is `unclear`, never `not-started`, and is no proof that nothing was approved. If an approval may have succeeded, or the state is anything else, **do not do this**.
 
-1. Deploy the 13 writers from **P**, with the commands in step 3. Prove which code is live, as in that step.
-2. Leave the 10 coach functions on G. They never write to a board. **Never put 1.7.61's back.**
+1. Deploy all 23 functions from **P**, with the commands in 3d. Prove which code is live, as in 3e.
+2. P's coach functions never take back analytics that G has rebuilt. Those athletes' reports wait until G is deployed again. **Never put 1.7.61's back.**
 3. 🔑 Some private data may already be on GoodLift. P rebuilds it when an athlete trains. To finish everyone now, run the V2 and V1 rebuilds **from P's commit**, with the same dry runs, approvals and checks as step 6. Then go back to G's commit.
 4. From G, the archive must be `UNCHANGED`, and the inventory must say `not-started`. Check that the live boards update again.
 
@@ -413,7 +453,8 @@ This was rehearsed on the emulator for every state, with closed months unchanged
 ## Known limits
 
 - **Emulator reads:** the emulator's read-only transactions can mix versions, even with no app code. So its tests can't prove that a publisher reads one moment. Only the [managed rehearsal](MANAGED_REHEARSAL.md) can.
-- **Waiting work at noon:** a change still waiting when its month closes never reaches that month's result. The 3:30 am job retries waiting work and logs an error if any is left. That leaves until noon to fix it.
+- **Waiting work at noon:** a change **saved** before noon still reaches that month's result if it is processed later, until the end of the next month. One whose exact last version before noon can't be proved is marked `unresolved` and logged. A switch then refuses that month, and it is reported. Nothing is guessed. The 3:30 am job still retries waiting work and logs an error if any is left.
+- **The protected copy of a month** is made after its closing window ends: at the end of the following month. During the window the month can still take changes saved before noon, so a comparison would report them.
 - **Hidden when a month ended:** someone hidden at that time has no entry in it, so opting back in later does not add one.
 - **Size:** a board that needs more than 450 writes is refused. At 77 athletes, a board needs up to about 160. Much larger boards need a new design first.
 - **Bodyweight sets:** BB3 and the saved-workout summary use the total load, or show `—` when there is no weigh-in. **WES2 has not changed:** its set E1RMs use the load as typed, and its hints can assume a bodyweight, which its card shows.

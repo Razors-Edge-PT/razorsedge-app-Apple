@@ -42,11 +42,16 @@ async function retrying(fn) {
   }
 }
 
-/** As the triggers do: a replaced release hands over, and its event fails. */
+/**
+ * As the triggers do: a replaced release hands over, and its event fails. A
+ * release with no positive authority writes nothing and hands nothing over
+ * (CR01.a); 1.7.61 never reports either.
+ */
 async function orHandOver(uid, fn) {
   try {
     return await fn();
   } catch (err) {
+    if (err.indeterminate) return { indeterminate: true };
     if (!err.superseded) throw err;
     if (uid) await showcase.handOverIfSuperseded(uid, err);
     return { superseded: true };
@@ -97,6 +102,74 @@ const actions = {
     await ref.update({ leaderboardVisible: value === 'true' });
     const after = (await ref.get()).data();
     return { result: await retrying(() => lb.handleVisibilityWrite(uid, before, after, Date.now())) };
+  },
+  // showcaseOnWorkoutWrite for ONE delivery, exactly as Cloud Functions runs
+  // it. The stored workout is not touched: the event may be late, repeated
+  // or out of order (CR04.a). Returns how the handler ended.
+  async deliver(uid, dateKey, beforeJson, afterJson, timeIso) {
+    const at = Date.parse(timeIso);
+    const side = (json) => {
+      const data = JSON.parse(json);
+      return data
+        ? { exists: true, data: () => JSON.parse(json), updateTime: admin.firestore.Timestamp.fromMillis(at) }
+        : { exists: false, data: () => undefined };
+    };
+    const event = {
+      params: { uid, workoutId: dateKey },
+      data: { before: side(beforeJson), after: side(afterJson) },
+      time: new Date(at).toISOString(),
+    };
+    try {
+      await retrying(() => showcase.showcaseOnWorkoutWrite.run(event));
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, superseded: !!err.superseded, indeterminate: !!err.indeterminate, error: String(err.message) };
+    }
+  },
+  // coachOnAthleteSettingsWritten: a coach turns reporting on.
+  async 'coach-register'(coachUid, athleteUid) {
+    const coach = load('coach');
+    const event = {
+      params: { coachUid, athleteUid },
+      data: {
+        before: { exists: false, data: () => undefined },
+        after: { exists: true, data: () => ({ reportingEnabled: true }) },
+      },
+    };
+    try {
+      await coach.coachOnAthleteSettingsWritten.run(event);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String(err.message) };
+    }
+  },
+  // coachAnalyticsOnWorkoutWrite, for a delivery of [afterJson].
+  async 'coach-workout'(uid, dateKey, afterJson) {
+    const coach = load('coach');
+    const data = JSON.parse(afterJson);
+    const event = {
+      params: { uid, workoutId: dateKey },
+      data: {
+        before: { exists: false, data: () => undefined },
+        after: data ? { exists: true, data: () => JSON.parse(afterJson) } : { exists: false, data: () => undefined },
+      },
+    };
+    try {
+      await coach.coachAnalyticsOnWorkoutWrite.run(event);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, newer: !!err.ownedByNewer, error: String(err.message) };
+    }
+  },
+  // The checkpoint scheduler's report for one athlete.
+  async 'coach-report'(coachUid, athleteUid, checkpointKey) {
+    const coach = load('coach');
+    try {
+      const made = await coach._internals.generateReport(coachUid, athleteUid, checkpointKey, 'Pacific/Auckland');
+      return { ok: true, made };
+    } catch (err) {
+      return { ok: false, newer: !!err.ownedByNewer, error: String(err.message) };
+    }
   },
   // leaderboardMedalsOnEntryWrite
   async medals(periodKey) {

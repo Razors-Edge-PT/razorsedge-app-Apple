@@ -397,8 +397,19 @@ function firestoreStore(athleteUid, allowed = () => true) {
 
 // ── Incremental analytics trigger ───────────────────────────────────────────
 
-/** Incremental updates are allowed only while no rebuild is running. */
-const mayApply = (state) => enrollment.workoutTriggerDecision(state) === 'apply';
+/**
+ * Incremental updates are allowed only while no rebuild is running, and never
+ * on analytics that newer code owns (CR04.c).
+ */
+const mayApply = (state) => enrollment.workoutTriggerDecision(state, VERSIONS) === 'apply';
+
+/** Thrown when newer code owns an athlete's analytics. The event is retried. */
+class OwnedByNewerRelease extends Error {
+  constructor(athleteUid) {
+    super(`coach analytics for ${athleteUid} belong to a newer release`);
+    this.ownedByNewer = true;
+  }
+}
 
 /**
  * Runs [work] while incremental updates are allowed, or leaves [dateKeys] for
@@ -411,7 +422,7 @@ async function applyOrDefer(uid, dateKeys, work) {
   for (let attempt = 1; attempt <= 5; attempt += 1) {
     const decision = await db.runTransaction(async (tx) => {
       const snap = await tx.get(analyticsRef(uid));
-      const dec = enrollment.workoutTriggerDecision(snap.exists ? snap.data() : null);
+      const dec = enrollment.workoutTriggerDecision(snap.exists ? snap.data() : null, VERSIONS);
       if (dec === 'defer') {
         tx.update(analyticsRef(uid), {
           dirtyDates: admin.firestore.FieldValue.arrayUnion(...dateKeys),
@@ -419,6 +430,8 @@ async function applyOrDefer(uid, dateKeys, work) {
       }
       return dec;
     });
+    // Fail, so the event is retried until the newer release handles it.
+    if (decision === 'newer') throw new OwnedByNewerRelease(uid);
     if (decision !== 'apply') return decision;
     try {
       await work();
@@ -446,10 +459,13 @@ const coachAnalyticsOnWorkoutWrite = onDocumentWritten(
     if (!DATE_KEY_RE.test(workoutId)) return; // only date-keyed workout docs
 
     try {
-      const afterData = event.data.after.exists ? event.data.after.data() : null;
       await applyOrDefer(uid, [workoutId], async () => {
+        // The workout as it is stored now, never the event's copy: a late or
+        // repeated delivery must not put back older or deleted training
+        // (the same rule as the profile showcase, CR04.a).
+        const current = await db.collection('users').doc(uid).collection('workouts').doc(workoutId).get();
         const store = firestoreStore(uid, mayApply);
-        await applyWorkoutDay(store, workoutId, afterData);
+        await applyWorkoutDay(store, workoutId, current.exists ? current.data() : null);
         await store.flush();
       });
     } catch (err) {
@@ -476,7 +492,9 @@ const coachAnalyticsOnWeightWrite = onDocumentWritten(
     const uid = event.params.uid;
     try {
       const pre = await analyticsRef(uid).get();
-      if (enrollment.workoutTriggerDecision(pre.exists ? pre.data() : null) === 'skip') return;
+      const gate = enrollment.workoutTriggerDecision(pre.exists ? pre.data() : null, VERSIONS);
+      if (gate === 'skip') return;
+      if (gate === 'newer') throw new OwnedByNewerRelease(uid);
 
       const since = weighInSinceDateKey(event);
       let q = db.collection('users').doc(uid).collection('workouts')
@@ -574,6 +592,9 @@ async function claimBootstrap(athleteUid, { maintenanceWasOff }) {
     const claim = {
       bootstrapStatus: 'running',
       bootstrapRunId: runId,
+      // Who claimed it: older code never takes over a newer run (CR04.c).
+      bootstrapFormulaVersion: E1RM_FORMULA_VERSION,
+      bootstrapAnalyticsVersion: ANALYTICS_VERSION,
       bootstrapAt: admin.firestore.FieldValue.serverTimestamp(),
       bootstrapAtMs: Date.now(),
       dirtyDates: [],
@@ -1064,6 +1085,8 @@ async function generateReport(coachUid, athleteUid, checkpointKey, tz) {
   // Readiness gate (may self-heal an errored/never-run bootstrap).
   let stateSnap = await analyticsRef(athleteUid).get();
   let state = stateSnap.exists ? stateSnap.data() : null;
+  // A report from older code would praise PBs on its own formula (CR04.c).
+  if (enrollment.isNewerState(state, VERSIONS)) throw new OwnedByNewerRelease(athleteUid);
   if (!enrollment.analyticsReady(state, VERSIONS)) {
     const ready = await bootstrapIfNeeded(athleteUid, { maintenanceWasOff: false });
     if (!ready) {
