@@ -93,16 +93,17 @@ class WeighInHistory {
     _documentsRead += docs.length;
     _withSaved = null;
     for (final d in docs) {
-      final Object? stamp = d.data()['timestamp'];
-      if (stamp is! Timestamp) {
-        // Firestore sorts by type, so there are no more timestamps after this.
-        _complete = true;
-        break;
-      }
+      // The server's cursor moves past every row it sent, whatever it holds.
       _last = d;
+      final Object? stamp = d.data()['timestamp'];
+      // Firestore sorts a field by type first. Newest first, text and other
+      // types come BEFORE every date, and numbers after them. A row without a
+      // date is skipped: it never says that the history has ended.
+      if (stamp is! Timestamp) continue;
       _lastDay = bodyweightDateKeyOf(stamp.toDate());
       if (_entryOf(d) case final BodyweightEntry entry) _entries.add(entry);
     }
+    // Only the server running out of rows ends the history.
     if (docs.length < pageSize) _complete = true;
     _byDay.clear();
   }
