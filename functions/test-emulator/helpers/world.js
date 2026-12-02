@@ -103,9 +103,21 @@ const workout = (...rows) => ({
 /** What showcaseOnWorkoutWrite and the rebuild worker do. [data] null = deleted. */
 async function log(uid, dateKey, data) {
   const ref = db().collection('users').doc(uid).collection('workouts').doc(dateKey);
-  recordSave(data ? await ref.set(data) : await ref.delete());
+  const before = await ref.get();
+  const written = data ? await ref.set(data) : await ref.delete();
+  recordSave(written);
+  // The event the trigger gets: both versions and when each was saved.
+  const side = (exists, value, updateTime) => ({ exists, data: () => value, updateTime });
+  const event = {
+    params: { uid, workoutId: dateKey },
+    data: {
+      before: side(before.exists, before.exists ? before.data() : undefined, before.updateTime),
+      after: side(!!data, data || undefined, written.writeTime),
+    },
+    time: new Date(guard.clock.now()).toISOString(),
+  };
   await retrying(() => showcase.applyWorkoutDayTransactionally(uid, dateKey, data)); // V1
-  const v2 = await retrying(() => showcase.applyWorkoutDayV2Transactionally(uid, dateKey, data));
+  const v2 = await retrying(() => showcase.applyWorkoutDayV2Transactionally(uid, dateKey, data, event));
   if (v2.changed && v2.path !== 'queued') await retrying(() => lb.applyForWorkout(uid, dateKey));
   await retrying(() => showcase.runRebuildFor(uid));
   await retrying(() => lb.refreshAllTimeForUser(uid, 'test'));

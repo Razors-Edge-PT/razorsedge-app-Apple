@@ -236,14 +236,22 @@ test('a changed month is found and repaired, without bringing anyone back', asyn
   assert.equal(JSON.stringify(await dump()), damaged);
   await lb.entryRef('2025-02', 'zed').delete();
 
-  const repaired = apply('--periods', CLOSED, '--sha256', sha);
+  // CR05.b: "old" belongs to an account that was already gone when the copy
+  // was made. Nobody can tell whether it was deleted, so the repair waits for
+  // a decision, and never restores it.
+  assert.match(found.out, /DECIDE: 1 entry belongs to accounts that were already gone/);
+  const undecided = apply('--periods', CLOSED, '--sha256', sha);
+  assert.equal(undecided.code, 1, undecided.out);
+  assert.match(undecided.out, /someone has to decide \(--orphans remove\)/);
+  const repaired = apply('--periods', CLOSED, '--sha256', sha, '--orphans', 'remove');
   assert.equal(repaired.code, 0, repaired.out);
   assert.match(repaired.out, /RESTORED/);
   const now = await completedMonth();
   const medals = `leaderboardMedals/${CLOSED}`;
   assert.deepEqual(now[medals].categories, right[medals].categories);
   for (const all of [now, right]) delete all[medals];
-  assert.deepEqual(now, right, 'cat and dan stay gone, and zed was never there');
+  delete right[`leaderboards/${CLOSED}/entries/old`];
+  assert.deepEqual(now, right, 'cat and dan stay gone, zed was never there, and the orphan was removed');
   assert.equal(
     JSON.stringify([...(await entriesOf(LIVE)), ...(await entriesOf('all_time'))]), live,
     'live boards are never touched',

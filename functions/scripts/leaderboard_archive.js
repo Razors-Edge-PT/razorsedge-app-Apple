@@ -106,14 +106,14 @@ function report(r) {
   const notes = [];
   if (r.removed.length) notes.push(`${r.removed.length} removed for privacy`);
   if (r.returned.length) notes.push(`${r.returned.length} opted back in`);
-  if (r.orphans && r.orphans.length) notes.push(`${r.orphans.length} whose account was already gone when the copy was made`);
   const lines = [
     `${r.periodKey}: ${r.differences.length ? `${r.differences.length} DIFFERENCE(S)` : 'unchanged'}` +
     `${notes.length ? ` (${notes.join(', ')})` : ''}`,
   ];
   if (r.unsure) lines.push('  DECIDE: these medals cannot be worked out again from the entries');
   if (r.orphans && r.orphans.length) {
-    lines.push('  DECIDE: some entries belong to accounts that were already gone. They are never restored (--orphans remove)');
+    lines.push(`  DECIDE: ${r.orphans.length} entr${r.orphans.length === 1 ? 'y belongs' : 'ies belong'} to accounts that were `
+      + 'already gone when the copy was made. Removing them needs --orphans remove. They are never restored');
   }
   for (const d of r.differences.slice(0, 20)) {
     lines.push(`  ${d.uid ? `${hash(d.uid)} ` : ''}${d.what} ${d.reason}`);
@@ -171,13 +171,18 @@ async function main(argv) {
     w(`\nComparison: ${changed.length ? 'DIFFERENT' : 'UNCHANGED'}`);
     return changed.length ? 1 : 0;
   }
-  if (!changed.length) {
+  // A month whose only issue is an undecided orphan can still be repaired,
+  // once someone has decided (--orphans remove).
+  const toDecide = results.filter((r) => r.orphans && r.orphans.length);
+  const months = [...new Set([...changed, ...toDecide].map((r) => r.periodKey))].sort();
+  if (!months.length) {
     w('\nNothing to restore.');
     return 0;
   }
   if (!options.apply) {
     w('\nThis was a dry run and changed nothing. To put these months back:');
-    w(`  --apply --periods "${changed.map((r) => r.periodKey).join(',')}" --sha256 ${sha}`);
+    w(`  --apply --periods "${months.join(',')}" --sha256 ${sha}`
+      + `${toDecide.length ? '   and --orphans remove, only once that is decided' : ''}`);
     return 1;
   }
   let refused = false;

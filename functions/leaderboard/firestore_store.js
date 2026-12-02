@@ -759,12 +759,11 @@ async function handleVisibilityWrite(uid, before, after, nowMs, eventTimeMs) {
   }
   if (isLeaderboardVisible(before) === isLeaderboardVisible(after)) return 'ignored';
   if (!isLeaderboardEligibleUid(uid)) return 'excluded';
-  // After a month's deadline, its eligible state keeps the choice the athlete
-  // had when it closed (closing.js): someone hidden then never joins it.
-  const noteClosing = () => require('./closing').noteInputChange(uid, 'visibility', {
-    timeMs: Number.isFinite(eventTimeMs) ? eventTimeMs : null,
-    pre: { visible: isLeaderboardVisible(before) },
-  });
+  // A finished month keeps the choice the athlete had when it ENDED
+  // (closing.js): someone hidden then never joins it. Recorded by the first
+  // change after the month ends, whatever release this is.
+  const noteClosing = () => require('./closing').noteMonthEndVisibility(
+    uid, isLeaderboardVisible(before), Number.isFinite(eventTimeMs) ? eventTimeMs : nowMs);
   const [snap] = await db().getAll(userRef(uid), { fieldMask: [LEADERBOARD_VISIBLE_FIELD] });
   if (!isLeaderboardVisible(snap.exists ? snap.data() : null)) {
     // Privacy first: nothing may delay a withdrawal.

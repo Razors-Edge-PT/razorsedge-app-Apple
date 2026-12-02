@@ -76,7 +76,15 @@ users/{uid}/showcase/closing-{periodKey}
 in the same transaction, **before** that change is applied. Only the active release creates it, and only for a month whose board is its own: switched to it, or approved and waiting for its switch. It is server-only, the owner can read it, and the existing rules already cover it. It holds:
 - the day score of each date's last version saved before the deadline, on the writer's formula;
 - the bodyweight used for every date;
-- sex, birth date and visibility as they were when the month closed.
+- sex and birth date as they were before that change.
+
+**Visibility counts as it was when the month ENDED** (midnight), not at noon. Someone hidden then was never in that month. Someone shown then, who opts out during the settling morning and returns later, gets their saved result back. The first visibility change after a month ends records the choice from before it:
+
+```
+users/{uid}/showcase/monthEnd-{periodKey}   { periodKey, visible, atMs }
+```
+
+An earlier change, delivered late, replaces it. No marker means nothing has changed since the month ended. Privacy always wins: anyone hidden now is never shown.
 
 Every writer of a scoring input creates it: the workout trigger, the weigh-in and sex triggers, the birth-date and visibility triggers, and the rebuild worker.
 
@@ -98,7 +106,7 @@ V2 contributions record `sourceMs`, the commit time of the workout version they 
 **Time is read again by every attempt (CR02.b).** `approve`, `switchBoard`, `settleBoard`, `publishLive` and every trigger transaction read the clock inside each attempt. An approval retried after midnight on the 1st sees the new month and refuses. A switch retried after noon uses the eligible state.
 
 ### A switch that was interrupted
-This is the **only** exception. If an approved month closes before its switch, its board is missing the training saved while it was held. The cut-over command can still switch it, **from each athlete's eligible state** (hidden at the deadline means not listed), but:
+This is the **only** exception. If an approved month closes before its switch, its board is missing the training saved while it was held. The cut-over command can still switch it, **from each athlete's eligible state** (hidden when the month ended, or now, means not listed), but:
 - **only while it is the month before the current one.** After that it has **lapsed**. It keeps its old result for good, and is reported. The other boards can still finish.
 - **only once.** The transaction that switches it also records it as settled.
 - **only when every change around the deadline is placed.** It refuses the whole board, and reports how many athletes are affected, if:
@@ -155,7 +163,10 @@ The marker decides a board's formula, not its entries. So one late entry from an
 | Cleaning up after a removal (the trigger, and the hourly and nightly jobs) | Always allowed. Works only from the current entries, and never scores. See above. |
 | Publishers | Copy stored entries and never score. They have their own fence (`age_firestore.js`). |
 | Cut-over (`cutover.js`) | Every step checks the authority, in the same transaction as its write, with the time of that attempt. An interrupted month is switched only from eligible states. |
-| Visibility and birth-date triggers | After a deadline, they first record the eligible state with the value from before the change (`closing.noteInputChange`). Privacy runs first. |
+| Visibility trigger | Privacy runs first. It then records the choice from before the first change after a month ends (`closing.noteMonthEndVisibility`), whatever release it is. |
+| Birth-date trigger | After a deadline, it first records the eligible state with the birth date from before the change (`closing.noteInputChange`). |
+| Archive compare and repair | The account is `users/{uid}`. A deleted account is never restored. An orphan (an entry whose account was already gone when the copy was made) is left as it is and reported. A repair refuses while one is listed, until `--orphans remove`. |
+| 10 coach functions | Never claim, rebuild, apply to or report from analytics that a newer analytics or formula version owns or has claimed (`coach/enrollment.isNewerState`, CR04.c). A workout event that reaches older code fails and is retried. |
 | Archive copy and repair (`archive_baseline.js`) | The copy reads everything **twice**, and starts again if anything changed. The repair works on any closed month in the file. It refuses a replaced release, and a board that was switched after the copy was made. |
 | `backfill_leaderboard_medals.js`, `backfill_month_exercise_breakdown.js` | Change only boards that are open to the active release |
 
@@ -169,12 +180,14 @@ The rules protect a board only if **every** function that writes to it follows t
 |---|---|---|
 | Scoring | Exactly 1.7.61's | GoodLift |
 | These rules | All of them | All of them |
+| Functions | 23: the 13 that write to a board or publish one, and the 10 for coaches | The same 23 |
 | Once deployed | **Active** (generation 0). Nothing is held, and nothing is rebuilt. | **Candidate.** Boards are held until it is approved. |
 
-1. **P replaces every old writer.** 1.7.61 and P score identically, so running both is safe. Until the last old function stops, closed months can still change, as they can today.
-2. **Prove that no old code is still running, then save the protected copy** of every closed month. From now on, every writer protects them.
-3. **G replaces P, in any order.** Before approval, a failed deployment can be repeated, or P can be deployed again.
-4. **Approving G replaces P.** After that, recovery only goes forward, with a new formula and generation. If P were deployed by mistake, boards would stop updating, but nothing would be mixed or rescored.
+1. **Bootstrap the authority, record every live revision and trigger route, and save the protected copy, all before P.** P cannot stop 1.7.61, so the copy is made while only 1.7.61 is live. A copy made later could bless a change made while P was being deployed (CR04.b).
+2. **P replaces every old writer, and 1.7.61's coach functions.** 1.7.61 and P score identically, so running both is safe. Until the last old function stops, 1.7.61 can still change a closed month, or put its formula back over coach analytics.
+3. **Prove that no revision recorded before P is still running. Then compare closed months with the copy, and replay private data.** Only privacy may differ. Anything else stops the release, and the named repair puts it back from that copy.
+4. **G replaces P, in any order.** P's coach functions never touch analytics that G has rebuilt. Before approval, a failed deployment can be repeated, or P can be deployed again.
+5. **Approving G replaces P.** After that, recovery only goes forward, with a new formula and generation. If P were deployed by mistake, boards would stop updating, but nothing would be mixed or rescored.
 
 **Functions from before these rules (1.7.61 or earlier) must never be deployed again.**
 
@@ -191,6 +204,8 @@ The only scoring differences between P and G are the curve and its two version n
 | Delivery order, duplicates and deletions (CR04.a) | `functions/test-emulator/showcase_event_order.spec.js` |
 | The rules with real writes, across several month ends | `functions/test-emulator/leaderboard_lifecycle.spec.js` |
 | **The real 1.7.61, P and G running together,** with every board checked after each step | `functions/test-emulator/leaderboard_mixed_release.spec.js` (needs the full git history) |
+| **The exact artifacts:** P's full outputs against 1.7.61, lost authority under P and G, late deliveries across releases, the copy made before P, coach analytics with every release, and going back to P | `functions/test-emulator/leaderboard_transition.spec.js`, with `GOODLIFT_P_REF` and `GOODLIFT_G_REF` set to the commits |
+| Closing records, archive capture at one read time, and accounts that are gone | `leaderboard_closing.spec.js` and `leaderboard_archive_privacy.spec.js` |
 | Cleaning up after someone leaves, stopped at every step, and slow publishers | `functions/test-emulator/leaderboard_withdrawal.spec.js` |
 | Switching, recovery and publishing | `leaderboard_formula_cutover.spec.js`, `leaderboard_recovery.spec.js` and `leaderboard_publish.spec.js`, in the same folder |
 

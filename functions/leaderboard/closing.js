@@ -23,8 +23,21 @@
 //
 // in the SAME transaction, before that change is applied. It holds, per date
 // of M, the day score of the version of that workout saved last before C, and
-// sex, birth date, leaderboard visibility and the weigh-ins as they were.
-// From then on it is the athlete's eligible state for M.
+// sex, birth date and the weigh-ins as they were. From then on it is the
+// athlete's eligible state for M.
+//
+// ── Visibility at the end of the month ──────────────────────────────────────
+// A month that ended while someone was hidden never included them. Someone
+// shown when it ended, who opts out during the settling morning and returns
+// later, gets their saved result back (archive.js). So what counts is the
+// choice when the MONTH ENDED, not when it closed:
+//
+//   users/{uid}/showcase/monthEnd-{M}   { periodKey, visible, atMs }
+//
+// The first visibility change after M ends records the choice from before it
+// (an earlier one, delivered late, replaces it). No marker means the choice
+// has not changed since M ended. Privacy always wins: someone hidden now is
+// never shown, whatever the marker says.
 //
 // ── Evidence ────────────────────────────────────────────────────────────────
 // A date's version is replaced only by evidence that is newer, by commit time:
@@ -94,7 +107,6 @@ function newRecord(fields) {
     generation: fields.generation,
     createdAtMs: fields.createdAtMs,
     reason: fields.reason || null,
-    visible: fields.visible !== false,
     dob: fields.dob === undefined ? null : fields.dob,
     sex: fields.sex === undefined ? null : fields.sex,
     bodyweights: fields.bodyweights || {},
@@ -188,6 +200,35 @@ function scoreVersion(dateKey, workoutData, bodyweight, sexRaw) {
 // ── Reading through a transaction ────────────────────────────────────────────
 
 const dataOf = (snap) => (snap && snap.exists ? snap.data() : null);
+
+/** users/{uid}/showcase/monthEnd-{periodKey}: the choice when the month ended. */
+function monthEndRef(uid, periodKey) {
+  return userRef(uid).collection('showcase').doc(`monthEnd-${periodKey}`);
+}
+
+/**
+ * Records [uid]'s leaderboard choice from before a change made at [atMs], if
+ * that change is the first since the month before [atMs]'s month ended. An
+ * earlier change delivered late replaces a later one. Pure privacy metadata:
+ * any release writes it, whatever its role. Returns true when it wrote.
+ */
+async function noteMonthEndVisibility(uid, wasVisible, atMs) {
+  const at = Number.isFinite(atMs) ? atMs : guard.clock.now();
+  const periodKey = guard.previousMonthKey(guard.currentMonthKey(at));
+  const ref = monthEndRef(uid, periodKey);
+  return db().runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const prev = snap.exists ? snap.data() : null;
+    if (prev && Number.isFinite(prev.atMs) && prev.atMs <= at) return false;
+    tx.set(ref, {
+      periodKey,
+      visible: wasVisible !== false,
+      atMs: at,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    return true;
+  });
+}
 
 /** The athlete's closing record for [periodKey], read through [reader]. */
 async function readRecord(reader, uid, periodKey) {
@@ -289,7 +330,7 @@ async function monthBodyweights(reader, uid, periodKey, closesAtMs, revert) {
 /**
  * Builds [uid]'s record for the context's month from what is stored now, in
  * the caller's transaction. [pre] gives values as they were before the change
- * being processed: { visible, dob, sex, weighIn: { id, before } }.
+ * being processed: { dob, sex, weighIn: { id, before } }.
  */
 async function buildRecord(reader, uid, ctx, scoring, nowMs, pre, reason) {
   const { periodKey, closesAtMs } = ctx;
@@ -308,7 +349,6 @@ async function buildRecord(reader, uid, ctx, scoring, nowMs, pre, reason) {
     generation: scoring.authority.generation,
     createdAtMs: nowMs,
     reason,
-    visible: 'visible' in p ? p.visible : isLeaderboardVisible(user),
     dob: 'dob' in p ? p.dob : (user.dob === undefined ? null : user.dob),
     sex,
     bodyweights: weights.bodyweights,
@@ -458,6 +498,8 @@ function closingHandler(reader, uid, scoring, nowMs) {
 /**
  * [uid]'s eligible state for [periodKey], read through [reader]:
  *   { days, visible, dob, record }
+ * `visible` is false if they were hidden when the month ended, or are hidden
+ * now: privacy always wins.
  * From the closing record when there is one, otherwise from the stored day
  * scores (or [currentDays], which a caller passes with the ones it has just
  * worked out in the same transaction) and the current account. `visible` is false if they were hidden at
@@ -465,11 +507,12 @@ function closingHandler(reader, uid, scoring, nowMs) {
  */
 async function eligibleState(reader, uid, periodKey, currentDays) {
   const record = await readRecord(reader, uid, periodKey);
-  const [userSnap] = await reader.getAll([userRef(uid)]);
+  const [userSnap, endSnap] = await reader.getAll([userRef(uid), monthEndRef(uid, periodKey)]);
   const user = dataOf(userSnap);
-  const visibleNow = !!user && isLeaderboardVisible(user);
+  const end = dataOf(endSnap);
+  const visibleNow = !!user && isLeaderboardVisible(user) && !(end && end.visible === false);
   if (record) {
-    return { days: eligibleDays(record), visible: visibleNow && record.visible !== false, dob: record.dob, record };
+    return { days: eligibleDays(record), visible: visibleNow, dob: record.dob, record };
   }
   let days = currentDays;
   if (!days) {
@@ -523,6 +566,8 @@ function whyNotUsable(record) {
 module.exports = {
   RECORD_PREFIX,
   closingRef,
+  monthEndRef,
+  noteMonthEndVisibility,
   closingContext,
   closingHandler,
   datesOf,

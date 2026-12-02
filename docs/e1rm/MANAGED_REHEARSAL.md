@@ -44,9 +44,14 @@ Use synthetic athletes only. Never copy, export or import production data.
 - It refuses to start if `FIRESTORE_EMULATOR_HOST` is set. That run would prove
   nothing.
 - It refuses a database that holds anything other than its own marked documents.
-- It uses the exact committed code and lockfile, Node 22, and the database
-  location production uses. It records the commit, the lockfile hash, the SDK
-  version and the location.
+- It uses the exact committed code of the G being released (the successor G
+  recorded in issue #12, not an earlier one) and its lockfile, Node 22, and the
+  database location production uses. It records the commit, the lockfile hash,
+  the SDK version and the location.
+- It also confirms the protected copy's single read time (CR05.a): an athlete
+  leaves and returns between, and inside, its two reads. The copy must describe
+  the moment it started, or refuse. The emulator honours read times, but only
+  managed Firestore can show it for a large copy.
 - No production function, schedule, trigger or website points at it.
 - It sets a hard limit on reads, writes and time, and stops when it reaches one.
 

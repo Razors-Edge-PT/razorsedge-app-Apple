@@ -52,6 +52,19 @@ function train(release, uid, dateKey, json) {
   return r;
 }
 
+/**
+ * Step 3 of ROLLOUT.md: the authority is bootstrapped, from P, before P is
+ * deployed. The reviewed P (dd0a9b45) predates this command and read a
+ * missing authority as generation 0, so for it this does nothing.
+ */
+async function bootstrap() {
+  const r = scriptAs('P', 'cutover_leaderboard_formula.js', ['--bootstrap', '--apply']);
+  if (/Unknown option: --bootstrap/.test(r.out)) return false;
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /CREATED the legacy authority|Already bootstrapped/);
+  return true;
+}
+
 /** Production before any of this: 1.7.61 alone, with no authority document. */
 async function legacyWorld(release, { closed = false } = {}) {
   await reset();
@@ -59,12 +72,7 @@ async function legacyWorld(release, { closed = false } = {}) {
   await db().recursiveDelete(db().collection('leaderboards'));
   await db().recursiveDelete(db().collection('leaderboardsAge'));
   await db().recursiveDelete(db().collection('leaderboardMedals'));
-  if (release === 'P') {
-    // Step 3 of ROLLOUT.md: the authority is bootstrapped before P is deployed.
-    const r = scriptAs('P', 'cutover_leaderboard_formula.js', ['--bootstrap', '--apply']);
-    assert.equal(r.code, 0, r.out);
-    assert.match(r.out, /CREATED the legacy authority/);
-  }
+  if (release === 'P') await bootstrap();
   for (const [uid, kg, sex] of [['amy', 100, 'F'], ['bea', 90, 'M'], ['cat', 80, 'M']]) {
     await db().doc(`users/${uid}`).set({ sex, dob: '1960-05-01' });
     await db().doc(`users_public/${uid}`).set({ username: uid });
@@ -146,8 +154,7 @@ test('CR01.a: with the authority lost, the actual P and G score and write nothin
 
 test('CR04.a: late and repeated deliveries across OLD→P and P→G never put back older training', async () => {
   await legacyWorld('OLD');
-  const r = scriptAs('P', 'cutover_leaderboard_formula.js', ['--bootstrap', '--apply']);
-  assert.equal(r.code, 0, r.out);
+  await bootstrap();
   const day = `${LIVE}-09`;
   const ref = db().doc(`users/amy/workouts/${day}`);
   const A = sets([BENCH, 80, 5]);
@@ -184,8 +191,7 @@ test('CR04.a: late and repeated deliveries across OLD→P and P→G never put ba
 
 test('CR04.b: a closed month changed by 1.7.61 while P deploys is caught by the copy made before P, and repaired', async () => {
   await legacyWorld('OLD', { closed: true });
-  const r = scriptAs('P', 'cutover_leaderboard_formula.js', ['--bootstrap', '--apply']);
-  assert.equal(r.code, 0, r.out);
+  await bootstrap();
   // The protected copy is made BEFORE P is deployed (ROLLOUT.md step 3).
   const reference = baselines.parse(baselines.serialize(await baselines.capture()));
   const closed = await publicMonth(CLOSED);
@@ -227,11 +233,14 @@ test('before approval, going back to P is safe: boards update on the old formula
   train('P', 'amy', `${LIVE}-12`, sets([BENCH, 165, 2]));
   assert.deepEqual(await formulasOn(LIVE), [P_FORMULA]);
   assert.deepEqual(await publicMonth(CLOSED), closed);
-  // After approval, P can never take the boards back.
+  // After approval, P can never take the boards back: its workout trigger
+  // hands the athlete over and changes no board.
   await approveAll();
+  const boards = JSON.stringify([await publicMonth(LIVE), await publicMonth(NEXT), await publicMonth(CLOSED)]);
   const r = runAs('P', 'workout', 'amy', `${LIVE}-13`, sets([BENCH, 170, 2]));
   assert.equal(r.superseded, true);
-  assert.notDeepEqual(await formulasOn(NEXT), [P_FORMULA]);
+  assert.equal(JSON.stringify([await publicMonth(LIVE), await publicMonth(NEXT), await publicMonth(CLOSED)]),
+    boards, 'nothing on any board moved');
 });
 
 // ── Coach analytics (CR04.c) ────────────────────────────────────────────────
@@ -263,12 +272,16 @@ const reportRef = (key) => db().doc(`coachCheckIns/${COACH}/reports/sam_${key}`)
 test('CR04.c: no older coach function puts its formula back over GoodLift analytics', async () => {
   await reset();
   await db().doc(`coachAssignments/${COACH}`).set({ athletes: { sam: true } });
+  await db().doc(`accountEntitlements/${COACH}`).set({ coach: { state: 'active' } });
   await db().doc('users/sam').set({ sex: 'M' });
   await db().doc('users_public/sam').set({ username: 'Sam' });
+  await db().doc(`users/sam/weights/${TODAY}`).set({
+    weight: 90, unit: 'kg', tod: 'am', timestamp: admin.firestore.Timestamp.fromMillis(Date.now() - 60 * 1000),
+  });
   // 180 kg under 1.7.61's formula, 113.5 under GoodLift; then 130 x 1 today.
   await db().doc(`users/sam/workouts/${ago(20)}`).set(JSON.parse(coachSets([60, 25])));
   await db().doc(`users/sam/workouts/${TODAY}`).set(JSON.parse(coachSets([130, 1])));
-  const [k1, k2, k3, k4] = checkpoints();
+  const [k1, k2, k3] = checkpoints();
 
   // Production: 1.7.61's analytics, on its formula.
   assert.equal(runAs('OLD', 'coach-register', COACH, 'sam').ok, true);
@@ -302,8 +315,13 @@ test('CR04.c: no older coach function puts its formula back over GoodLift analyt
   await db().doc(`users/sam/workouts/${TODAY}`).set(JSON.parse(coachSets([130, 1], [135, 1])));
   assert.equal(runAs('P', 'coach-workout', 'sam', TODAY, coachSets([130, 1], [135, 1])).newer, true);
   assert.equal(runAs('G', 'coach-workout', 'sam', TODAY, coachSets([130, 1], [135, 1])).ok, true);
-  assert.equal(runAs('G', 'coach-report', COACH, 'sam', k4).ok, true);
-  const praised = (await reportRef(k4).get()).data();
+  // The next checkpoint's report covers today: make it again, as the
+  // scheduler would after a change.
+  await reportRef(k1).delete();
+  assert.equal(runAs('G', 'coach-report', COACH, 'sam', k1).ok, true);
+  const praised = (await reportRef(k1).get()).data();
+  const pbs = praised.events.filter((e) => e.type === 'e1rmPB');
+  assert.ok(pbs.some((e) => e.e1rmKg === 135 && !e.formulaOnly), JSON.stringify(pbs));
   assert.match(praised.draftIfPrevCopied, /New E1RM PB of 135kg/);
   assert.ok(!praised.events.some((e) => e.formulaOnly), 'the 130 kg single is not praised');
   assert.equal((await coachState()).formula, 2);

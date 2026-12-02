@@ -13,10 +13,12 @@
 //     account never brings anyone back (CR05.b);
 //   * someone who had opted out, and has returned, has the exact entry that
 //     opting out saved for them;
-//   * an entry whose account was already gone when the copy was made is an
-//     orphan. Nobody can tell whether that account was deleted, so a repair
-//     refuses the month until the operator says what to do (`orphans:
-//     'remove'`). It is never restored.
+//   * an entry whose account was already gone when the copy was made, and is
+//     still gone, is an orphan. Nobody can tell whether that account was
+//     deleted. While it is still listed, a comparison keeps it as it is and
+//     reports it to decide, and a repair refuses the month until the
+//     operator says `orphans: 'remove'`. Once it has gone from the month, it
+//     is never restored.
 //
 // ── One committed state, or nothing (CR05.a) ────────────────────────────────
 // The copy is read at ONE moment: a read-only transaction at a single read
@@ -315,11 +317,16 @@ function medalsCanBeWorkedOut(month) {
  * `unsure` means the people listed have changed, but the saved medals could
  * never be worked out from the entries, so someone has to decide.
  */
-function expectedMonth(baseline, periodKey, choices) {
+function expectedMonth(baseline, periodKey, choices, listedNow) {
   const month = baseline.months[periodKey];
   // Only someone whose account exists now, and who is shown, is kept. A
   // deleted account never comes back, whatever the copy holds (CR05.b).
-  const keep = (uid) => choices[uid] === Choice.SHOWN;
+  const shown = (uid) => choices[uid] === Choice.SHOWN;
+  // An orphan still on the month is left as it is, undecided. [listedNow]
+  // is who the month lists now (all of the copy's, when not given).
+  const orphan = (uid) => baseline.choices[uid] === Choice.GONE && choices[uid] === Choice.GONE &&
+    (!listedNow || listedNow.has(uid));
+  const keep = (uid) => shown(uid) || orphan(uid);
   const kept = (docs) => Object.fromEntries(Object.entries(docs).filter(([uid]) => keep(uid)));
   const entries = kept(month.entries);
   const ages = kept(month.ages);
@@ -330,7 +337,7 @@ function expectedMonth(baseline, periodKey, choices) {
   const returned = [];
   for (const [uid, boards] of Object.entries(baseline.saved)) {
     const copy = boards[periodKey];
-    if (!copy || !keep(uid) || entries[uid]) continue;
+    if (!copy || !shown(uid) || entries[uid]) continue;
     // The same test as archive.restoreArchivedEntries.
     if (marker && marker !== copy.entry.formulaVersion) continue;
     entries[uid] = copy.entry;
@@ -339,8 +346,8 @@ function expectedMonth(baseline, periodKey, choices) {
     returned.push(uid);
   }
   const removed = [...listedIn(month)].filter((uid) => !keep(uid)).sort();
-  // Listed, but their account was already gone when the copy was made.
-  const orphans = removed.filter((uid) => baseline.choices[uid] === Choice.GONE);
+  // Still listed, and their account was already gone when the copy was made.
+  const orphans = [...listedIn(month)].filter(orphan).sort();
   let medals = null;
   let unsure = false;
   if (month.medals) {
@@ -401,8 +408,11 @@ async function compare(baseline) {
 
 const EMPTY = { board: null, entries: {}, ageBoard: null, ages: {}, medals: null };
 
-async function compareMonth(tx, baseline, periodKey) {
+async function compareMonth(tx, baseline, periodKey, options) {
   const current = await readMonth(tx, periodKey);
+  // With removeOrphans, nobody is left undecided: orphans go, like any other
+  // account that is gone.
+  const listedNow = options && options.removeOrphans ? new Set() : listedIn(current);
   const known = baseline.months[periodKey]
     ? baseline
     : Object.assign({}, baseline, { months: { [periodKey]: EMPTY } });
@@ -411,7 +421,7 @@ async function compareMonth(tx, baseline, periodKey) {
     ...Object.keys(baseline.saved).filter((uid) => baseline.saved[uid][periodKey]),
   ]);
   const choices = uids.size ? await readChoices(tx, [...uids].sort()) : {};
-  const expected = expectedMonth(known, periodKey, choices);
+  const expected = expectedMonth(known, periodKey, choices, listedNow);
   return {
     periodKey,
     current,
@@ -420,7 +430,7 @@ async function compareMonth(tx, baseline, periodKey) {
     removed: expected.removed,
     returned: expected.returned,
     unsure: expected.unsure,
-    orphans: expected.orphans.filter((uid) => listedIn(current).has(uid)),
+    orphans: expected.orphans,
   };
 }
 
@@ -452,17 +462,20 @@ async function restoreMonth(baseline, periodKey, options) {
     }
     const saved = baseline.months[periodKey];
     if (!saved) return { refused: `${periodKey} is not in this file` };
-    const { current, expected, differences, unsure, orphans } = await compareMonth(tx, baseline, periodKey);
-    if (switchedAt(current.board) > switchedAt(saved.board)) {
+    const first = await compareMonth(tx, baseline, periodKey);
+    if (switchedAt(first.current.board) > switchedAt(saved.board)) {
       return { refused: `${periodKey} was switched after this copy was made` };
     }
-    if (!differences.length) return { writes: 0 };
-    if (orphans.length && orphanChoice !== 'remove') {
+    if (first.orphans.length && orphanChoice !== 'remove') {
       return {
-        refused: `${periodKey} lists ${orphans.length} athlete(s) whose account was already gone when this copy `
-          + 'was made. Nobody can tell whether they deleted it, so someone has to decide (--orphans remove)',
+        refused: `${periodKey} lists ${first.orphans.length} athlete(s) whose account was already gone when this `
+          + 'copy was made. Nobody can tell whether they deleted it, so someone has to decide (--orphans remove)',
       };
     }
+    const { current, expected, differences, unsure } = first.orphans.length
+      ? await compareMonth(tx, baseline, periodKey, { removeOrphans: true })
+      : first;
+    if (!differences.length) return { writes: 0 };
     if (unsure) return { refused: `someone has to decide the medals of ${periodKey}` };
 
     const ops = [];

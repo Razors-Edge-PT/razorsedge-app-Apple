@@ -12,7 +12,7 @@ The deliverable is a verified signed Android AAB, the corresponding commit on `o
 ## Project facts
 
 - Repository: `Razors-Edge-PT/razorsedge-app-Apple`; release branch: `main`.
-- Final Windows build checkout: `C:\Projects\RE-test` (Git Bash: `/c/Projects/RE-test`).
+- Final Windows build checkout: `C:\Projects\goodlift_app\GoodLift_production` (Git Bash: `/c/Projects/goodlift_app/GoodLift_production`), as `CLAUDE.md` records. `C:\Projects\RE-test` is stale.
 - Firebase production project: `goodlift-us-storage`; Android application ID: `com.goodlift.razorsedge`.
 - Version source: `pubspec.yaml`. Android Gradle reads generated `flutter.versionName` and `flutter.versionCode` from local properties: the pubspec value alone does not prove the AAB version.
 - Canonical AAB: `build/app/outputs/bundle/release/app-release.aab`. Preserve a versioned copy as `GoodLift-<version>+<build>-release.aab` in that folder.
@@ -63,7 +63,14 @@ Record the exact release SHA. Deployment and AAB production must use that same s
 
 Determine deployment needs from the changes since the relevant deployment baseline and live state, not just the latest commit or dirty files.
 
-- **Scoring changes have their own guide.** If `LEADERBOARD_FORMULA_VERSION` (or a version it is built from) differs from the live functions, or its boards have not all been switched, follow `docs/e1rm/ROLLOUT.md` instead of this section. The first such release deploys a guard release (P), with unchanged scores, to all 13 functions that write to a board or publish one. Only after proving that no older code is running, and then saving the protected copy of closed months, can the new scoring release (G) be deployed. Deploying any G function can start a hold on the live boards, and it must never run beside functions from before P. Merge with a merge commit, never a squash or rebase, so that P and G keep their tested SHAs. Deploying P, deploying G, each rebuild and the list of boards need separate approvals, and Internal Testing comes first. An app release request does not include any of them. Once P is live, never deploy functions from before it. Once G is approved, recover only with a newer release, never P.
+- **Scoring changes have their own guide.** If `LEADERBOARD_FORMULA_VERSION` (or a version it is built from) differs from the live functions, or its boards have not all been switched, follow `docs/e1rm/ROLLOUT.md` instead of this section. The first such release runs in this order:
+  1. Bootstrap the scoring authority (`cutover_leaderboard_formula.js --bootstrap`, from P).
+  2. Record **every** live revision with traffic or a tag, and every trigger route.
+  3. Save the protected copy of closed months **before** P.
+  4. Deploy the guard release (P), with unchanged scores, to all **23** functions: the 13 that write to a board or publish one, and the 10 coach functions.
+  5. Prove that none of the recorded revisions still runs.
+  6. Compare the closed months with that copy (UNCHANGED, or stop), and replay private data.
+  7. Only then can the new scoring release (G) be deployed. Deploying any G function can start a hold on the live boards, and it must never run beside functions from before P. Merge with a merge commit, never a squash or rebase, so that P and G keep their tested SHAs. Deploying P, deploying G, each rebuild and the list of boards need separate approvals, and Internal Testing comes first. An app release request does not include any of them. Once P is live, never deploy functions from before it. Once G is approved, recover only with a newer release, never P.
 - Client-only changes require no Firebase deployment.
 - Trace changes in shared Functions helpers to every affected exported function. Build a precise `--only` list using selectors such as `functions:exportName`; do not use the broad `npm run deploy` script by default.
 - Deploy changed Firestore rules, indexes or Storage rules with their appropriate selectors. Before replacing rules/index configuration, reconcile unexpected production drift with the intended change. Preserve compatibility with installed app versions.
