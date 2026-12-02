@@ -1,44 +1,27 @@
-// The official GoodLift E1RM: the ONE competition curve in the Functions
-// codebase (functions/coach/e1rm.js re-exports it).
+// THE GUARD RELEASE (P): exactly the scoring of 1.7.61, with every lifecycle
+// rule (docs/e1rm/LIFECYCLE.md and ROLLOUT.md).
 //
-//   x    = completed reps - 1
-//   E1RM = 36 * weight / (36 - x / sqrt(1 + (x / 24)^2))
+// This file and RE_POINTS_FORMULA_VERSION in re_points.js are the only
+// differences from the GoodLift release (G), which is the next commit. Deploy
+// this commit only for the guard release. Run everything else from G.
 //
-//   * 1 rep is the weight itself. The curve only rises with reps and levels
-//     off towards three times the weight.
-//   * It takes the competition load and COMPLETED reps only. RIR, personal
-//     formula choices and any E1RM or points an app calculated never reach it,
-//     so every athlete is scored the same way, whatever version they have
-//     installed: apps supply raw workout sets.
-//   * 1-100 completed reps are the supported range. Above 100 the same curve
-//     continues, so one more rep never scores less.
+//   * 1 rep is the weight itself
+//   * 2 to 25 reps: Brzycki, weight * 36 / (37 - reps)
+//   * more than 25 reps: Epley, weight * (1 + 0.0333 * reps)
 //
-// lib/e1rm.dart does the same operations in the same order, so both give
-// identical doubles (fixtures/e1rm_parity_vectors.json pins this). Math.sqrt
-// is used on purpose: IEEE 754 fixes its result, but Math.hypot's may differ
-// between JavaScript engines, and a score must not depend on the Node version.
-//
-// SHOWCASE_FORMULA_VERSION is stamped on every stored record. Change it
-// whenever the curve changes: stored results then read as out of date. The
-// leaderboards switch separately — see docs/e1rm/ROLLOUT.md.
-//   1 — Brzycki up to 25 reps, then Epley (retired)
-//   2 — GoodLift
+// It takes the competition load and COMPLETED reps only, never RIR.
 
 'use strict';
 
-const SHOWCASE_FORMULA_VERSION = 2;
+const SHOWCASE_FORMULA_VERSION = 1;
 
 /** Official E1RM from competition load and completed reps. Invalid input → 0. */
 function showcaseE1rm(weight, reps) {
-  if (!Number.isFinite(weight) || !Number.isFinite(reps) || weight <= 0 || reps < 1) return 0;
-  if (reps === 1) return weight;
-  const x = reps - 1;
-  // The second form is algebraically the same and cannot overflow.
-  const y = x <= 24
-    ? x / Math.sqrt(1 + (x / 24) * (x / 24))
-    : 24 / Math.sqrt(1 + (24 / x) * (24 / x));
-  const estimate = weight * (36 / (36 - y));
-  return Number.isFinite(estimate) ? estimate : 0;
+  const w = Number(weight);
+  const r = Number(reps);
+  if (!Number.isFinite(w) || !Number.isFinite(r) || w <= 0 || r <= 0) return 0;
+  if (r === 1) return w;
+  return r <= 25 ? w * (36 / (37 - r)) : w * (1 + 0.0333 * r);
 }
 
 module.exports = { showcaseE1rm, SHOWCASE_FORMULA_VERSION };
