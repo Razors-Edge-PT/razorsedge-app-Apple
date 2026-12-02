@@ -60,9 +60,11 @@ Future<Map<String, int>> fetchOfficialAllTimeUnits(
 /// Builds with the official scores of [uids]. There are none until the server
 /// has answered, so the list shows dashes in username order until then.
 ///
-/// Scores are cleared and read again when the people change or the app is
-/// reopened, because someone may have opted out since. If that read fails,
-/// they stay cleared.
+/// Scores are cleared and read again when the people change, the app is
+/// reopened, or the list becomes visible again after another screen covered
+/// it (such as a profile opened from it), because someone may have opted out
+/// since. If that read fails, they stay cleared. An answer to an earlier read
+/// is never shown.
 class OfficialScoresBuilder extends StatefulWidget {
   const OfficialScoresBuilder({
     super.key,
@@ -84,11 +86,33 @@ class _OfficialScoresBuilderState extends State<OfficialScoresBuilder> {
   Map<String, int> _units = const <String, int>{};
   int _request = 0;
 
+  /// Whether this list's route was the visible one, when last checked.
+  bool? _wasCurrent;
+
   @override
   void initState() {
     super.initState();
     _lifecycle = AppLifecycleListener(onResume: () => setState(_read));
     _read();
+  }
+
+  /// The route this list is on stops or starts being the visible one. While
+  /// another screen covers it, nothing earlier may be shown when it returns:
+  /// its scores are dropped, and any read still running is ignored. When it
+  /// is visible again, the scores are read again from the server.
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final bool current = ModalRoute.isCurrentOf(context) ?? true;
+    final bool? was = _wasCurrent;
+    _wasCurrent = current;
+    if (was == null || was == current) return;
+    if (current) {
+      _read();
+    } else {
+      _request++;
+      _units = const <String, int>{};
+    }
   }
 
   @override

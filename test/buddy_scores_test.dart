@@ -418,6 +418,73 @@ void main() {
       expect(find.text('dee RE Pts: 3, amy RE Pts: —'), findsOneWidget);
     });
 
+    // CR11.a: the list stays mounted while a profile opened from it is on
+    // top. Coming back must never show a score from before, even offline.
+    testWidgets(
+        'returning from a profile clears the scores until the server answers again',
+        (WidgetTester tester) async {
+      final GlobalKey<NavigatorState> nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(MaterialApp(
+        navigatorKey: nav,
+        home: Scaffold(body: list(<String>{'amy', 'bea'})),
+      ));
+      reads.single.$2.complete(<String, int>{'amy': 500, 'bea': 900});
+      await drawAnswer(tester);
+      expect(find.text(scored), findsOneWidget);
+
+      Future<void> openProfileAndReturn() async {
+        // As the real screen does: a profile pushed on top of the list.
+        nav.currentState!.push(MaterialPageRoute<void>(
+            builder: (_) => const Scaffold(body: Text('profile'))));
+        await tester.pumpAndSettle();
+        expect(find.text('profile'), findsOneWidget);
+        nav.currentState!.pop();
+        await tester.pump();
+        // Cleared at once, not after the next answer.
+        expect(find.text(scored), findsNothing);
+        await tester.pumpAndSettle();
+      }
+
+      // Bea withdraws while her profile is open. Then the phone is offline.
+      await openProfileAndReturn();
+      expect(reads, hasLength(2), reason: 'read again on return');
+      expect(find.text(waiting), findsOneWidget);
+      reads[1].$2.completeError(StateError('offline'));
+      await drawAnswer(tester);
+      expect(find.text(waiting), findsOneWidget, reason: 'a failure stays cleared');
+
+      // Online again, the server leaves Bea out. An older answer that
+      // arrives late is never shown.
+      await openProfileAndReturn();
+      expect(reads, hasLength(3));
+      await openProfileAndReturn();
+      expect(reads, hasLength(4));
+      reads[2].$2.complete(<String, int>{'amy': 500, 'bea': 900});
+      await drawAnswer(tester);
+      expect(find.text(waiting), findsOneWidget, reason: 'an earlier read is ignored');
+      reads[3].$2.complete(<String, int>{'amy': 500});
+      await drawAnswer(tester);
+      expect(find.text('amy RE Pts: 5, bea RE Pts: —'), findsOneWidget);
+
+      // A read still running when a profile opens, answered while it is
+      // open, is never shown after returning either.
+      await openProfileAndReturn();
+      expect(reads, hasLength(5));
+      nav.currentState!.push(MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('profile'))));
+      await tester.pumpAndSettle();
+      reads[4].$2.complete(<String, int>{'amy': 500, 'bea': 900});
+      await drawAnswer(tester);
+      nav.currentState!.pop();
+      await tester.pump();
+      expect(find.text(waiting), findsOneWidget, reason: 'the answer from before is gone');
+      await tester.pumpAndSettle();
+      expect(reads, hasLength(6));
+      reads[5].$2.complete(<String, int>{'amy': 500, 'bea': 900});
+      await drawAnswer(tester);
+      expect(find.text(scored), findsOneWidget, reason: 'a fresh confirmation is shown');
+    });
+
     testWidgets('an answer after the list has closed is ignored',
         (WidgetTester tester) async {
       await tester.pumpWidget(list(<String>{'amy', 'bea'}));
