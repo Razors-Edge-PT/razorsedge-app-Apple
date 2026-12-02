@@ -21,12 +21,18 @@ const {
   publicMonth, awards,
 } = require('./helpers/world');
 const baselines = require('../leaderboard/archive_baseline');
-const { removeOldRelease, runAs } = require('./helpers/releases');
+const { exactArtifacts, REFS, removeOldRelease, runAs, scriptAs } = require('./helpers/releases');
 
 const PERIODS = [LIVE, NEXT, 'all_time'];
 /** Two closed months: one with an award for everyone, and one that stays empty. */
 const EMPTY_CLOSED = '2026-07';
 
+test.before(() => {
+  // eslint-disable-next-line no-console
+  console.log(exactArtifacts()
+    ? `EXACT ARTIFACTS: P ${REFS.P}, G ${REFS.G}, OLD ${REFS.OLD}`
+    : 'DEVELOPMENT STAND-IN for P and G. Set GOODLIFT_P_REF and GOODLIFT_G_REF to verify the artifacts');
+});
 test.after(async () => {
   removeOldRelease();
   await reset();
@@ -59,6 +65,13 @@ async function production() {
     assert.deepEqual(await formulasOn(p), [OLD], p);
     assert.equal(runAs('OLD', 'medals', p).path, 'written');
     for (const uid of ['amy', 'bea', 'cat']) assert.ok((await awards(p)).includes(`"${uid}"`), `${p} ${uid}`);
+  }
+  // ROLLOUT.md step 3a: the authority is bootstrapped, from P, before P is
+  // deployed. 1.7.61 never reads it. (The reviewed P predates the command.)
+  const r = scriptAs('P', 'cutover_leaderboard_formula.js', ['--bootstrap', '--apply']);
+  if (!/Unknown option: --bootstrap/.test(r.out)) {
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /CREATED the legacy authority/);
   }
 }
 
@@ -157,14 +170,14 @@ test('1.7.61 and P can run together: live boards keep updating, and nothing is h
 test('from the protected copy on, every mix of P and G keeps closed months, privacy and training', async () => {
   await production();
   // P has replaced every old writer, so this is now the protected result.
-  const baseline = await baselines.capture();
+  const baseline = await retrying(() => baselines.capture());
   const closed = await publicMonth(CLOSED);
   const won = await awards(CLOSED);
   const protectedMonths = async (step) => {
     assert.deepEqual(await publicMonth(CLOSED), closed, step);
     assert.equal(await awards(CLOSED), won, step);
     assert.equal((await entriesOf(EMPTY_CLOSED)).size, 0, `${step}: no closed month gains an entry`);
-    for (const r of await baselines.compare(baseline)) {
+    for (const r of await retrying(() => baselines.compare(baseline))) {
       assert.deepEqual(r.differences, [], `${step}: ${r.periodKey}`);
     }
   };
@@ -198,7 +211,7 @@ test('from the protected copy on, every mix of P and G keeps closed months, priv
         assert.equal((await entriesOf(p)).has('cat'), false, `${name}: ${out} opts out of ${p}`);
         assert.ok(!(await awards(p) || '').includes('"cat"'), `${name}: ${p} awards`);
       }
-      const during = (await baselines.compare(baseline)).find((r) => r.periodKey === CLOSED);
+      const during = (await retrying(() => baselines.compare(baseline))).find((r) => r.periodKey === CLOSED);
       assert.deepEqual([during.differences, during.removed], [[], ['cat']], `${name}: only privacy`);
       runAs(back, 'visible', 'cat', true);
       runAs(worker, 'worker', 'cat');
@@ -219,7 +232,7 @@ test('from the protected copy on, every mix of P and G keeps closed months, priv
   // The deployment failed, so go back to P. It rebuilds and catches up.
   await everyChange('P', 'P', 'back to P');
   for (const uid of ['amy', 'bea', 'cat']) {
-    await showcase.requestRebuildFor(uid, { mode: 'full', reason: 'test' });
+    await retrying(() => showcase.requestRebuildFor(uid, { mode: 'full', reason: 'test' }));
     assert.equal(runAs('P', 'worker', uid).status, 'done');
     runAs('P', 'all-time', uid);
     assert.equal(await total(LIVE, uid), await dayTotal(uid, LIVE), `${uid}: no training was lost`);
@@ -229,11 +242,11 @@ test('from the protected copy on, every mix of P and G keeps closed months, priv
 
   // Deploy G again, rebuild everyone, and approve it.
   for (const uid of ['amy', 'bea', 'cat']) {
-    await showcase.requestRebuildFor(uid, { mode: 'full', reason: 'test' });
+    await retrying(() => showcase.requestRebuildFor(uid, { mode: 'full', reason: 'test' }));
     assert.equal(runAs('G', 'worker', uid).status, 'done');
   }
   await protectedMonths('after the rebuild');
-  await approveAll();
+  await retrying(() => approveAll());
   assert.equal((await guard.authorityRef().get()).get('generation'), 1);
 
   // One old P function is still running. Its training is handed over.
@@ -259,13 +272,13 @@ test('from the protected copy on, every mix of P and G keeps closed months, priv
   assert.equal(runAs('G', 'worker', 'cat').status, 'done');
 
   for (const p of PERIODS) {
-    const plan = await cutover.switchBoard(p);
+    const plan = await retrying(() => cutover.switchBoard(p));
     assert.deepEqual(plan.blockers, [], p);
     await protectedMonths(`switching ${p}`);
     await noMixing(`switching ${p}`);
   }
   await straggle(`${LIVE}-21`, 142, 'P after the switch');
-  for (const p of PERIODS) await cutover.settleBoard(p);
+  for (const p of PERIODS) await retrying(() => cutover.settleBoard(p));
   await retrying(() => cutover.publishLive());
 
   // Everything anyone saved is on the boards, and matches the workouts.
