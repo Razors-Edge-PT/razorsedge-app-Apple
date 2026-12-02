@@ -174,6 +174,13 @@ class ExerciseFormulaPreferences extends ChangeNotifier {
   /// unsent result removes it, because it is not the server's answer.
   final Map<String, String?> _confirmedFor = <String, String?>{};
 
+  /// Who was signed in when the server definitively refused to let them read
+  /// an athlete's choices (permission denied). Like [_confirmedFor], it can
+  /// arrive before the log of earlier changes has been read, and the next
+  /// watch may never answer, so it is kept until [resume] has applied it. A
+  /// later confirmed result replaces it. A temporary failure never sets it.
+  final Map<String, String?> _deniedFor = <String, String?>{};
+
   final Map<String, Map<String, E1rmFormula>> _values =
       <String, Map<String, E1rmFormula>>{};
   final Map<String, int> _revision = <String, int>{};
@@ -223,6 +230,7 @@ class ExerciseFormulaPreferences extends ChangeNotifier {
       _apply(uid, _parse(snapshot.data));
       if (snapshot.confirmed) {
         _confirmedFor[uid] = _actor;
+        _deniedFor.remove(uid);
         _settleRestored(uid);
       } else {
         _confirmedFor.remove(uid);
@@ -236,7 +244,10 @@ class ExerciseFormulaPreferences extends ChangeNotifier {
       _subscriptions.remove(uid)?.cancel();
       _confirmedFor.remove(uid);
       _apply(uid, const <String, E1rmFormula>{});
-      if (isPermissionDenied(error)) _refuseRestored(uid);
+      if (isPermissionDenied(error)) {
+        _deniedFor[uid] = _actor;
+        _refuseRestored(uid);
+      }
       if (!first.isCompleted) first.complete();
     });
   }
@@ -369,10 +380,16 @@ class ExerciseFormulaPreferences extends ChangeNotifier {
     final String? actor = _actor;
     for (final FormulaChange c in _restored.toList()) {
       if (c.actor != actor) continue;
-      watch(c.uid);
       // An open screen may already be watching this athlete, and may have
-      // received the server's answer while the log was still being read.
-      if (_confirmedFor[c.uid] == actor) _settleRestored(c.uid);
+      // received the server's answer while the log was still being read: a
+      // confirmed value, or a definitive refusal. Either settles the change
+      // now, once, for whoever made it. Nothing else may ever answer.
+      watch(c.uid);
+      if (_confirmedFor[c.uid] == actor) {
+        _settleRestored(c.uid);
+      } else if (_deniedFor[c.uid] == actor) {
+        _refuseRestored(c.uid);
+      }
     }
   }
 

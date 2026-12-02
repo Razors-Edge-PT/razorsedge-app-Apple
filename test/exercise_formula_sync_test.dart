@@ -42,19 +42,23 @@ Map<String, dynamic> _doc(String id, String formula) => <String, dynamic>{
 
 void main() {
   late Map<String, StreamController<FormulaSnapshot>> results;
+  late Map<String, int> listens;
   late List<Completer<void>> writes;
   late String? signedIn;
 
   setUp(() {
     results = <String, StreamController<FormulaSnapshot>>{};
+    listens = <String, int>{};
     writes = <Completer<void>>[];
     signedIn = 'amy';
   });
 
   ExerciseFormulaPreferences start(_Log log) {
     final ExerciseFormulaPreferences prefs = ExerciseFormulaPreferences(
-      snapshots: (String uid) =>
-          (results[uid] = StreamController<FormulaSnapshot>()).stream,
+      snapshots: (String uid) {
+        listens[uid] = (listens[uid] ?? 0) + 1;
+        return (results[uid] = StreamController<FormulaSnapshot>()).stream;
+      },
       writer: (_, __) {
         writes.add(Completer<void>());
         return writes.last.future;
@@ -248,6 +252,7 @@ void main() {
         final _Log log = await offlineChange(E1rmFormula.epley, actor: actor);
         log.gate = Completer<void>();
         results.clear();
+        listens.clear();
         final ExerciseFormulaPreferences prefs = start(log);
         prefs.watch('amy'); // the screen
         return (prefs, log, prefs.resume());
@@ -311,6 +316,56 @@ void main() {
           expect(prefs.isQueued('amy', 'bench'), isFalse);
           expect(prefs.takeRefusal(), isNull);
         }
+      });
+
+      // CR08.a: the coach has lost access to Amy. The server says so before
+      // the log of the coach's earlier change has been read, and the watch
+      // started afterwards never answers.
+      test('a definitive refusal settles the change once, for its author only',
+          () async {
+        final (prefs, log, resumed) = await openScreen(actor: 'coach');
+        signedIn = 'coach';
+        results['amy']!.addError(_denied());
+        await settle();
+        await readLog(log, resumed);
+        expect(listens['amy'], 2, reason: 'a second watch, which stays silent');
+        expect(prefs.isQueued('amy', 'bench'), isFalse, reason: 'settled');
+        await settle();
+        expect(jsonDecode(log.json!)['waiting'], isEmpty, reason: 'durably');
+        expect(jsonDecode(log.json!)['refused'], hasLength(1));
+
+        // Nobody else is told, and its author is told once, even after a
+        // restart before they saw it.
+        signedIn = 'amy';
+        expect(prefs.takeRefusal(), isNull);
+        signedIn = 'coach';
+        final ExerciseFormulaPreferences again = start(_Log(log.json));
+        await again.resume();
+        await settle();
+        expect(again.isQueued('amy', 'bench'), isFalse);
+        final FormulaChange? refusal = again.takeRefusal();
+        expect(refusal?.uid, 'amy');
+        expect(refusal?.formula, E1rmFormula.epley);
+        expect(refusal!.refusalMessage,
+            contains('You may no longer have access to that athlete.'));
+        expect(again.takeRefusal(), isNull);
+        await again.resume();
+        await settle();
+        expect(again.takeRefusal(), isNull, reason: 'exactly once');
+      });
+
+      test('a temporary failure before the log is read leaves the change waiting',
+          () async {
+        final (prefs, log, resumed) = await openScreen(actor: 'coach');
+        signedIn = 'coach';
+        results['amy']!.addError(
+            FirebaseException(plugin: 'cloud_firestore', code: 'unavailable'));
+        await settle();
+        await readLog(log, resumed);
+        expect(prefs.isQueued('amy', 'bench'), isTrue);
+        expect(prefs.takeRefusal(), isNull);
+        await settle();
+        expect(jsonDecode(log.json!)['waiting'], hasLength(1));
       });
 
       test("one person's answer never settles another person's change",
