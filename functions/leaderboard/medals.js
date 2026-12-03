@@ -213,4 +213,5 @@ module.exports = {
   medalSnapshot,
   entryWriteAffectsMedals,
   medalSnapshotNames,
+  holders,
 };

@@ -68,6 +68,15 @@ async function pauseAt(dir, name) {
 }
 
 const actions = {
+  async repair(file, month, orphans) {
+    const archives = load('leaderboard/archive_baseline');
+    try {
+      return await archives.restoreMonth(archives.parse(fs.readFileSync(file, 'utf8')), month, { orphans });
+    } catch (err) {
+      if (!err.refused) throw err;
+      return { refused: err.message };
+    }
+  },
   // showcaseOnWorkoutWrite, after the app has saved the workout.
   async workout(uid, dateKey, json) {
     const data = JSON.parse(json);

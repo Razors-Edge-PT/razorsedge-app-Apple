@@ -210,7 +210,17 @@ test('CR04.b: a closed month changed by 1.7.61 while P deploys is caught by the 
   assert.ok(cmp.differences.every((d) => d.uid === 'bea' || d.what === 'medals' || d.what === 'silver'),
     JSON.stringify(cmp.differences));
   // The named, hash-checked repair puts it back, from the release now active.
-  const { writes } = await baselines.restoreMonth(reference, CLOSED);
+  const fs = require('node:fs');
+  const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'archive-repair-'));
+  const file = require('node:path').join(dir, 'original.json');
+  fs.writeFileSync(file, baselines.serialize(reference));
+  let writes;
+  try {
+    assert.ok(runAs('G', 'repair', file, CLOSED).refused, 'candidate refuses');
+    ({ writes } = runAs('P', 'repair', file, CLOSED));
+  } finally {
+    fs.rmSync(dir, { recursive: true });
+  }
   assert.ok(writes > 0);
   assert.deepEqual(await publicMonth(CLOSED), closed, 'exactly as it was');
   const [again] = (await baselines.compare(reference)).filter((x) => x.periodKey === CLOSED);

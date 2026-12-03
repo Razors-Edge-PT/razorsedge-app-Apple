@@ -225,7 +225,9 @@ test('a changed month is found and repaired, without bringing anyone back', asyn
 
   // Nothing is written without the right month and the approved file.
   assert.match(archiveScript('--restore', '--file', file).out, /dry run and changed nothing/);
-  const apply = (...args) => archiveScript('--restore', '--file', file, '--apply', ...args);
+  const artifact = require('node:child_process').execFileSync('git', ['rev-parse', 'HEAD'], { cwd: __dirname, encoding: 'utf8' }).trim();
+  const apply = (...args) => runScript('leaderboard_archive.js',
+    ['--restore', '--file', file, '--apply', '--artifact', artifact, ...args], path.join(__dirname, 'helpers', 'guard_release.js'));
   assert.equal(apply('--periods', CLOSED).code, 2);
   const wrong = apply('--periods', CLOSED, '--sha256', '0'.repeat(64));
   assert.equal(wrong.code, 1);
@@ -266,6 +268,7 @@ test('repairing a month never races past someone opting out', async () => {
   await athlete('amy', 100);
   await athlete('bea', 90);
   await makeOld([LIVE, 'all_time', CLOSED]);
+  await approveAll();
   const baseline = baselines.parse(baselines.serialize(await baselines.capture()));
   for (let round = 0; round < 3; round += 1) {
     await db().collection('users').doc('amy').update({ leaderboardVisible: true });
@@ -296,6 +299,7 @@ test('medals that cannot be worked out again are never guessed', async () => {
   assert.match(captured.out, /NOTE: these medals cannot be worked out again/);
   assert.equal(archiveScript('--compare', '--file', file).code, 0, 'unchanged is still unchanged');
 
+  await approveAll();
   const baseline = baselines.parse(fs.readFileSync(file, 'utf8'));
   await setVisible('amy', false);
   await lb.entryRef(CLOSED, 'bea').update({ totalPointsUnits: 1 });

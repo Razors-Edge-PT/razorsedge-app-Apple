@@ -130,7 +130,7 @@ It now uses each friend's entry on the server's All Time leaderboard (`lib/socia
 
 ## Before you start
 
-Run everything in PowerShell. **Use G's commit for everything except bootstrapping the authority, deploying P, and the verifiers and replays of step 4, which run from P** (they compare with P's formula while P is the active release). Comparisons, inventories and archive commands run from G.
+Run everything in PowerShell. **Use G's commit for everything except bootstrapping the authority, deploying P, and the verifiers and replays of step 4, which run from P** (they compare with P's formula while P is the active release). Read-only comparisons and candidate inventories may run from G. Apply an archive repair only from the positively active full commit.
 
 **Paste the full 40-character commits from issue #12. A short or abbreviated hash is never enough.**
 
@@ -333,7 +333,7 @@ node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --inve
 
 - **`UNCHANGED` means only privacy has changed a closed month since the copy.** Opting out, returning and deleted accounts are listed separately, and are allowed. A final month is compared with what its **closing records** and everyone's current choice give. A legacy month is compared with the copy.
 - **`PROVISIONAL` means a month is still closing, or could not be proved.** It is never judged, and never repaired from a copy. Stop until its closer has finished it, or the owner has decided (OD2).
-- **`DIFFERENT` means something else changed a completed result while P was being deployed.** Usually it was a 1.7.61 function. **Stop.** Find the cause. Then 🔑 repair exactly those months, with the dry run's `--apply --periods "<months>" --sha256 <hash>`. A final month is finalised again from its closing records: a result earned before noon is kept, and anything saved after it is removed. A legacy month is put back to the copy. The repair keeps everyone's **current** privacy choice, and refuses an entry whose account had already gone (add `--orphans remove` only after deciding it). Then `--compare` again.
+- **`DIFFERENT` means something else changed a completed result while P was being deployed.** Usually it was a 1.7.61 function. **Stop.** Find the cause. Then 🔑 switch to the positively active P commit, verify HEAD, and repair exactly those months with `--artifact $P` and the dry run's `--apply --periods "<months>" --sha256 <hash>`. A final month is finalised again from its closing records: a result earned before noon is kept, and anything saved after it is removed. A legacy month is put back to the copy. The repair keeps everyone's **current** privacy choice, and refuses an entry whose account had already gone (add `--orphans remove` only after deciding it). Then `--compare` again.
 - **The replays** compare every athlete's private data with their workouts. A 1.7.61 function that handled a late event after P had taken over can leave old training there. Rebuild each athlete reported, **from P's commit** (🔑, as in step 6), then replay again from P.
 
 ## Step 5: deploy GoodLift (G) 🔑
@@ -482,7 +482,7 @@ node scripts/leaderboard_archive.js --project goodlift-us-storage --restore --fi
 
 1. Find out why it changed, and **stop whatever changed it first**.
 2. 🔑 Get approval for the exact months and the file's SHA-256.
-3. Run the dry run's suggested options: `--apply --periods "<months>" --sha256 <hash>`. Then run `--compare` again.
+3. Switch to the owner-approved full active SHA, check HEAD, and add `--artifact <full-active-SHA>` to the dry run's suggested options: `--apply --periods "<months>" --sha256 <hash>`. Then run `--compare` again.
 
 Run it from the release that is **active** now. A **final** month is finalised again from its closing records, with everyone's current choice: it keeps every result earned before noon and removes anything saved after it. A **legacy** month is put back to the copy. A **provisional** month is refused. It refuses a replaced release, a month that has not closed, and a legacy board that was switched after the copy was made. Each month is repaired in one transaction, using everyone's **current** choice. Nobody who has opted out or deleted their account comes back. It never changes a live board. It refuses a month if the medals cannot be worked out again after someone has left. Someone must decide those. Opt-outs handled by 1.7.61, before P, have no private copy to bring back, so check `--compare` if one of those athletes opts back in.
 

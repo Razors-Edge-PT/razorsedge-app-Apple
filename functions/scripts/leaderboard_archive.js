@@ -68,6 +68,7 @@ function parseArgs(argv) {
       return v;
     };
     if (arg === '--project') out.projectId = value();
+    else if (arg === '--artifact') out.artifact = value();
     else if (arg === '--file') out.file = value();
     else if (arg === '--periods') out.periods = value().split(',').map((p) => p.trim());
     else if (arg === '--sha256') out.sha256 = value().toLowerCase();
@@ -94,6 +95,7 @@ function parseArgs(argv) {
   if (out.periods.length && !out.apply) throw new Error('--periods only works with --apply');
   if (out.orphans && !out.apply) throw new Error('--orphans only works with --apply');
   if (out.apply) {
+    if (!/^[a-f0-9]{40}$/.test(out.artifact || '')) throw new Error('--apply requires the approved full --artifact SHA');
     if (!out.periods.length) throw new Error('--apply must name each month with --periods');
     if (!out.sha256) throw new Error('--apply needs the approved file\'s --sha256');
   }
@@ -178,15 +180,22 @@ async function main(argv) {
     return 1;
   }
 
+  if (options.apply) {
+    const git = (args) => require('node:child_process').execFileSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8' }).trim();
+    if (git(['rev-parse', 'HEAD']) !== options.artifact || git(['status', '--porcelain', '--untracked-files=no', '--', 'functions'])) {
+      throw new Error('archive repair requires a clean checkout at the approved artifact');
+    }
+    await require('../leaderboard/board_formula').assertActive();
+  }
   const results = await baselines.compare(baseline);
   for (const r of results) w(report(r));
   const changed = results.filter((r) => r.differences.length);
   const unjudged = results.filter((r) => r.provisional).map((r) => r.periodKey);
   if (options.mode === 'compare') {
-    if (changed.length) w('\nComparison: DIFFERENT');
+    if (changed.length || results.some((r) => r.unsure)) w('\nComparison: DIFFERENT');
     else if (unjudged.length) w(`\nComparison: PROVISIONAL (${unjudged.join(', ')} not judged). Stop until its closer finishes`);
     else w('\nComparison: UNCHANGED');
-    return changed.length || unjudged.length ? 1 : 0;
+    return changed.length || unjudged.length || results.some((r) => r.unsure) ? 1 : 0;
   }
   // A month whose only issue is an undecided orphan can still be repaired,
   // once someone has decided (--orphans remove).

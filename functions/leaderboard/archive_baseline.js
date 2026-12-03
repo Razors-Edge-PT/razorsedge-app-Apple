@@ -61,7 +61,8 @@ const admin = require('firebase-admin');
 const ageFs = require('./age_firestore');
 const medalsFs = require('./medals_firestore');
 const archive = require('./archive');
-const { CATEGORY_KEYS, allocateMedals } = require('./medals');
+const { stamp } = require('./closing');
+const { CATEGORY_KEYS, allocateMedals, MEDALS_COLLECTION, holders } = require('./medals');
 const { isMonthPeriod } = require('./reducer');
 
 const { canonicalJson } = require('../showcase/store');
@@ -78,6 +79,7 @@ const {
   boardRef,
   clock,
   currentMonthKey,
+  previousMonthKey,
   isBoardPeriod,
   phaseOf,
   readScoring,
@@ -85,7 +87,7 @@ const {
   whyNotScoring,
 } = require('./board_formula');
 
-const BASELINE_SCHEMA = 'leaderboardArchive/3';
+const BASELINE_SCHEMA = 'leaderboardArchive/4';
 const MonthClass = Object.freeze({ FINAL_RECORDS: 'final-records', LEGACY: 'legacy', PROVISIONAL: 'provisional' });
 /** Entries read per page when finding which boards exist, and the most read in all. */
 const ENUMERATION_PAGE = 1000;
@@ -142,7 +144,7 @@ const serialize = (baseline) => `${JSON.stringify(encode(baseline), null, 1)}\n`
 function parse(text) {
   const baseline = decode(JSON.parse(text));
   if (!baseline || baseline.schema !== BASELINE_SCHEMA || !baseline.months || !baseline.choices ||
-      !baseline.classes || !isMonthPeriod(baseline.openFrom)) {
+      !baseline.accounts || !baseline.classes || !isMonthPeriod(baseline.openFrom)) {
     throw new Error('this file is not a leaderboard archive');
   }
   return baseline;
@@ -166,7 +168,7 @@ function choiceOf(uid, user) {
  * Each athlete's choice now, read through [reader]: the database, or a
  * transaction. [seen] is told about every document read.
  */
-async function readChoices(reader, uids, seen) {
+async function readChoices(reader, uids, seen, accounts) {
   const out = {};
   for (let i = 0; i < uids.length; i += 100) {
     const part = uids.slice(i, i + 100);
@@ -177,6 +179,7 @@ async function readChoices(reader, uids, seen) {
     if (seen) users.forEach(seen);
     part.forEach((uid, j) => {
       out[uid] = choiceOf(uid, dataOf(users[j]));
+      accounts[uid] = users[j].exists ? stamp(users[j].createTime) : null;
     });
   }
   return out;
@@ -221,7 +224,7 @@ const atOneMoment = (fn) => db().runTransaction(fn, { readOnly: true });
 async function boardsAt(tx) {
   const ids = new Set();
   const homes = ['leaderboards', ageFs.AGE_COLLECTION];
-  for (const name of homes) {
+  for (const name of [...homes, MEDALS_COLLECTION, require('./closer').COLLECTION]) {
     for (const d of (await tx.get(db().collection(name).select())).docs) if (isBoardPeriod(d.id)) ids.add(d.id);
   }
   let last = null;
@@ -296,13 +299,13 @@ async function capture(options) {
       why = 'the two reads did not match';
     } else {
       const months = Object.keys(second.copy.months).sort();
-      const latest = months[months.length - 1] || null;
+      const latest = previousMonthKey(second.copy.openFrom);
       return Object.assign({
         schema: BASELINE_SCHEMA,
         capturedAt: new Date(opts.nowMs).toISOString(),
-        readTime: t0.toDate().toISOString(),
+        readTime: stamp(t0),
         latestClosed: latest,
-        latestClass: latest ? second.copy.classes[latest] : null,
+        latestClass: second.copy.classes[latest] || second.copy.precedingClass,
       }, second.copy);
     }
   }
@@ -359,12 +362,21 @@ async function readEverything(opts, t0, attempt, read) {
       });
     }
     await step('saved');
-    const choices = all.length ? await readChoices(tx, all, seen) : {};
+    const accounts = {};
+    const choices = all.length ? await readChoices(tx, all, seen, accounts) : {};
+    // Hidden athletes can own the only remaining copy of an entire board.
+    for (const boards of Object.values(saved)) {
+      for (const p of Object.keys(boards)) {
+        if (isMonthPeriod(p) && p < openFrom && !months[p]) months[p] = await readMonth(tx, p, seen);
+      }
+    }
+    const preceding = previousMonthKey(openFrom);
+    const precedingClass = classOf(preceding, months[preceding]?.board, statuses);
     const withdrawals = await tx.get(archive.pendingCol().limit(1));
     withdrawals.docs.forEach(seen);
-    const classes = Object.fromEntries(periods.map((p) => [p, classOf(p, months[p].board, statuses)]));
+    const classes = Object.fromEntries(Object.keys(months).map((p) => [p, classOf(p, months[p].board, statuses)]));
     return {
-      copy: { openFrom, months, saved, choices, classes },
+      copy: { openFrom, months, saved, choices, accounts, classes, precedingClass, precedingEmpty: !months[preceding] },
       latestMs,
       withdrawing: !withdrawals.empty,
     };
@@ -375,7 +387,7 @@ async function readEverything(opts, t0, attempt, read) {
 
 const silverOf = (month) => ((month.ageBoard || {}).silverUids || []);
 const listedIn = (month) => new Set([
-  ...Object.keys(month.entries), ...Object.keys(month.ages), ...silverOf(month),
+  ...Object.keys(month.entries), ...Object.keys(month.ages), ...silverOf(month), ...holders(month.medals),
 ]);
 
 /** The medals the entries on the board's own formula give. */
@@ -399,11 +411,12 @@ function medalsCanBeWorkedOut(month) {
  * `unsure` means the people listed have changed, but the saved medals could
  * never be worked out from the entries, so someone has to decide.
  */
-function expectedMonth(baseline, periodKey, choices, listedNow) {
+function expectedMonth(baseline, periodKey, choices, listedNow, accounts) {
   const month = baseline.months[periodKey];
   // Only someone whose account exists now, and who is shown, is kept. A
   // deleted account never comes back, whatever the copy holds (CR05.b).
-  const shown = (uid) => choices[uid] === Choice.SHOWN;
+  const shown = (uid) => choices[uid] === Choice.SHOWN && !!baseline.accounts[uid] &&
+    baseline.accounts[uid] === accounts[uid];
   // An orphan still on the month is left as it is, undecided. [listedNow]
   // is who the month lists now (all of the copy's, when not given).
   const orphan = (uid) => baseline.choices[uid] === Choice.GONE && choices[uid] === Choice.GONE &&
@@ -419,7 +432,7 @@ function expectedMonth(baseline, periodKey, choices, listedNow) {
   const returned = [];
   for (const [uid, boards] of Object.entries(baseline.saved)) {
     const copy = boards[periodKey];
-    if (!copy || !shown(uid) || entries[uid]) continue;
+    if (!copy || !shown(uid) || copy.accountCreated !== accounts[uid] || entries[uid]) continue;
     // The same test as archive.restoreArchivedEntries.
     if (marker && marker !== copy.entry.formulaVersion) continue;
     entries[uid] = copy.entry;
@@ -558,8 +571,9 @@ async function compareMonth(tx, baseline, periodKey, options) {
     ...listedIn(known.months[periodKey]),
     ...Object.keys(baseline.saved).filter((uid) => baseline.saved[uid][periodKey]),
   ]);
-  const choices = uids.size ? await readChoices(tx, [...uids].sort()) : {};
-  const expected = expectedMonth(known, periodKey, choices, listedNow);
+  const accounts = {};
+  const choices = uids.size ? await readChoices(tx, [...uids].sort(), null, accounts) : {};
+  const expected = expectedMonth(known, periodKey, choices, listedNow, accounts);
   return {
     periodKey,
     current,
@@ -590,6 +604,10 @@ async function compareMonth(tx, baseline, periodKey, options) {
  */
 async function restoreMonth(baseline, periodKey, options) {
   const { nowMs, orphans: orphanChoice } = Object.assign({ nowMs: clock.now() }, options);
+  if (!isMonthPeriod(periodKey) || phaseOf(periodKey, nowMs) !== Phase.CLOSED) {
+    throw Object.assign(new Error(`${periodKey} is not a closed month`), { refused: true });
+  }
+  if (!baseline.months[periodKey]) throw Object.assign(new Error(`${periodKey} is not in this file`), { refused: true });
   const { statuses, board } = await atOneMoment(async (tx) => ({
     statuses: await closingStatusesAt(tx), board: dataOf(await tx.get(boardRef(periodKey))),
   }));
@@ -605,11 +623,15 @@ async function restoreMonth(baseline, periodKey, options) {
   }
   const result = await db().runTransaction(async (tx) => {
     const scoring = await readScoring(tx);
-    if (scoring.role === Role.SUPERSEDED || scoring.role === Role.UNKNOWN) {
+    if (scoring.role !== Role.ACTIVE) {
       return { refused: whyNotScoring(scoring) };
     }
     if (!isMonthPeriod(periodKey) || phaseOf(periodKey, nowMs) !== Phase.CLOSED) {
       return { refused: `${periodKey} is not a closed month` };
+    }
+    const liveStatus = await closingStatusesAt(tx);
+    if (currentClass(baseline, periodKey, dataOf(await tx.get(boardRef(periodKey))), liveStatus) !== MonthClass.LEGACY) {
+      return { refused: 'the month changed class during repair' };
     }
     const saved = baseline.months[periodKey];
     if (!saved) return { refused: `${periodKey} is not in this file` };
