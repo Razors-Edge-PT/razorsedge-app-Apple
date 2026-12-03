@@ -735,8 +735,9 @@ async function approve(periods, options) {
     let observation = null;
     if (current === legacy.FIRST && authority.generation === 0) {
       const previous = await tx.get(require('./closer').docRef(legacy.LAST));
+      const bound = await tx.get(legacy.receiptRef());
+      if (bound.exists && previous.exists) return { refused: 'closer history conflicts with the observed November reference' };
       if (!previous.exists) {
-        const bound = await tx.get(legacy.receiptRef());
         if (!bound.exists || !options || bound.get('sha256') !== options.referenceHash ||
           bound.get('g') !== options.artifact || bound.get('project') !== admin.app().options.projectId) {
           return { refused: 'December first activation needs the approved observed November reference and exact G' };

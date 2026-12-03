@@ -61,7 +61,7 @@ const admin = require('firebase-admin');
 const ageFs = require('./age_firestore');
 const medalsFs = require('./medals_firestore');
 const archive = require('./archive');
-const { stamp } = require('./closing');
+const { stamp, isBefore } = require('./closing');
 const { CATEGORY_KEYS, allocateMedals, MEDALS_COLLECTION, holders } = require('./medals');
 const { isMonthPeriod } = require('./reducer');
 
@@ -186,7 +186,7 @@ async function readChoices(reader, uids, seen, accounts) {
 }
 
 /** Everything public about one month, read through [tx]. [seen] sees each document. */
-async function readMonth(tx, periodKey, seen) {
+async function readMonth(tx, periodKey, seen, accounts) {
   const [board, entries, ageBoard, ages, medals] = await Promise.all([
     tx.get(boardRef(periodKey)),
     tx.get(boardRef(periodKey).collection('entries')),
@@ -199,7 +199,18 @@ async function readMonth(tx, periodKey, seen) {
     for (const q of [entries, ages]) q.docs.forEach(seen);
   }
   const byId = (q) => Object.fromEntries(q.docs.map((d) => [d.id, d.data()]));
+  const obsolete = new Set();
+  if (accounts) {
+    const check = (uid, snap) => {
+      const user = accounts.get(uid);
+      if (user && snap.exists && isBefore(snap.updateTime, user.createTime)) obsolete.add(uid);
+    };
+    for (const doc of [...entries.docs, ...ages.docs]) check(doc.id, doc);
+    for (const uid of holders(dataOf(medals))) check(uid, medals);
+    for (const uid of dataOf(ageBoard)?.silverUids || []) check(uid, ageBoard);
+  }
   return {
+    ...(obsolete.size ? { obsolete: [...obsolete].sort() } : {}),
     board: dataOf(board),
     entries: byId(entries),
     ageBoard: dataOf(ageBoard),
@@ -298,7 +309,6 @@ async function capture(options) {
     } else if (serialize(first.copy) !== serialize(second.copy)) {
       why = 'the two reads did not match';
     } else {
-      const months = Object.keys(second.copy.months).sort();
       const latest = previousMonthKey(second.copy.openFrom);
       return Object.assign({
         schema: BASELINE_SCHEMA,
@@ -349,10 +359,11 @@ async function readEverything(opts, t0, attempt, read) {
     const statuses = await closingStatusesAt(tx);
     const users = await tx.get(db().collection('users').select());
     users.docs.forEach(seen);
-    const uids = new Set(users.docs.map((d) => d.id));
+    const userAtCapture = new Map(users.docs.map(d => [d.id, d]));
+    const uids = new Set(userAtCapture.keys());
     const months = {};
     for (const p of periods) {
-      months[p] = await readMonth(tx, p, seen);
+      months[p] = await readMonth(tx, p, seen, userAtCapture);
       for (const uid of listedIn(months[p])) uids.add(uid);
     }
     await step('months');
@@ -363,7 +374,12 @@ async function readEverything(opts, t0, attempt, read) {
       const snaps = await tx.getAll(...part.map(archive.savedRef));
       snaps.forEach((s, j) => {
         seen(s);
-        if (s.exists && s.get('boards')) saved[part[j]] = s.get('boards');
+        if (!s.exists || !s.get('boards')) return;
+        const account = userAtCapture.get(part[j]);
+        saved[part[j]] = Object.fromEntries(Object.entries(s.get('boards')).map(([p, copy]) => [
+          p, !copy.accountCreated && account && archive.copyBelongs(copy, s, account)
+            ? { ...copy, accountCreated: stamp(account.createTime) } : copy,
+        ]));
       });
     }
     await step('saved');
@@ -372,7 +388,7 @@ async function readEverything(opts, t0, attempt, read) {
     // Hidden athletes can own the only remaining copy of an entire board.
     for (const boards of Object.values(saved)) {
       for (const p of Object.keys(boards)) {
-        if (isMonthPeriod(p) && p < openFrom && !months[p]) months[p] = await readMonth(tx, p, seen);
+        if (isMonthPeriod(p) && p < openFrom && !months[p]) months[p] = await readMonth(tx, p, seen, userAtCapture);
       }
     }
     const preceding = previousMonthKey(openFrom);
@@ -421,7 +437,8 @@ function expectedMonth(baseline, periodKey, choices, listedNow, accounts) {
   const month = baseline.months[periodKey];
   // Only someone whose account exists now, and who is shown, is kept. A
   // deleted account never comes back, whatever the copy holds (CR05.b).
-  const shown = (uid) => choices[uid] === Choice.SHOWN && !!baseline.accounts[uid] &&
+  const obsolete = new Set(month.obsolete || []);
+  const shown = (uid) => !obsolete.has(uid) && choices[uid] === Choice.SHOWN && !!baseline.accounts[uid] &&
     baseline.accounts[uid] === accounts[uid];
   // An orphan still on the month is left as it is, undecided. [listedNow]
   // is who the month lists now (all of the copy's, when not given).

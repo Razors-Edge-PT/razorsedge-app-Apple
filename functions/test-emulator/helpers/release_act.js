@@ -68,6 +68,15 @@ async function pauseAt(dir, name) {
 }
 
 const actions = {
+  // Standard-transition fixtures exercise an actually finalised predecessor.
+  // The two historical reads use a real emulator server time near "now".
+  async closeFixture(period) {
+    const closer = load('leaderboard/closer');
+    const t = (await db.collection('leaderboardActivation').limit(1).get()).readTime.toMillis();
+    closer.timing.endOf = () => t;
+    closer.timing.closeOf = () => t;
+    return closer.advance(period);
+  },
   async repair(file, month, orphans) {
     const archives = load('leaderboard/archive_baseline');
     try {

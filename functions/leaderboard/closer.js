@@ -150,6 +150,10 @@ async function start(periodKey) {
     const scoring = await guard.readScoring(tx);
     const snap = await tx.get(docRef(periodKey));
     if (scoring.role !== guard.Role.ACTIVE) return { refused: guard.whyNotScoring(scoring) };
+    const legacy = require('./observed_legacy');
+    if (periodKey <= legacy.LAST && (await tx.get(legacy.receiptRef())).exists) {
+      return { refused: 'the bound observed legacy month has no retrospective capture' };
+    }
     if (snap.exists) return owns(scoring, snap.data()) ? snap.data() : { refused: 'another generation owns this capture' };
     const endAt = timing.endOf(periodKey);
     const late = timing.now() >= endAt + READ_WINDOW_MS - SAFETY_MS;
@@ -562,6 +566,10 @@ async function finalise(periodKey, options) {
     // A dry run only reads: any release with a positive history may compare.
     if (scoring.role !== guard.Role.ACTIVE && !(dryRun && scoring.history.positive)) {
       return { refused: guard.whyNotScoring(scoring) || 'this release is not active' };
+    }
+    const legacy = require('./observed_legacy');
+    if (periodKey <= legacy.LAST && (await tx.get(legacy.receiptRef())).exists) {
+      return { refused: 'observed legacy standings may only be repaired against the original reference' };
     }
     const doc = dataOf(await tx.get(docRef(periodKey)));
     if (!doc) return { refused: `${periodKey} has no closing capture` };

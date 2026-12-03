@@ -76,8 +76,19 @@ async function reset() {
   await activateScoring();
 }
 
+/** Give an ordinary December activation its real P records-final predecessor.
+ * Tests of the observed exception construct their own context separately. */
+async function prepareStandardApproval() {
+  if (guard.currentMonthKey() !== '2026-12') return;
+  if ((await guard.authorityRef().get()).get('generation') !== 0) return;
+  if ((await db().doc('leaderboardClosing/2026-11').get()).exists) return;
+  const { runAs } = require('./releases');
+  assert.equal(runAs('P', 'closeFixture', '2026-11').status, 'final');
+}
+
 /** Approves the proposed boards, as the first --apply does. */
 async function approveAll(options) {
+  if (!options) await prepareStandardApproval();
   return cutover.approve(cutover.proposedPeriods(await cutover.inventory(options)), options);
 }
 
@@ -319,7 +330,7 @@ module.exports = {
   captureLegacyCopy,
   BENCH, SQUAT, CHIN, OLD, OLDER, CLOSED, LIVE, NEXT, LATER, NEW, PROJECT,
   admin, db, showcase, lb, ageFs, medalsFs, cutover, guard, nextPeriodKey,
-  reset, approveAll, retrying, workout, log, weighIn, athlete, scoreClosed, setVisible,
+  reset, approveAll, prepareStandardApproval, retrying, workout, log, weighIn, athlete, scoreClosed, setVisible,
   modelledCommitMs, recordSave,
   entriesOf, formulasOn, pointerOf, total, dayTotal, makeOld,
   dump, completedMonth, publicMonth, awards, runScript,

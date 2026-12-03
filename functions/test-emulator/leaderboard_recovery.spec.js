@@ -96,6 +96,7 @@ for (const stage of ['before any switch', 'part-way through the switch', 'after 
       await log('bea', `${LIVE}-03`, workout([BENCH, 100, 5]));
     }
 
+    await require('./helpers/world').prepareStandardApproval();
     // ── The recovery: the guarded release of the previous curve ──
     const inventory = recover('cutover_leaderboard_formula.js', '--inventory');
     assert.match(inventory, /State: not-started/, 'its own formula is not approved yet');

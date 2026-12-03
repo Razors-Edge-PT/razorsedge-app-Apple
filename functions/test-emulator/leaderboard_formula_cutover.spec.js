@@ -720,6 +720,7 @@ test('only the proposed boards can be approved, and never a completed month', as
   await reset();
   await athlete('amy', 100);
   await makeOld([LIVE, 'all_time', CLOSED]);
+  await world.prepareStandardApproval();
   const before = await dump();
   const right = [LIVE, NEXT, 'all_time'];
   assert.deepEqual(cutover.proposedPeriods(await cutover.inventory()), right);
@@ -970,6 +971,7 @@ test('the script: inventory, dry run, blocked, approval, apply and verify, with 
   assert.deepEqual(await dump(), before);
   assert.equal((await guard.activationRef().get()).exists, false);
 
+  await world.prepareStandardApproval();
   const applied = run('--apply', '--periods', list);
   assert.equal(applied.code, 0, applied.out);
   assert.match(applied.out, /APPROVED/);

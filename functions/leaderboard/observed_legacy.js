@@ -56,14 +56,15 @@ async function checkBound(tx, copy, hash) {
 }
 
 async function bind(copy, hash) {
+  validateIdentity(copy.observation, admin.app().options.projectId);
   const wanted = receipt(copy, hash);
   return admin.firestore().runTransaction(async (tx) => {
-    await initialContext(tx, copy.observation, guard.clock.now());
     const ref = receiptRef();
     if ((await tx.get(ref)).exists) {
       await checkBound(tx, copy, hash);
       return false;
     }
+    await initialContext(tx, copy.observation, guard.clock.now());
     tx.create(ref, wanted);
     return true;
   });

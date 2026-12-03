@@ -206,3 +206,22 @@ test('T5.2: once final from its records, a 1.7.61 backdate is DIFFERENT and repa
   const now = await baselines.capture({ nowMs: LATER });
   assert.deepEqual([now.latestClosed, now.latestClass], [M, 'final-records']);
 });
+
+test('AV4: an award-only holder and a status-only unresolved preceding month survive enumeration', async () => {
+  await reset();
+  at(nz('2031-03-10T10:00:00'));
+  const awards = db().doc('leaderboardMedals/2030-10');
+  const user = db().doc('users/medalOnly');
+  await user.set({ leaderboardVisible: true });
+  await awards.set({ formulaVersion: MINE, categories: { horizontalPress: [{ uid: 'medalOnly' }] } });
+  await closer.docRef('2031-02').set({ status: 'unprovable' });
+  const copy = await baselines.capture();
+  assert.deepEqual([copy.latestClosed, copy.latestClass], ['2031-02', 'provisional']);
+  assert.ok(copy.months['2030-10'].medals);
+  assert.ok(copy.accounts.medalOnly);
+  await user.update({ leaderboardVisible: false });
+  const row = (await baselines.compare(copy)).find(r => r.periodKey === '2030-10');
+  assert.deepEqual(row.removed, ['medalOnly']);
+  assert.equal(row.unsure, true);
+  await assert.rejects(() => baselines.restoreMonth(copy, '2030-10'), /decide the medals/);
+});
