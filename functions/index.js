@@ -871,6 +871,10 @@ exports.leaderboardReconcileDaily = leaderboard.leaderboardReconcileDaily;
 // write refreshes its board's public snapshot leaderboardMedals/{periodKey}
 // when it can change the podium. See leaderboard/medals_firestore.js.
 exports.leaderboardMedalsOnEntryWrite = require('./leaderboard/medals_firestore').leaderboardMedalsOnEntryWrite;
+// The closer: every five minutes on the 1st (New Zealand time) it captures the
+// month that has just ended as it was committed before midnight (visibility)
+// and before noon (training), then finalises it once. See leaderboard/closer.js.
+exports.leaderboardMonthCloser = require('./leaderboard/closer').leaderboardMonthCloser;
 
 // Optional age-adjusted leaderboard view, the raw-board silver set and the
 // public website feed (goodliftapp.com/leaderboard). Derived, server-written:

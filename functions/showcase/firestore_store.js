@@ -97,7 +97,7 @@ async function dateKeyedWorkouts(reader, uid, fromDateKey, limit) {
     const snap = await reader.query(q);
     for (const d of snap.docs) {
       if (!DATE_KEY_RE.test(d.id)) continue;
-      // [dateKey, data, the commit time of this version] (closing.js)
+      // [dateKey, data, the commit time of this version]
       out.push([d.id, d.data(), require('../leaderboard/board_formula').clock.commitMs(d.updateTime)]);
       if (out.length >= limit) return out;
     }
@@ -255,10 +255,6 @@ function bufferedStore(uid, reader, layout) {
   const pending = new Map(); // ref path -> { ref, data, op }
   // dayDocId -> contribution, or null for a queued delete.
   const dayOverlay = new Map();
-  // For the closing window (leaderboard/closing.js): the dates whose day
-  // contributions this store changes, and the workouts it listed.
-  const touched = new Set();
-  const listed = new Map();
   let snapshotCache;
   let snapshotLoaded = false;
   let stateCache;
@@ -382,19 +378,13 @@ function bufferedStore(uid, reader, layout) {
       return limit ? out.slice(0, limit) : out;
     },
     async setDay(slot, dateKey, day) {
-      touched.add(dateKey);
       dayOverlay.set(L.dayDocId(slot, dateKey), day);
       queueSet(L.daysCol(uid).doc(L.dayDocId(slot, dateKey)), day, {});
     },
     async deleteDay(slot, dateKey) {
-      touched.add(dateKey);
       dayOverlay.set(L.dayDocId(slot, dateKey), null);
       queueDelete(L.daysCol(uid).doc(L.dayDocId(slot, dateKey)));
     },
-    /** The dates whose day contributions this store has changed. */
-    touchedDates: () => [...touched].sort(),
-    /** { data, savedMs } of a workout this store listed, or undefined. */
-    listedWorkout: (dateKey) => listed.get(dateKey),
     // The raw users/{uid}.sex value (V2 scoring input; never published).
     async getScoringSex() {
       const snap = await reader.get(userRef(uid));
@@ -411,9 +401,7 @@ function bufferedStore(uid, reader, layout) {
      * order, as [[dateKey, data]]. The rebuild job's page source.
      */
     async listWorkoutsFrom(fromDateKey, limit) {
-      const rows = await dateKeyedWorkouts(reader, uid, fromDateKey, limit);
-      for (const [dateKey, data, savedMs] of rows) listed.set(dateKey, { data, savedMs });
-      return rows;
+      return dateKeyedWorkouts(reader, uid, fromDateKey, limit);
     },
     // ── Rebuild job (profileRebuildJobs/{uid}; see rebuild_job.js) ──
     async getRebuildJob() {
@@ -569,10 +557,23 @@ function assertMayWritePrivate(reader) {
   return require('../leaderboard/board_formula').assertMayWritePrivate(reader);
 }
 
-/** Step 1 above, when [failure] says this release has been replaced. */
+/**
+ * Step 1 above, when [failure] says this release has been replaced. The
+ * restart is a job mutation, so it proves the role again in its own
+ * transaction (CR01.a): only a release that is still superseded under a
+ * positive history hands over. If the history has meanwhile become
+ * indeterminate, or this release is no longer superseded, the job is left
+ * exactly as it is and this throws, so the event is retried.
+ */
 async function handOverIfSuperseded(uid, failure) {
   if (!failure || !failure.superseded) return;
   await db().runTransaction(async (tx) => {
+    const reader = transactionReader(tx);
+    const scoring = await guard().readScoring(reader);
+    if (scoring.role !== guard().Role.SUPERSEDED) {
+      throw Object.assign(new Error(`no hand-over: ${guard().whyNotScoring(scoring) || 'this release scores'}`),
+        { indeterminate: scoring.role === guard().Role.UNKNOWN });
+    }
     const store = transactionalStoreV2(uid, tx);
     await store.restartRebuild('superseded');
     await store.flush();
@@ -601,78 +602,32 @@ async function storedWorkout(reader, uid, dateKey) {
 function guard() {
   return require('../leaderboard/board_formula');
 }
-function closing() {
-  return require('../leaderboard/closing');
-}
-
-/**
- * What a workout event tells the closing window (leaderboard/closing.js): its
- * own commit time, and the versions before and after it with theirs. Null
- * for a call that is not an event.
- */
-function workoutEventInfo(event) {
-  if (!event || !event.data) return null;
-  const side = (snap) => (snap && snap.exists
-    ? { data: snap.data(), savedMs: snap.updateTime ? guard().clock.commitMs(snap.updateTime) : null }
-    : null);
-  return {
-    timeMs: closing().eventMs(event),
-    before: side(event.data.before),
-    after: side(event.data.after),
-  };
-}
 
 /**
  * V2 counterpart of applyWorkoutDayTransactionally (its own transaction).
  * [_delivered] is the event's copy. It is never scored: the current workout
- * is (currentWorkout). [event], when there is one, is the trigger's event:
- * after a month's deadline it tells the closing window which version was the
- * last one saved before it (leaderboard/closing.js).
+ * is (currentWorkout). A closed month is never changed by this: its closer
+ * reads the workouts as they were at its deadline (leaderboard/closer.js).
  */
-async function applyWorkoutDayV2Transactionally(uid, dateKey, _delivered, event) {
+async function applyWorkoutDayV2Transactionally(uid, dateKey, _delivered) {
   return db().runTransaction(async (tx) => {
     const reader = transactionReader(tx);
-    // The time is read again by every attempt (CR02.b).
-    const nowMs = guard().clock.now();
-    const scoring = await assertMayWritePrivate(reader);
+    await assertMayWritePrivate(reader);
     const stored = await storedWorkout(reader, uid, dateKey);
-    // Reads the state this change is about to replace, before it is applied.
-    const closingWindow = closing().closingHandler(reader, uid, scoring, nowMs);
-    await closingWindow.workoutChange(dateKey, stored, workoutEventInfo(event));
     const store = transactionalStoreV2(uid, tx);
     const result = await applyWorkoutDayV2(store, dateKey, stored ? stored.data : null,
       { sourceMs: stored ? stored.savedMs : null });
-    const record = closingWindow.commit();
-    if (record) tx.set(record.ref, record.data, record.options);
     await store.flush();
     return result;
   });
 }
 
-/**
- * Runs store_v2.refreshV2 for one athlete inside a transaction.
- * options.closingInput, from a weigh-in or sex trigger, is
- *   { kind, timeMs, affects(periodKey), pre }
- * and tells a month's closing window about a change saved after its
- * deadline, before that change is applied (leaderboard/closing.js).
- */
+/** Runs store_v2.refreshV2 for one athlete inside a transaction. */
 async function refreshV2Transactionally(uid, options) {
-  const opts = options || {};
   return db().runTransaction(async (tx) => {
-    const reader = transactionReader(tx);
-    const nowMs = guard().clock.now();
-    const scoring = await assertMayWritePrivate(reader);
-    const closingWindow = closing().closingHandler(reader, uid, scoring, nowMs);
-    const input = opts.closingInput || (opts.sex
-      ? { kind: 'sex', timeMs: null }
-      : { kind: 'weigh-in', timeMs: null, affects: (p) => !opts.sinceDateKey || opts.sinceDateKey <= `${p}-31` });
-    await closingWindow.inputChange(input.kind, input, input.affects || null);
+    await assertMayWritePrivate(transactionReader(tx));
     const store = transactionalStoreV2(uid, tx);
-    const refreshOptions = Object.assign({}, opts);
-    delete refreshOptions.closingInput;
-    const result = await refreshV2(store, refreshOptions);
-    const record = closingWindow.commit();
-    if (record) tx.set(record.ref, record.data, record.options);
+    const result = await refreshV2(store, Object.assign({}, options));
     await store.flush();
     return result;
   });
@@ -765,7 +720,7 @@ const showcaseOnWorkoutWrite = onDocumentWritten(
     // succeeded.
     let v2Result = null;
     try {
-      v2Result = await applyWorkoutDayV2Transactionally(uid, workoutId, after, event);
+      v2Result = await applyWorkoutDayV2Transactionally(uid, workoutId, after);
       if (v2Result.changed) {
         logger.info('showcase V2 updated', {
           uid,
@@ -825,27 +780,6 @@ async function refreshBodyweightTransactionally(uid, options) {
   });
 }
 
-/**
- * What a weigh-in event tells the closing window (leaderboard/closing.js): its
- * time, the dates it can change, and the weigh-in as it was before it.
- */
-function weighInClosingInput(event, range) {
-  const before = event.data && event.data.before;
-  const r = range || {};
-  return {
-    kind: 'weigh-in',
-    timeMs: closing().eventMs(event),
-    affects: (p) => (!r.sinceDateKey || r.sinceDateKey <= `${p}-31`) && (!r.untilDateKey || r.untilDateKey > `${p}-01`),
-    pre: {
-      weighIn: {
-        id: event.params.weightId,
-        before: before && before.exists ? weightEntryOf(before) : null,
-        beforeSavedMs: before && before.exists && before.updateTime ? guard().clock.commitMs(before.updateTime) : null,
-      },
-    },
-  };
-}
-
 const showcaseOnWeightWrite = onDocumentWritten(
   { document: 'users/{uid}/weights/{weightId}', retry: true },
   async (event) => {
@@ -880,9 +814,7 @@ const showcaseOnWeightWrite = onDocumentWritten(
     // each day in its range — not only the bodyweight-loaded ones.
     let v2Weigh = null;
     try {
-      v2Weigh = await refreshV2Transactionally(uid, Object.assign({ bodyweight: true }, range, {
-        closingInput: weighInClosingInput(event, range),
-      }));
+      v2Weigh = await refreshV2Transactionally(uid, Object.assign({ bodyweight: true }, range));
       if (v2Weigh.changed) {
         logger.info('showcase V2 bodyweight refreshed', { uid, slots: v2Weigh.slots });
       }
@@ -941,10 +873,7 @@ const showcaseOnSexChange = onDocumentUpdated(
       try {
         // Every record and every leaderboard day is scored with the coefficient
         // for this sex: one bounded rebuild job (fold + leaderboard) does both.
-        const result = await refreshV2Transactionally(uid, {
-          sex: true,
-          closingInput: { kind: 'sex', timeMs: closing().eventMs(event), pre: { sex: before.sex === undefined ? null : before.sex } },
-        });
+        const result = await refreshV2Transactionally(uid, { sex: true });
         logger.info('showcase re-score requested for sex change', { uid, reason: result.reason });
       } catch (err) {
         logger.error('showcaseOnSexChange failed', { uid, error: err });
@@ -954,13 +883,10 @@ const showcaseOnSexChange = onDocumentUpdated(
     }
     if (dobChanged) {
       try {
-        // After a month's deadline, its eligible state keeps the birth date
-        // it closed with (leaderboard/closing.js).
-        await closing().noteInputChange(uid, 'birth date', {
-          timeMs: closing().eventMs(event), pre: { dob: before.dob === undefined ? null : before.dob },
-        });
         // The birth date itself is never copied: only derived age entries
-        // and the silver set of the two live boards are recomputed.
+        // and the silver set of the boards that are not closed are
+        // recomputed. A closed month keeps the birth date it closed with
+        // (leaderboard/closer.js).
         await require('../leaderboard/age_firestore').refreshAthleteAge(uid, 'dob-change');
       } catch (err) {
         logger.error('showcaseOnSexChange age refresh failed', { uid, error: err });
@@ -1088,10 +1014,9 @@ function rebuildIo(uid) {
     async unit(expect, fn) {
       return db().runTransaction(async (tx) => {
         const reader = transactionReader(tx);
-        const nowMs = guard().clock.now();
         // The job is left exactly as it is, for the current release, and when
         // there is no positive authority.
-        const scoring = await assertMayWritePrivate(reader);
+        await assertMayWritePrivate(reader);
         const snap = await tx.get(jobRef(uid));
         const job = snap.exists ? snap.data() : null;
         if (!isJobActive(job) || job.generation !== expect.generation || job.step !== expect.step) {
@@ -1101,20 +1026,11 @@ function rebuildIo(uid) {
         const lb = lbFs.leaderboardStore(uid, reader);
         const patch = await fn({ v2, lb, job });
         if (!patch) return false;
-        // A step that changes a closed month's days does what a trigger would
-        // (leaderboard/closing.js). Every read happens before any write.
-        const closingWindow = closing().closingHandler(reader, uid, scoring, nowMs);
-        for (const d of v2.touchedDates()) {
-          const row = v2.listedWorkout(d);
-          await closingWindow.workoutChange(d, row === undefined ? await storedWorkout(reader, uid, d) : row, null);
-        }
-        const record = closingWindow.commit();
         tx.set(jobRef(uid), Object.assign({}, job, patch, {
           step: job.step + 1,
           status: patch.status || JobStatus.RUNNING,
           updatedAtMs: Date.now(),
         }));
-        if (record) tx.set(record.ref, record.data, record.options);
         await v2.flush();
         await lb.flush();
         return true;
@@ -1239,6 +1155,7 @@ async function readPublishedSnapshot(uid) {
 }
 
 module.exports = {
+  bodyweightQuery,
   showcaseOnWorkoutWrite,
   showcaseOnWeightWrite,
   showcaseOnSexChange,

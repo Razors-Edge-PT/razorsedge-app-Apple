@@ -58,10 +58,10 @@ const {
   isLeaderboardEligibleUid,
   isLeaderboardVisible,
   LEADERBOARD_VISIBLE_FIELD,
+  shownNow,
 } = require('./eligibility');
 const {
-  BOARD_FORMULA_FIELD, BoardState, Phase, assertMayWritePrivate, boardRef, boardStateOf, clock,
-  closingWindowMonth, phaseOf, settlingMonth,
+  BOARD_FORMULA_FIELD, Phase, assertMayWritePrivate, boardRef, clock, phaseOf, readScoring, settlingMonth,
 } = require('./board_formula');
 const { canonicalJson } = require('../showcase/store');
 const { localDateKey } = require('../coach/coverage');
@@ -185,20 +185,24 @@ function keepHeldAgeResult(raw, prev, result) {
 }
 
 /**
- * The private birth date of [uid] and their leaderboard choice (field mask:
- * nothing else is read).
+ * The private birth date of [uid] and whether they may be shown now (field
+ * mask: nothing else is read). A missing account is never shown (CR05.b).
  */
 async function readAgeInputs(reader, uid) {
   const [snap] = await reader.getAll(db().collection('users').doc(uid), { fieldMask: ['dob', LEADERBOARD_VISIBLE_FIELD] });
   const data = snap && snap.exists ? snap.data() : null;
-  return { dob: data ? data.dob : undefined, visible: isLeaderboardVisible(data) };
+  return { dob: data ? data.dob : undefined, visible: shownNow(uid, snap) };
 }
 
 /**
  * Recomputes ONE athlete's age entry and silver flag on ONE board, in a
  * transaction (it reads the CURRENT raw entry, so duplicate, retried or
- * out-of-order deliveries converge). No-op when nothing changed. On a closed
- * month it can only remove someone who is no longer listed.
+ * out-of-order deliveries converge). No-op when nothing changed.
+ *
+ * A closed month is only ever finalised by its closer (closer.js): here it can
+ * only lose someone who may no longer be shown. Removing an age entry for any
+ * other reason (its raw entry has gone) follows a change of score, so it
+ * needs a positive authority, like every score change (Q3).
  * Returns 'set' | 'unchanged' | 'deleted' | 'skipped'.
  */
 async function recomputeAthleteBoard(uid, periodKey, nowMs) {
@@ -210,36 +214,32 @@ async function recomputeAthleteBoard(uid, periodKey, nowMs) {
     const raw = rawSnap.exists ? rawSnap.data() : null;
     const prev = ageSnap.exists ? ageSnap.data() : null;
     const board = ageBoardRef(periodKey);
-    let { dob, visible } = await readAgeInputs(reader, uid);
-    let eligibleDays = null;
-    if (!!raw && visible && isLeaderboardEligibleUid(uid) && phaseOf(periodKey, nowMs) === Phase.CLOSED) {
-      // A closed month changes only in its closing window, and only from the
-      // athlete's eligible state, birth date included (closing.js).
-      const closing = require('./closing');
-      const r = closing.txReader(tx);
-      if (closingWindowMonth(nowMs) !== periodKey) return 'skipped';
-      if ((await boardStateOf(periodKey, r, nowMs, { eligible: true })).state !== BoardState.OPEN) return 'skipped';
-      const eligible = await closing.eligibleState(r, uid, periodKey);
-      if (closing.whyNotUsable(eligible.record)) return 'skipped';
-      ({ visible } = eligible);
-      dob = eligible.dob;
-      eligibleDays = eligible.days;
-    }
+    const { dob, visible } = await readAgeInputs(reader, uid);
+    const closed = phaseOf(periodKey, nowMs) === Phase.CLOSED;
     const listed = !!raw && visible && isLeaderboardEligibleUid(uid);
     if (!listed || !Number.isSafeInteger(raw.totalPointsUnits) || raw.totalPointsUnits <= 0) {
-      if (prev) tx.delete(ageEntryRef(periodKey, uid));
-      if (prev && prev.silverEligible) {
+      if (!prev) return 'unchanged';
+      // Privacy needs no authority. Anything else does, and a closed month
+      // never changes for it.
+      if (visible) {
+        if (closed) return 'skipped';
+        const scoring = await readScoring(tx);
+        if (!scoring.history.positive) return 'skipped';
+      }
+      tx.delete(ageEntryRef(periodKey, uid));
+      if (prev.silverEligible) {
         tx.set(board, { silverUids: admin.firestore.FieldValue.arrayRemove(uid) }, { merge: true });
       }
-      return prev ? 'deleted' : 'unchanged';
+      return 'deleted';
     }
+    if (closed) return 'skipped';
     // Throwing makes the trigger retry until the current release handles it.
     await assertMayWritePrivate(tx);
     let result;
     if (periodKey === ALL_TIME_PERIOD) {
       result = age.adjustAllTime(raw, dob, asOf);
     } else {
-      const days = eligibleDays || (await tx.get(db().collection('users').doc(uid).collection('rePointDays')
+      const days = (await tx.get(db().collection('users').doc(uid).collection('rePointDays')
         .where('periodKey', '==', periodKey))).docs.map((d) => d.data());
       result = keepHeldAgeResult(
         raw,

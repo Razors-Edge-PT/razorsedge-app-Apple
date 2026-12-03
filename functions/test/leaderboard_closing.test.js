@@ -1,108 +1,190 @@
 'use strict';
 
-// The pure rules of closing a month by when its changes were saved
-// (leaderboard/closing.js, CR02.a). Firestore is covered by
-// test-emulator/leaderboard_closing.spec.js.
+// The pure parts of closing a month from the database as it was committed
+// before its deadlines (leaderboard/closing.js, leaderboard/closer.js).
+// Every expected value is written out by hand from the owner's rules: noon
+// (C) for training, midnight (E) for visibility, privacy now. The emulator
+// specs (test-emulator/leaderboard_closer.spec.js) run the real capture.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const closing = require('../leaderboard/closing');
-const { scoreDay } = require('../leaderboard/reducer');
-const { summarizeWorkoutDayV2 } = require('../showcase/reducer_v2');
-const { scoringSexOf } = require('../showcase/re_points');
+if (!require('firebase-admin').apps.length) {
+  require('firebase-admin').initializeApp({ projectId: 'closing-unit-test' });
+}
+const admin = require('firebase-admin');
 
-const BENCH = 'AmfUWbF1DH3I7qPAdh5k';
-const SQUAT = 'heeBViVINHO6tUScSd6y';
-const workout = (...rows) => ({
-  exercises: rows.map(([exerciseId, weight, reps]) => ({ exerciseId, name: 'x', sets: [{ weight, reps }] })),
-});
-const BW = { weightKg: 90, dateKey: '2026-12-01' };
-const record = () => closing.newRecord({
-  periodKey: '2026-12', closesAtMs: 1000, generation: 1, createdAtMs: 2000, sex: 'M',
-});
-const day = (kg, d = '2026-12-05') => closing.scoreVersion(d, workout([BENCH, kg, 5]), BW, 'M');
+const closing = require('../leaderboard/closing');
+const closer = require('../leaderboard/closer');
+const guard = require('../leaderboard/board_formula');
+const { LEADERBOARD_FORMULA_VERSION: MINE } = require('../leaderboard/reducer');
+
+const M = '2026-12';
 
 test('a month has every one of its dates, and only them', () => {
   assert.equal(closing.datesOf('2026-12').length, 31);
   assert.equal(closing.datesOf('2028-02').length, 29);
   assert.equal(closing.datesOf('2027-02')[27], '2027-02-28');
-  const r = record();
-  assert.equal(closing.placeEvidence(r, '2027-01-01', { day: day(100), versionMs: 5, final: true }), false,
-    'a date in another month is never placed');
-  assert.deepEqual(r.days, {});
+  assert.equal(closing.datesOf('2026-11')[0], '2026-11-01');
 });
 
-test('a version is scored exactly as the live pipeline scores it', () => {
-  for (const sexRaw of ['M', 'F', null]) {
-    for (const data of [workout([BENCH, 100, 5]), workout([BENCH, 100, 5], [SQUAT, 140, 3]), workout()]) {
-      const sex = scoringSexOf(sexRaw);
-      const pipeline = scoreDay('2026-12-05',
-        Object.values(summarizeWorkoutDayV2('2026-12-05', data, { bodyweight: BW, sex })), BW, sex);
-      assert.deepEqual(closing.scoreVersion('2026-12-05', data, BW, sexRaw), pipeline);
-    }
-  }
-  assert.equal(closing.scoreVersion('2026-12-05', null, BW, 'M'), null, 'a deleted workout scores nothing');
+test('the read time is one microsecond before the deadline, never rounded', () => {
+  // C(2026-12) is 12:00 on 1 January 2027 in New Zealand: 23:00 UTC on 31 December.
+  const c = guard.closingTimeOf('2026-12');
+  assert.equal(new Date(c).toISOString(), '2026-12-31T23:00:00.000Z');
+  const t = closing.justBefore(c);
+  assert.equal(t.seconds, Date.UTC(2026, 11, 31, 23) / 1000 - 1);
+  assert.equal(t.nanoseconds, 999999000);
+  // E(2026-12) is midnight that morning: 11:00 UTC on 31 December.
+  assert.equal(new Date(guard.endTimeOf('2026-12')).toISOString(), '2026-12-31T11:00:00.000Z');
+  // Daylight saving ends on 1 April 2029: noon is then 00:00 UTC.
+  assert.equal(new Date(guard.closingTimeOf('2029-03')).toISOString(), '2029-04-01T00:00:00.000Z');
+  assert.equal(new Date(guard.endTimeOf('2029-03')).toISOString(), '2029-03-31T11:00:00.000Z');
+  // A time that is not a whole second keeps its microseconds.
+  const odd = closing.justBefore(Date.UTC(2027, 0, 1, 0, 0, 0, 250));
+  assert.equal(odd.nanoseconds, 249999000);
+  assert.equal(closing.stamp(t), `${t.seconds}.999999000`);
+  assert.equal(closing.isBefore(t, admin.firestore.Timestamp.fromMillis(c)), true);
+  assert.equal(closing.isBefore(admin.firestore.Timestamp.fromMillis(c), t), false);
 });
 
-test('newer evidence replaces older, and a final version is never replaced', () => {
-  const r = record();
-  const d = '2026-12-05';
-  assert.equal(closing.placeEvidence(r, d, { day: day(80), versionMs: 100, final: false, source: 'processed' }), true);
-  // Older evidence (a delayed duplicate) changes nothing.
-  assert.equal(closing.placeEvidence(r, d, { day: day(60), versionMs: 50, final: false }), false);
-  assert.equal(r.days[d].day.totalPointsUnits, day(80).totalPointsUnits);
-  // A newer pre-close save, delivered late, replaces it.
-  assert.equal(closing.placeEvidence(r, d, { day: day(120), versionMs: 900, final: false }), true);
-  // Final evidence wins over anything that is not final, even an older time.
-  assert.equal(closing.placeEvidence(r, d, { day: day(110), versionMs: 800, final: true }), true);
-  assert.equal(r.days[d].final, true);
-  // After that, nothing replaces it: not a newer non-final, not a deletion.
-  assert.equal(closing.placeEvidence(r, d, { day: day(130), versionMs: 950, final: false }), false);
-  assert.equal(closing.placeEvidence(r, d, { day: null, versionMs: 990, final: false }), false);
-  // The same final version again is not a conflict.
-  assert.equal(closing.placeEvidence(r, d, { day: day(110), versionMs: 800, final: true }), false);
-  assert.deepEqual(r.unresolved, []);
-  // Two different "last versions before the deadline" cannot both be true.
-  assert.equal(closing.placeEvidence(r, d, { day: day(115), versionMs: 801, final: true }), true);
-  assert.equal(r.unresolved.length, 1);
-  assert.match(closing.whyNotUsable(r), /could not be placed/);
+const ts = (iso) => admin.firestore.Timestamp.fromMillis(Date.parse(iso));
+/** A bench press workout, in the stored shape (the catalogue's bench id). */
+const bench = (kg, reps) => ({
+  exercises: [{ exerciseId: 'AmfUWbF1DH3I7qPAdh5k', name: 'x', sets: [{ weight: kg, reps }] }],
+});
+const input = (extra) => Object.assign({
+  uid: 'amy',
+  periodKey: M,
+  formulaVersion: MINE,
+  generation: 1,
+  readTime: closing.justBefore(guard.closingTimeOf(M)),
+  user: { sex: 'Female', dob: '1990-01-01', createTime: ts('2025-01-01T00:00:00Z') },
+  workouts: [
+    { id: '2026-12-03', data: bench(60, 5), updateTime: ts('2026-12-03T05:00:00Z') },
+    { id: '2026-12-31', data: {}, updateTime: ts('2026-12-31T22:59:00Z') },
+    { id: '2027-01-01', data: bench(200, 1), updateTime: ts('2026-12-31T22:00:00Z') },
+  ],
+  bodyweights: { '2026-12-03': { weightKg: 70, dateKey: '2026-12-01' } },
+  weighIns: [{ id: 'w1', updateTime: ts('2026-12-01T05:00:00Z') }],
+}, extra || {});
+
+test('a record holds the month\'s workouts as they were, every one, and nothing from another month', () => {
+  const r = closing.buildRecord(input());
+  assert.deepEqual(Object.keys(r.sources), ['2026-12-03', '2026-12-31'], 'an empty workout still counts as evidence');
+  assert.deepEqual(Object.keys(r.days), ['2026-12-03'], 'only a date that scored has a day score');
+  assert.equal(r.days['2026-12-03'].dateKey, '2026-12-03');
+  assert.equal(r.days['2026-12-03'].formulaVersion, MINE);
+  assert.equal(r.sex, 'Female');
+  assert.equal(r.dob, '1990-01-01');
+  assert.equal(r.accountCreated, closing.stamp(ts('2025-01-01T00:00:00Z')));
+  assert.deepEqual(r.weighIns, [`w1@${closing.stamp(ts('2026-12-01T05:00:00Z'))}`]);
+  assert.equal(r.schema, 2);
+  assert.ok(closing.recordIntact(r));
+  assert.equal(closing.buildRecord(input({ workouts: [] })), null, 'no workout, no record');
 });
 
-test('a late deletion removes a date only if it is newer than the version held', () => {
-  const r = record();
-  const d = '2026-12-07';
-  closing.placeEvidence(r, d, { day: day(100, d), versionMs: 300, final: false });
-  assert.equal(closing.placeEvidence(r, d, { day: null, versionMs: 200, final: false }), false);
-  assert.equal(closing.eligibleDays(r).length, 1);
-  assert.equal(closing.placeEvidence(r, d, { day: null, versionMs: 400, final: false }), true);
-  assert.deepEqual(closing.eligibleDays(r), []);
+test('a record\'s digest covers every input: any change is a different record', () => {
+  const base = closing.buildRecord(input());
+  const variants = [
+    input({ user: { sex: 'Male', dob: '1990-01-01', createTime: ts('2025-01-01T00:00:00Z') } }),
+    input({ user: { sex: 'Female', dob: '1950-01-01', createTime: ts('2025-01-01T00:00:00Z') } }),
+    input({ user: { sex: 'Female', dob: '1990-01-01', createTime: ts('2026-12-20T00:00:00Z') } }),
+    input({ generation: 2 }),
+    input({ weighIns: [{ id: 'w2', updateTime: ts('2026-12-01T05:00:00Z') }] }),
+    input({ workouts: input().workouts.map((w) => (w.id === '2026-12-31' ? { ...w, updateTime: ts('2026-12-31T22:59:30Z') } : w)) }),
+  ];
+  for (const v of variants) assert.notEqual(closing.buildRecord(v).digest, base.digest);
+  assert.equal(closing.buildRecord(input()).digest, base.digest, 'the same inputs always give the same record');
+  const tampered = Object.assign({}, base, { dob: '1950-01-01' });
+  assert.equal(closing.recordIntact(tampered), false);
 });
 
-test('the eligible days are those with points, in date order', () => {
-  const r = record();
-  closing.placeEvidence(r, '2026-12-09', { day: day(100, '2026-12-09'), versionMs: 1, final: true });
-  closing.placeEvidence(r, '2026-12-02', { day: day(90, '2026-12-02'), versionMs: 1, final: true });
-  closing.placeEvidence(r, '2026-12-04', { day: null, versionMs: 1, final: true });
-  assert.deepEqual(closing.eligibleDays(r).map((x) => x.dateKey), ['2026-12-02', '2026-12-09']);
+// ── Finalising (closer.planFinal) ───────────────────────────────────────────
+
+const day = (dateKey, units) => ({
+  formulaVersion: MINE,
+  dateKey,
+  periodKey: dateKey.slice(0, 7),
+  totalPointsUnits: units,
+  categories: { horizontalPress: { pointsUnits: units, exerciseId: 'barbell_bench_press', slot: 'bench', displayName: 'Bench' } },
+});
+const record = (uid, units, extra) => Object.assign({
+  schema: 2, periodKey: M, uid, formulaVersion: MINE, generation: 1, accountCreated: '100.000000000',
+  dob: '1990-01-01', sex: null,
+  days: Object.fromEntries(units.map((u, i) => [`2026-12-${String(i + 2).padStart(2, '0')}`, day(`2026-12-${String(i + 2).padStart(2, '0')}`, u)])),
+}, extra || {});
+const athlete = (uid, units, extra) => Object.assign({
+  uid,
+  record: units ? record(uid, units) : null,
+  account: { exists: true, visible: true, createdStamp: '100.000000000' },
+  hiddenAtE: false,
+  profile: { username: uid },
+  saved: null,
+}, extra || {});
+const plan = (athletes, entries) => closer.planFinal(M, {
+  athletes, entries: entries || new Map(), ages: new Map(), ageBoard: null, medals: null,
+  owner: { generation: 1, formulaVersion: MINE },
 });
 
-test('a date is pending until a final version arrives for a workout saved after the deadline', () => {
-  const r = record();
-  closing.placeEvidence(r, '2026-12-05', { day: day(80), versionMs: 10, final: false });
-  closing.placeEvidence(r, '2026-12-06', { day: day(80, '2026-12-06'), versionMs: 10, final: true });
-  assert.deepEqual(closing.pendingDates(r, ['2026-12-05', '2026-12-06']), ['2026-12-05']);
-  assert.deepEqual(closing.pendingDates(null, ['2026-12-05']), ['2026-12-05']);
+test('who takes part: an account that is the one at noon, shown now, and not hidden when the month ended', () => {
+  const p = plan([
+    athlete('amy', [300, 200]),
+    athlete('ben', [400], { hiddenAtE: true }),
+    athlete('cat', [500], { account: { exists: true, visible: false, createdStamp: '100.000000000' } }),
+    athlete('dan', [600], { account: { exists: false, visible: false, createdStamp: null } }),
+    athlete('eve', [700], { account: { exists: true, visible: true, createdStamp: '999.000000000' } }),
+    athlete('fay', null),
+    athlete('LWXGJ5SlIzM4OxEkOdTuv6d1c5b2', [900]),
+  ]);
+  assert.deepEqual([...p.next.keys()].sort(), ['amy']);
+  assert.equal(p.next.get('amy').totalPointsUnits, 500, '300 + 200');
+  assert.equal(p.next.get('amy').formulaVersion, MINE);
+  assert.equal(p.next.get('amy').tieBreakDateKey, '2026-12-03');
+  assert.deepEqual(p.none, {
+    'hidden-at-end': 1, hidden: 1, 'no-account': 2, 'no-record': 1, excluded: 1,
+  });
+  // Someone hidden now, who was shown at the end of the month, gets the final
+  // result back if they return. Nobody else has a copy made.
+  assert.deepEqual([...p.saved.keys()], ['cat']);
+  assert.equal(p.saved.get('cat').entry.totalPointsUnits, 500);
+  assert.equal(p.nextAge.get('amy').uid, 'amy');
+  assert.equal(p.nextAge.get('amy').ageModelVersion !== undefined, true);
 });
 
-test('a record on another formula, or with anything unresolved, is never used', () => {
-  assert.equal(closing.whyNotUsable(null), null);
-  const r = record();
-  assert.equal(closing.whyNotUsable(r), null);
-  assert.match(closing.whyNotUsable(Object.assign({}, r, { formulaVersion: 'lb9-agg9-re9-e1rm9' })),
-    /eligible state is on lb9-agg9-re9-e1rm9/);
-  closing.markUnresolved(r, 'a weigh-in change saved before the deadline arrived late');
-  assert.equal(closing.markUnresolved(r, 'a weigh-in change saved before the deadline arrived late'), false,
-    'recorded once');
-  assert.match(closing.whyNotUsable(r), /weigh-in/);
+test('finalising writes only what differs, removes who no longer takes part, and replaces stale copies', () => {
+  const stale = { uid: 'old', totalPointsUnits: 50, formulaVersion: MINE };
+  const first = plan([athlete('amy', [300])], new Map([['old', stale]]));
+  assert.deepEqual(first.changed, ['amy']);
+  assert.deepEqual(first.removed, ['old']);
+  const again = plan([athlete('amy', [300])], new Map([['amy', first.next.get('amy')]]));
+  assert.deepEqual(again.changed, []);
+  assert.deepEqual(again.removed, []);
+  // A copy kept for someone shown again, or for a month they never took part
+  // in, is removed. One that is still right is left alone.
+  const copies = plan([
+    athlete('amy', [300], { saved: { [M]: { entry: stale, age: null, silver: false } } }),
+    athlete('ben', [400], { hiddenAtE: true, account: { exists: true, visible: false, createdStamp: '100.000000000' },
+      saved: { [M]: { entry: stale, age: null, silver: false } } }),
+  ]);
+  assert.deepEqual(copies.saved.get('amy'), null);
+  assert.deepEqual(copies.saved.get('ben'), null);
+  assert.deepEqual(copies.savedChanged.sort(), ['amy', 'ben']);
+});
+
+test('the medals of a final month are worked out from its final entries, under the formula that scored them', () => {
+  const p = plan([athlete('amy', [300]), athlete('ben', [500]), athlete('cat', [100])]);
+  assert.equal(p.medals.formulaVersion, MINE);
+  assert.equal(p.medals.rePointsFormulaVersion, Number(/-re(\d+)-/.exec(MINE)[1]));
+  assert.deepEqual(p.medals.categories.horizontalPress.map((w) => w.uid), ['ben', 'amy', 'cat']);
+  assert.equal(closer.rePointsVersionOf('lb2-agg2-re5-e1rm2'), 5);
+});
+
+test('a capture is chained: a page that is missing, reordered or changed breaks it', () => {
+  const pages = [{ phase: 'close', n: 1, digests: { a: '1' } }, { phase: 'close', n: 2, digests: { b: '2' } }];
+  const chain = closer.chainOf(pages);
+  assert.notEqual(closer.chainOf(pages.slice(0, 1)), chain);
+  assert.notEqual(closer.chainOf([pages[1], pages[0]]), chain);
+  assert.notEqual(closer.chainOf([pages[0], { ...pages[1], digests: { b: '3' } }]), chain);
+  assert.equal(closer.chainOf(pages), chain);
 });

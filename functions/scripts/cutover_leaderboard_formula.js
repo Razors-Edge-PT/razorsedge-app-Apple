@@ -28,6 +28,11 @@
 //                guard release is deployed. A dry run unless --apply is given.
 //                It refuses if any approval exists or any board is marked:
 //                then the authority was lost, and must never be replaced.
+//   --restore-authority --expect <formula>@<generation>
+//                repairs a missing, damaged or rolled-back authority from the
+//                verified chain of approvals (CR01.a), only with the operator's
+//                separate approval of that exact result. A dry run unless
+//                --apply is given. It never bootstraps.
 //   --inventory  what every board holds, and how to recover from there
 //   --apply      check every board, save the approval, switch the boards,
 //                settle them, publish the website and app snapshots, verify
@@ -49,6 +54,7 @@ function usage() {
     'Leaderboard formula cut-over (read docs/e1rm/ROLLOUT.md first)',
     '',
     '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --bootstrap [--apply]',
+    '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --restore-authority --expect <formula>@<generation> [--apply]',
     '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --inventory',
     '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage            (dry run)',
     '  node scripts/cutover_leaderboard_formula.js --project goodlift-us-storage --apply --periods "<the list from the dry run>"',
@@ -69,6 +75,8 @@ function parseArgs(argv) {
     verify: false,
     inventory: false,
     bootstrap: false,
+    restore: false,
+    expect: null,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -85,13 +93,18 @@ function parseArgs(argv) {
     else if (arg === '--verify') out.verify = true;
     else if (arg === '--inventory') out.inventory = true;
     else if (arg === '--bootstrap') out.bootstrap = true;
+    else if (arg === '--restore-authority') out.restore = true;
+    else if (arg === '--expect') out.expect = value();
     else if (arg === '--help' || arg === '-h') out.help = true;
     else throw new Error(`Unknown option: ${arg}`);
   }
-  if ([out.apply && !out.bootstrap, out.verify, out.inventory, out.bootstrap].filter(Boolean).length > 1) {
-    throw new Error('Choose only one of --apply, --verify, --inventory and --bootstrap');
+  const once = out.bootstrap || out.restore;
+  if ([out.apply && !once, out.verify, out.inventory, out.bootstrap, out.restore].filter(Boolean).length > 1) {
+    throw new Error('Choose only one of --apply, --verify, --inventory, --bootstrap and --restore-authority');
   }
-  if (out.bootstrap && out.periods) throw new Error('--periods does not work with --bootstrap');
+  if (once && out.periods) throw new Error('--periods does not work with --bootstrap or --restore-authority');
+  if (out.restore && !out.expect) throw new Error('--restore-authority needs --expect <formula>@<generation>');
+  if (out.expect && !out.restore) throw new Error('--expect only works with --restore-authority');
   if (out.periods) {
     if (!out.apply) throw new Error('--periods only works with --apply');
     for (const p of out.periods) {
@@ -220,6 +233,23 @@ async function main(argv) {
     w(r.created ? 'CREATED the legacy authority, generation 0.'
       : 'READY. This was a dry run and changed nothing. Add --apply to create it.');
     return 0;
+  }
+
+  if (options.restore) {
+    w(`Scoring authority restore — mode: ${options.apply ? 'APPLY' : 'dry run'}`);
+    w(`Project: ${options.projectId}
+`);
+    try {
+      const r = await cutover.restoreAuthority({ apply: options.apply, expect: options.expect });
+      w(`Authority from the verified approvals: ${r.authority.formulaVersion}, generation ${r.authority.generation}`);
+      w(r.restored ? 'RESTORED. Run --inventory, and check every board before anything else.'
+        : 'READY. This was a dry run and changed nothing. Add --apply, with the owner approval.');
+      return 0;
+    } catch (err) {
+      if (!err.refused) throw err;
+      w(`REFUSED. Nothing was changed: ${err.message}`);
+      return 1;
+    }
   }
 
   // No fixed time: each step, and each transaction attempt in it, reads the

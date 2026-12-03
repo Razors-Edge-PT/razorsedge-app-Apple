@@ -82,10 +82,10 @@ const entryOf = (d) => Object.assign({ uid: d.id }, d.data());
  * but a month that closed with no awards never gains any.
  */
 async function medalFormulas(periodKey, tx, prev) {
-  // Medals are worked out only from entries. In a closed month's closing
-  // window its entries come only from eligible states (closing.js), so a
-  // board that is this release's follows them until the window ends.
-  const { state } = await boardStateOf(periodKey, tx, undefined, { eligible: true });
+  // Medals are worked out only from entries. A closed month's entries change
+  // only for privacy, or when its closer finalises them (closer.js), which
+  // writes its medals with them.
+  const { state } = await boardStateOf(periodKey, tx);
   if (state === BoardState.OPEN) {
     return { formulaVersion: LEADERBOARD_FORMULA_VERSION, rePointsFormulaVersion: RE_POINTS_FORMULA_VERSION };
   }

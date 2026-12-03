@@ -14,7 +14,7 @@ const {
   proposedPeriods, boardProblems, recoveryState,
 } = require('../leaderboard/cutover');
 const {
-  BASE_FORMULA, activationFrom, currentMonthKey, isBoardPeriod, markerFields, roleFrom,
+  BASE_FORMULA, activationFrom, currentMonthKey, isBoardPeriod, markerFields, roleFrom, verifyHistory,
 } = require('../leaderboard/board_formula');
 const { asOfKey, keepHeldAgeResult } = require('../leaderboard/age_firestore');
 const age = require('../leaderboard/age');
@@ -241,6 +241,7 @@ test('the board plan counts ranks and removals, and settles only when nothing is
 
 const approval = (extra) => ({
   ...AUTHORITY,
+  previousFormula: BASE_FORMULA,
   firstMonth: '2026-12',
   periods: ['2026-12', '2027-01', 'all_time'],
   approvedOn: '2026-12-05',
@@ -256,16 +257,20 @@ const onNew = {
 };
 const BASE = { generation: 0, formulaVersion: BASE_FORMULA };
 const inventory = (boards, saved) => {
-  const authority = saved ? AUTHORITY : BASE;
+  // A positive history: the bootstrapped generation 0, or this approval.
+  const docs = saved
+    ? [{ id: 'authority', data: { ...AUTHORITY, previousFormula: BASE_FORMULA } }, { id: NOW_ON, data: saved }]
+    : [{ id: 'authority', data: { ...BASE, bootstrap: true } }];
+  const history = verifyHistory(docs);
   return {
     current: '2026-12',
     settling: null,
     boards,
-    authority,
+    authority: history.authority,
     approval: saved || null,
     approvalExists: !!saved,
-    // A consistent authority: generation 0, or confirmed by its approval.
-    role: roleFrom(authority, saved || null, !!saved, true),
+    history,
+    role: roleFrom(history),
     closedSteps: {},
   };
 };
@@ -370,11 +375,18 @@ test('recovery depends on what the boards hold, and old functions are refused in
   const stray = recoveryState(inventory([board('2026-12', 'current', { entries: { [OLD]: 9, [NOW_ON]: 1 } })]));
   assert.equal(stray.state, 'unclear', 'one unmarked score is enough');
   assert.match(stray.refusals.join('; '), /mix formulas on 2026-12/);
-  const damaged = recoveryState({ ...inventory(old), approvalExists: true });
+  const unknown = (why) => ({ positive: false, why, authority: null, approvals: [] });
+  const damaged = recoveryState({
+    ...inventory(old), approvalExists: true, history: unknown(`the approval ${NOW_ON} is damaged`), role: 'unknown',
+  });
   assert.equal(damaged.state, 'unclear');
-  const lost = recoveryState({ ...inventory(all, approval()), authority: BASE, role: 'unknown' });
-  assert.equal(lost.state, 'unclear', 'approved, but the authority was lost');
-  assert.match(lost.problems.map((p) => p.problem).join('; '), /do not agree/);
+  assert.match(damaged.problems.map((p) => p.problem).join('; '), /is damaged.*restore-authority/);
+  const lost = recoveryState({
+    ...inventory(all, approval()), authority: null, role: 'unknown',
+    history: unknown('the scoring authority does not name the latest approval'),
+  });
+  assert.equal(lost.state, 'unclear', 'approved, but the authority was rolled back');
+  assert.match(lost.problems.map((p) => p.problem).join('; '), /does not name the latest approval/);
   const broken = recoveryState({ ...inventory(old), authority: null, role: 'unknown' });
   assert.match(broken.problems.map((p) => p.problem).join('; '), /authority is missing or damaged/);
   const replaced = recoveryState({

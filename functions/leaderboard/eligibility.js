@@ -16,6 +16,9 @@
 //    account is seeded by scripts/seed_leaderboard_visibility.js, which only
 //    ever writes a field that is still absent.
 //
+// 3. users/{uid} itself. An athlete whose account is gone is never shown, even
+//    if a public profile or showcase outlives it (shownNow, CR05.b).
+//
 // Hiding withdraws the athlete's public projections (entries, age entries,
 // medals, website snapshots); it never touches rePointDays, the profile
 // showcase, workouts or any other private input, so opting back in rebuilds
@@ -45,6 +48,20 @@ function isLeaderboardVisible(userData) {
   return !(userData && userData[LEADERBOARD_VISIBLE_FIELD] === false);
 }
 
+/**
+ * Whether [uid] may be SHOWN now, from users/{uid} as read in the writing
+ * transaction ([userSnap], a DocumentSnapshot, or null when it was not read):
+ * an eligible uid, an account that exists, and no opt-out. Every writer of a
+ * public score or identity asks this (CR05.b). A missing account is never
+ * shown, even if its public profile or showcase outlives it. An existing
+ * account without the field is visible, as always.
+ */
+function shownNow(uid, userSnap) {
+  if (!isLeaderboardEligibleUid(uid)) return false;
+  if (!userSnap || !userSnap.exists) return false;
+  return isLeaderboardVisible(userSnap.data());
+}
+
 /** Both gates: not a test/demo account AND not opted out. */
 function isLeaderboardEligible(uid, userData) {
   return isLeaderboardEligibleUid(uid) && isLeaderboardVisible(userData);
@@ -56,4 +73,5 @@ module.exports = {
   isLeaderboardEligibleUid,
   isLeaderboardVisible,
   isLeaderboardEligible,
+  shownNow,
 };

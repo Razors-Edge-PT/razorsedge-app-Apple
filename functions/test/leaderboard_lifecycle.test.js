@@ -129,44 +129,28 @@ test('only a bootstrapped document is the base formula; a missing or damaged one
   }
 });
 
-test('only an agreeing authority and approval make a release active', () => {
-  const base = guard.authorityFrom(guard.baseAuthorityDoc());
-  const mine = (generation) => ({ generation, formulaVersion: MINE });
-  const theirs = { generation: 2, formulaVersion: THEIRS };
-  const earlier = { generation: 1, formulaVersion: EARLIER };
-  for (const [authority, approval, approved, role] of [
-    [base, null, false, Role.CANDIDATE],
-    [mine(1), { generation: 1 }, true, Role.ACTIVE],
-    [mine(1), null, false, Role.UNKNOWN], // not approved
-    [mine(1), null, true, Role.UNKNOWN], // a damaged approval
-    [mine(2), { generation: 1 }, true, Role.UNKNOWN], // the generations differ
-    [base, { generation: 1 }, true, Role.UNKNOWN], // the authority was lost
-    [theirs, { generation: 1 }, true, Role.SUPERSEDED],
-    [theirs, null, true, Role.SUPERSEDED], // even if its own approval is damaged
-    [earlier, null, false, Role.CANDIDATE], // the next release, not approved yet
-    [earlier, { generation: 1 }, true, Role.SUPERSEDED], // approved, then replaced
-    // Never approved, but a later release was. It can never be approved now.
-    [theirs, null, false, Role.SUPERSEDED],
-    [{ generation: 1, formulaVersion: 'something-else' }, null, false, Role.SUPERSEDED],
-    [null, { generation: 1 }, true, Role.UNKNOWN],
-    [null, null, false, Role.UNKNOWN],
-  ]) {
-    // readScoring confirms these authorities: generation 0, or their own
-    // approval agrees. An unconfirmed one is covered below.
-    const got = guard.roleFrom(authority, approval, approved, true);
-    assert.equal(got, role, JSON.stringify([authority, approval, approved]));
-    assert.equal(guard.whyNotScoring({ role: got, authority }) === null, role === Role.ACTIVE);
+test('only an authority that agrees with the whole history makes a release active', () => {
+  // The full truth table is in leaderboard_authority.test.js. Here: the
+  // roles of this code, written out by hand.
+  const doc = (id, data) => ({ id, data });
+  const chain = (formula, generation, previousFormula) => doc(formula, {
+    generation, formulaVersion: formula, previousFormula, firstMonth: '2027-01', periods: ['2027-01', 'all_time'],
+  });
+  const head = (formula, generation, previousFormula) =>
+    doc('authority', { generation, formulaVersion: formula, previousFormula });
+  const base = doc('authority', guard.baseAuthorityDoc());
+  const role = (docs) => guard.roleFrom(guard.verifyHistory(docs));
+  const mineIsBase = MINE === guard.BASE_FORMULA;
+  assert.equal(role([base]), mineIsBase ? Role.ACTIVE : Role.CANDIDATE);
+  if (!mineIsBase) {
+    assert.equal(role([head(MINE, 1, guard.BASE_FORMULA), chain(MINE, 1, guard.BASE_FORMULA)]), Role.ACTIVE);
+    assert.equal(role([head(MINE, 1, guard.BASE_FORMULA)]), Role.UNKNOWN, 'not approved');
+    assert.equal(role([base, chain(MINE, 1, guard.BASE_FORMULA)]), Role.UNKNOWN, 'the authority was rolled back');
+    assert.equal(role([head(THEIRS, 2, MINE), chain(MINE, 1, guard.BASE_FORMULA), chain(THEIRS, 2, MINE)]),
+      Role.SUPERSEDED);
   }
-  // An authority whose own approval is missing or disagrees is indeterminate
-  // for every other release: no candidate prepares, and nobody hands over.
-  for (const [authority, approval, approved] of [
-    [theirs, null, false],
-    [theirs, { generation: 1 }, true],
-    [earlier, null, false],
-  ]) {
-    assert.equal(guard.roleFrom(authority, approval, approved, false), Role.UNKNOWN,
-      JSON.stringify([authority, approved]));
-  }
+  assert.equal(role([]), Role.UNKNOWN);
+  assert.equal(guard.whyNotScoring({ role: Role.ACTIVE, authority: null }), null);
 });
 
 test('a formula is newer only when no version number is lower and one is higher', () => {
@@ -247,6 +231,7 @@ test('a lapsed month never holds up the other boards, and is reported', () => {
       authority: { generation: 1, formulaVersion: MINE },
       approval: a,
       approvalExists: true,
+      history: { positive: true },
       role: Role.ACTIVE,
       boards: a.periods.map((periodKey) => {
         const on = marked.includes(periodKey) ? MINE : guard.BASE_FORMULA;

@@ -37,7 +37,6 @@ const PROJECT_ID = 'goodlift-us-storage';
 const PAGE = 200;
 
 const { CATEGORY_KEYS, LEADERBOARD_FORMULA_VERSION } = require('../leaderboard/reducer');
-const { isLeaderboardEligibleUid } = require('../leaderboard/eligibility');
 const { isBuilt, refreshMonthly } = require('../leaderboard/store');
 const { MONTHLY_PERFORMANCE_SCHEMA, monthPerformance } = require('../leaderboard/monthly_performance');
 const { isActive } = require('../showcase/rebuild_job');
@@ -156,9 +155,9 @@ async function verifyAthlete(db, lbFs, showcaseFs, uid, nowMs) {
   const pub = await showcaseFs.publicRef(uid).get();
   if (pub.exists && MONTHLY_PERFORMANCE_SCHEMA in pub.data()) problems.push('PRIVACY: monthly data on users_public');
   if (plan.status === 'unchanged') {
-    const { isLeaderboardVisible } = require('../leaderboard/eligibility');
-    const user = await db.collection('users').doc(uid).get();
-    const onBoards = isLeaderboardEligibleUid(uid) && isLeaderboardVisible(user.exists ? user.data() : null);
+    const { shownNow } = require('../leaderboard/eligibility');
+    // A missing account is never on a board (CR05.b).
+    const onBoards = shownNow(uid, await db.collection('users').doc(uid).get());
     for (const month of Object.values(plan.snapshot.months)) {
       const entry = await lbFs.entryRef(month.periodKey, uid).get();
       const problem = entryProblem(month, entry.exists ? entry.data() : null, onBoards);
