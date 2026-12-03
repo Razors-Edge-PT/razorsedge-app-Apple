@@ -548,3 +548,32 @@ test('the nightly job finishes a captured month, and marks one whose capture can
   assert.equal((await closer.nightly(night)).status, closer.Status.UNPROVABLE);
   assert.match((await closer.docRef(M).get()).get('unprovable.reason'), /read-time window/);
 });
+
+test('AV2: erasing a captured account preserves other results and removes its private evidence', async () => {
+  const { E, C } = await worldW();
+  closer.timing.endOf = () => E;
+  closer.timing.closeOf = () => C;
+  at(AFTER_NOON);
+  await closer.start(M);
+  await closer.acquireLease(M, 'erase');
+  for (const phase of ['end', 'close']) {
+    while (!(await closer.capturePage(M, phase, 'erase')).complete) {
+      assert.notEqual((await closer.docRef(M).get()).get('status'), closer.Status.UNPROVABLE);
+    }
+  }
+  assert.equal((await closing.closingRef('rec', M).get()).exists, false, 'recreated before capture commit');
+  assert.ok((await closing.closingRef('amy', M).get()).exists);
+  await user('amy').delete();
+  await account('amy', { username: 'replacement' });
+  await archive.eraseClosingEvidence('amy');
+  assert.equal((await closing.closingRef('amy', M).get()).exists, false);
+  await closer.finalise(M);
+  assert.equal((await guard.boardRef(M).collection('entries').doc('amy').get()).exists, false);
+  assert.ok((await guard.boardRef(M).collection('entries').doc('bea').get()).exists);
+  await user('bea').delete();
+  await archive.eraseClosingEvidence('bea');
+  await closer.finalise(M, { repair: true });
+  assert.equal((await guard.boardRef(M).collection('entries').doc('bea').get()).exists, false);
+  await closing.closingRef('cat', M).delete();
+  await assert.rejects(() => closer.finalise(M, { repair: true }), /missing or damaged/);
+});

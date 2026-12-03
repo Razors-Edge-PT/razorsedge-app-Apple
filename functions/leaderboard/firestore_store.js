@@ -595,6 +595,7 @@ const leaderboardOnPublicProfileWrite = onDocumentWritten(
 async function withdrawUser(uid, nowMs, options) {
   const opts = options || {};
   const at = nowMs || Date.now();
+  if (opts.deleted) await archive.eraseClosingEvidence(uid);
   if (!opts.deleted && (await queueRef(uid).get()).exists) {
     await showcaseFs.requestRebuildFor(uid, { mode: 'leaderboard', reason: 'withdrawn' });
   }

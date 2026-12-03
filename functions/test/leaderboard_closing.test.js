@@ -234,3 +234,15 @@ test('AV1: obsolete authority or an obsolete capture failure never mutates progr
   assert.equal(await closer.markUnprovable(M, 'read expired', observed, 'close', 'A'), true);
   assert.equal(writes, 1);
 });
+
+test('AV3: retaining an orphan cannot certify a different formula in raw or age', () => {
+  const gone = athlete('former', null, { account: { exists: false, visible: false, createdStamp: null } });
+  const input = { athletes: [gone, athlete('amy', [123])], owner: { generation: 1, formulaVersion: MINE },
+    ageBoard: null, medals: null };
+  for (const [raw, age] of [[guard.BASE_FORMULA, MINE], [MINE, guard.BASE_FORMULA]]) {
+    assert.throws(() => closer.planFinal(M, { ...input,
+      entries: new Map([['former', { uid: 'former', formulaVersion: raw, totalPointsUnits: 850 }]]),
+      ages: new Map([['former', { uid: 'former', leaderboardFormulaVersion: age }]]),
+    }), /incompatible orphan/);
+  }
+});

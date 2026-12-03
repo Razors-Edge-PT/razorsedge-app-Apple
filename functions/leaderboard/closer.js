@@ -263,7 +263,8 @@ async function readEndPage(doc) {
     const page = await usersPage(tx, doc.end.cursor, [LEADERBOARD_VISIBLE_FIELD]);
     return {
       scanned: page.docs.map((d) => d.id),
-      hidden: page.docs.filter((d) => d.get(LEADERBOARD_VISIBLE_FIELD) === false).map((d) => d.id),
+      hidden: page.docs.filter((d) => d.get(LEADERBOARD_VISIBLE_FIELD) === false)
+        .map((d) => ({ uid: d.id, accountCreated: closing.stamp(d.createTime) })),
       last: page.docs.length ? page.docs[page.docs.length - 1].id : null,
       full: page.size === limits.pageSize,
     };
@@ -357,35 +358,33 @@ async function capturePage(periodKey, phase, holder) {
     if (!samePage(now, doc, phase)) return { stopped: 'another closer saved this page' };
 
     const n = now[phase].pages + 1;
-    let digests;
-    if (phase === 'end') {
-      const markers = read.hidden.length ? await tx.getAll(...read.hidden.map((uid) => closing.monthEndRef(uid, periodKey))) : [];
-      const want = { periodKey, visible: false, readTime: closing.stamp(part.readTime), source: 'snapshot' };
-      for (let i = 0; i < markers.length; i += 1) {
-        const have = dataOf(markers[i]);
-        if (have && canonicalJson(have) !== canonicalJson(want)) {
-          return { refuse: 'month-end evidence for an athlete already exists and differs' };
-        }
+    // The pinned snapshot may predate an erasure. The live account read is
+    // part of the page write, so erasure/recreation cannot race a private copy.
+    const candidates = phase === 'end' ? read.hidden : read.records;
+    const users = await getAllChunked(tx, candidates.map((r) => db().collection('users').doc(r.uid)),
+      { fieldMask: [LEADERBOARD_VISIBLE_FIELD] });
+    const continuing = candidates.filter((r, i) =>
+      users[i].exists && closing.stamp(users[i].createTime) === r.accountCreated);
+    const refs = continuing.map((r) => phase === 'end'
+      ? closing.monthEndRef(r.uid, periodKey) : closing.closingRef(r.uid, periodKey));
+    const existing = await getAllChunked(tx, refs);
+    const wanted = continuing.map((r) => phase === 'end'
+      ? { periodKey, visible: false, readTime: closing.stamp(part.readTime), source: 'snapshot', accountCreated: r.accountCreated }
+      : r);
+    for (let i = 0; i < wanted.length; i++) {
+      const have = dataOf(existing[i]);
+      if (have && (phase === 'end' ? canonicalJson(have) !== canonicalJson(wanted[i]) : have.digest !== wanted[i].digest)) {
+        return { refuse: 'two captures of the same athlete disagree' };
       }
-      read.hidden.forEach((uid, i) => {
-        if (!markers[i].exists) tx.create(closing.monthEndRef(uid, periodKey), want);
-      });
-      digests = Object.fromEntries(read.hidden.map((uid) => [uid, 'hidden']));
-    } else {
-      const refs = read.records.map((r) => closing.closingRef(r.uid, periodKey));
-      const existing = refs.length ? await tx.getAll(...refs) : [];
-      for (let i = 0; i < existing.length; i += 1) {
-        const have = dataOf(existing[i]);
-        if (have && have.digest !== read.records[i].digest) {
-          return { refuse: 'two captures of the same athlete disagree' };
-        }
-      }
-      read.records.forEach((r, i) => {
-        if (!existing[i].exists) tx.create(refs[i], Object.assign({}, r, { createdAt: serverTime() }));
-      });
-      digests = Object.fromEntries(read.records.map((r) => [r.uid, r.digest]));
     }
-    const pageDoc = { phase, n, after: part.cursor, last: read.last, scanned: read.scanned.length, digests };
+    wanted.forEach((r, i) => {
+      if (!existing[i].exists) tx.create(refs[i], phase === 'end' ? r : { ...r, createdAt: serverTime() });
+    });
+    // Keep evidence of the original incarnation even for a verified erasure.
+    // The manifest contains no DOB, weights or recoverable copy of the record.
+    const digests = Object.fromEntries(candidates.map((r) => [r.uid, phase === 'end' ? 'hidden' : r.digest]));
+    const accounts = Object.fromEntries(candidates.map((r) => [r.uid, sha(r.uid + '|' + r.accountCreated)]));
+    const pageDoc = { phase, n, after: part.cursor, last: read.last, scanned: read.scanned.length, digests, accounts };
     const pageDigest = sha(canonicalJson(pageDoc));
     tx.create(pageRef(periodKey, phase, n), pageDoc);
     const complete = !read.full;
@@ -460,7 +459,13 @@ function planFinal(periodKey, input) {
     // An orphan: listed, but with no account now and none at noon. Nobody can
     // tell whether it was deleted, so it is left exactly as it is, as the
     // archive leaves one (archive_baseline.js), and reported.
-    if (!a.record && !a.account.exists && (entries.has(a.uid) || ages.has(a.uid))) {
+    if (!a.erased && !a.record && !a.account.exists && (entries.has(a.uid) || ages.has(a.uid))) {
+      const raw = entries.get(a.uid);
+      const adjusted = ages.get(a.uid);
+      if ((raw && raw.formulaVersion !== owner.formulaVersion) ||
+          (adjusted && adjusted.leaderboardFormulaVersion !== owner.formulaVersion)) {
+        throw Object.assign(new Error(`incompatible orphan ${a.uid} in ${periodKey}; resolve before finalising`), { refused: true });
+      }
       if (entries.has(a.uid)) next.set(a.uid, entries.get(a.uid));
       if (ages.has(a.uid)) nextAge.set(a.uid, ages.get(a.uid));
       none.orphan = (none.orphan || 0) + 1;
@@ -481,9 +486,9 @@ function planFinal(periodKey, input) {
     // Hidden now: what a return gets back (archive.restoreArchivedEntries).
     if (a.saved && a.saved[periodKey] !== undefined) {
       saved.set(a.uid, eligible && !a.account.visible && result
-        ? { entry: result.entry, age: result.age, silver: result.silver } : null);
+        ? { entry: result.entry, age: result.age, silver: result.silver, accountCreated: a.record.accountCreated } : null);
     } else if (eligible && a.account.exists && !a.account.visible && result) {
-      saved.set(a.uid, { entry: result.entry, age: result.age, silver: result.silver });
+      saved.set(a.uid, { entry: result.entry, age: result.age, silver: result.silver, accountCreated: a.record.accountCreated });
     }
   }
   const changed = [...next].filter(([uid, e]) => !sameDoc(e, entries.get(uid))).map(([uid]) => uid);
@@ -499,7 +504,7 @@ function planFinal(periodKey, input) {
   const medals = medalSnapshot(
     periodKey,
     allocateMedals(Object.fromEntries(CATEGORY_KEYS.map((k) => [k, list])), { allTime: false }),
-    { formulaVersion: owner.formulaVersion, rePointsFormulaVersion: rePointsVersionOf(owner.formulaVersion), prev: input.medals },
+    { formulaVersion: owner.formulaVersion, rePointsFormulaVersion: rePointsVersionOf(owner.formulaVersion), prev: input.medals && input.medals.rePointsFormulaVersion === rePointsVersionOf(owner.formulaVersion) ? input.medals : null },
   );
   const silverUids = [...nextAge.values()].filter((e) => e.silverEligible).map((e) => e.uid).sort();
   const rankedCount = [...nextAge.values()].filter((e) => e.ageComplete).length;
@@ -582,6 +587,8 @@ async function finalise(periodKey, options) {
     }
     const digests = new Map();
     for (const p of closePages) for (const [uid, d] of Object.entries(p.digests)) digests.set(uid, d);
+    const closeAccounts = Object.assign({}, ...closePages.map((p) => p.accounts));
+    const endAccounts = Object.assign({}, ...endPages.map((p) => p.accounts));
     const hiddenAtE = new Set(endPages.flatMap((p) => Object.keys(p.digests)));
 
     const board = guard.boardRef(periodKey);
@@ -592,9 +599,16 @@ async function finalise(periodKey, options) {
       tx.get(ageFs.ageBoardRef(periodKey).collection('entries')), tx.get(medalsFs.medalsRef(periodKey)),
     ]);
     const boardData = dataOf(boardSnap);
+    const unknown = guard.unknownMarker(boardData, scoring.history);
+    if (unknown) return { refused: unknown };
+    const verifiedOwner = owner.generation === 0 ? owner.formulaVersion === guard.BASE_FORMULA :
+      scoring.history.approvals.some((a) => a.generation === owner.generation && a.formulaVersion === owner.formulaVersion);
+    if (!verifiedOwner) return { refused: 'the closing generation was never approved' };
     const belongs = guard.belongsTo(boardData, owner);
     const interrupted = !belongs && !repair && !!scoring.approval && scoring.approval.periods.includes(periodKey) &&
-      current.generation === owner.generation;
+      current.generation === owner.generation && guard.belongsTo(boardData, {
+        generation: owner.generation - 1, formulaVersion: scoring.approval.previousFormula,
+      });
     if (!belongs && !interrupted) return { refused: `${periodKey} is on another formula, not ${owner.formulaVersion}` };
 
     const byId = (q) => new Map(q.docs.map((d) => [d.id, d.data()]));
@@ -608,10 +622,16 @@ async function finalise(periodKey, options) {
     const saved = await getAllChunked(tx, uids.map(archive.savedRef));
     const withRecords = uids.filter((uid) => digests.has(uid));
     const recordSnaps = await getAllChunked(tx, withRecords.map((uid) => closing.closingRef(uid, periodKey)));
+    const accountTokens = new Map(users.map((u, i) => [uids[i], u.exists ? sha(uids[i] + '|' + closing.stamp(u.createTime)) : null]));
+    const erased = new Set();
     const records = new Map();
     for (let i = 0; i < withRecords.length; i += 1) {
       const r = dataOf(recordSnaps[i]);
       const uid = withRecords[i];
+      if (closeAccounts[uid] && accountTokens.get(uid) !== closeAccounts[uid]) {
+        erased.add(uid);
+        continue;
+      }
       if (!r || !closing.recordIntact(r) || r.digest !== digests.get(uid) ||
         r.formulaVersion !== owner.formulaVersion || r.generation !== owner.generation) {
         return { refused: `a closing record of ${periodKey} is missing or damaged` };
@@ -626,7 +646,8 @@ async function finalise(periodKey, options) {
         visible: shownNow(uid, users[i]),
         createdStamp: users[i].exists ? closing.stamp(users[i].createTime) : null,
       },
-      hiddenAtE: hiddenAtE.has(uid),
+      erased: erased.has(uid),
+      hiddenAtE: hiddenAtE.has(uid) && (!endAccounts[uid] || endAccounts[uid] === accountTokens.get(uid)),
       profile: dataOf(profiles[i]),
       saved: (dataOf(saved[i]) || {}).boards || null,
     }));

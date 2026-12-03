@@ -42,6 +42,7 @@ const { randomUUID } = require('node:crypto');
 const admin = require('firebase-admin');
 
 const ageFs = require('./age_firestore');
+const closing = require('./closing');
 const medalsFs = require('./medals_firestore');
 const { medalSnapshotNames } = require('./medals');
 const { isMonthPeriod } = require('./reducer');
@@ -88,6 +89,38 @@ async function listBoards() {
   return { boards, ageBoards };
 }
 
+/** Delete obsolete private closing evidence even if the deletion event is
+ * delivered after the same UID was recreated. Page commits read the parent,
+ * just like the closer. New-incarnation evidence always survives. */
+async function eraseClosingEvidence(uid) {
+  const user = userRef(uid);
+  const id = admin.firestore.FieldPath.documentId();
+  for (const prefix of [closing.RECORD_PREFIX, closing.MONTH_END_PREFIX, 'archivedEntries']) {
+    let after = null;
+    for (;;) {
+      const page = await db().runTransaction(async (tx) => {
+        const account = await tx.get(user);
+        const current = account.exists ? closing.stamp(account.createTime) : null;
+        let q = user.collection('showcase').orderBy(id).endAt(prefix + '\uf8ff').limit(100);
+        q = after ? q.startAfter(after) : q.startAt(prefix);
+        const docs = (await tx.get(q)).docs;
+        for (const d of docs) {
+          if (d.id === 'archivedEntries' && current) {
+            const copies = d.get('boards') || {};
+            const keep = Object.fromEntries(Object.entries(copies).filter(([, copy]) => copy.accountCreated === current));
+            if (Object.keys(keep).length === Object.keys(copies).length) continue;
+            if (Object.keys(keep).length) tx.update(d.ref, { boards: keep });
+            else tx.delete(d.ref);
+          } else if (!current || d.get('accountCreated') !== current) tx.delete(d.ref);
+        }
+        return docs.length === 100 ? docs[docs.length - 1].id : null;
+      });
+      if (!page) break;
+      after = page;
+    }
+  }
+}
+
 /**
  * Removes [uid]'s entries, age entries and silver from every board, deletes
  * [alsoDelete], and saves which boards are left to clean up, in ONE
@@ -132,7 +165,7 @@ async function removeFromBoards(uid, { nowMs, deleted, alsoDelete }) {
     if (!deleted && isLeaderboardEligibleUid(uid)) {
       for (const [p, entry] of entries) {
         if (!isMonthPeriod(p) || p >= currentMonth) continue;
-        saved[p] = { entry, age: ages.get(p) || null, silver: silver.includes(p) };
+        saved[p] = { entry, age: ages.get(p) || null, silver: silver.includes(p), accountCreated: closing.stamp(userSnap.createTime) };
         save = true;
       }
     }
@@ -187,6 +220,7 @@ async function restoreArchivedEntries(uid) {
     for (const p of Object.keys(saved).filter(isMonthPeriod).sort()) {
       const [board, entry] = await tx.getAll(boardRef(p), entryRef(p, uid));
       const formula = board.exists ? board.get(BOARD_FORMULA_FIELD) : undefined;
+      if (!saved[p].accountCreated || saved[p].accountCreated !== closing.stamp(userSnap.createTime)) continue;
       const sameFormula = !formula || formula === saved[p].entry.formulaVersion;
       if (sameFormula && !entry.exists) restore.push(p);
     }
@@ -205,5 +239,5 @@ async function restoreArchivedEntries(uid) {
 }
 
 module.exports = {
-  savedRef, pendingRef, pendingCol, listBoards, removeFromBoards, restoreArchivedEntries,
+  savedRef, pendingRef, pendingCol, listBoards, eraseClosingEvidence, removeFromBoards, restoreArchivedEntries,
 };
