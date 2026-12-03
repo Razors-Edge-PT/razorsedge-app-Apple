@@ -203,3 +203,34 @@ test('an orphan (listed, with no account now or at noon) is left exactly as it i
     new Map([['del', { uid: 'del', totalPointsUnits: 500, formulaVersion: MINE }]]));
   assert.deepEqual(deleted.removed, ['del']);
 });
+
+test('AV1: obsolete authority or an obsolete capture failure never mutates progress', async (t) => {
+  const part = { cursor: 'amy', pages: 1, digest: 'page-one', complete: false };
+  const observed = { generation: 1, formulaVersion: MINE, status: 'capturing-close',
+    close: part, lease: { holder: 'A', untilMs: 1000 } };
+  let current = observed;
+  let scoring = { role: guard.Role.UNKNOWN, authority: null };
+  let writes = 0;
+  t.mock.method(closer.timing, 'now', () => 500);
+  t.mock.method(guard, 'readScoring', async () => scoring);
+  t.mock.method(admin.firestore(), 'runTransaction', async (fn) => fn({
+    get: async () => ({ exists: true, data: () => current }), update: () => { writes++; },
+  }));
+  assert.equal(await closer.acquireLease(M, 'A'), false);
+  assert.equal(await closer.markUnprovable(M, 'read expired', observed, 'close', 'A'), false);
+  scoring = { role: guard.Role.ACTIVE, authority: { generation: 1, formulaVersion: MINE } };
+  for (const changed of [
+    { status: 'captured', close: { ...part, complete: true } },
+    { lease: { holder: 'B', untilMs: 1100 } },
+    { lease: { holder: 'A', untilMs: 499 } },
+    { close: { ...part, pages: 2, cursor: 'bea' } },
+    { generation: 2 },
+  ]) {
+    current = { ...observed, ...changed };
+    assert.equal(await closer.markUnprovable(M, 'read expired', observed, 'close', 'A'), false);
+  }
+  assert.equal(writes, 0);
+  current = observed;
+  assert.equal(await closer.markUnprovable(M, 'read expired', observed, 'close', 'A'), true);
+  assert.equal(writes, 1);
+});

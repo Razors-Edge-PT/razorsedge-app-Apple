@@ -149,8 +149,8 @@ async function start(periodKey) {
   return db().runTransaction(async (tx) => {
     const scoring = await guard.readScoring(tx);
     const snap = await tx.get(docRef(periodKey));
-    if (snap.exists) return snap.data();
     if (scoring.role !== guard.Role.ACTIVE) return { refused: guard.whyNotScoring(scoring) };
+    if (snap.exists) return owns(scoring, snap.data()) ? snap.data() : { refused: 'another generation owns this capture' };
     const endAt = timing.endOf(periodKey);
     const late = timing.now() >= endAt + READ_WINDOW_MS - SAFETY_MS;
     const doc = {
@@ -176,12 +176,32 @@ async function start(periodKey) {
   });
 }
 
-/** Takes or renews the lease for [holder]. False while someone else holds it. */
-async function acquireLease(periodKey, holder) {
+function owns(scoring, doc) {
+  return !!doc && scoring.role === guard.Role.ACTIVE && scoring.authority.generation === doc.generation &&
+    scoring.authority.formulaVersion === doc.formulaVersion;
+}
+
+function capturePhase(doc) {
+  if (doc.status === Status.CAPTURING_END) return 'end';
+  if (doc.status === Status.CAPTURING_CLOSE) return 'close';
+  return null;
+}
+
+function samePage(now, observed, phase) {
+  return observed && phase && capturePhase(now) === phase && capturePhase(observed) === phase &&
+    now.generation === observed.generation && now.formulaVersion === observed.formulaVersion &&
+    !now[phase].complete && canonicalJson(now[phase]) === canonicalJson(observed[phase]);
+}
+
+function heldBy(doc, holder) {
+  return doc.lease && doc.lease.holder === holder && doc.lease.untilMs > timing.now();
+}
+
+async function acquireLease(periodKey, holder, observed) {
   return db().runTransaction(async (tx) => {
-    const snap = await tx.get(docRef(periodKey));
-    const doc = dataOf(snap);
-    if (!doc || terminal(doc.status)) return false;
+    const scoring = await guard.readScoring(tx);
+    const doc = dataOf(await tx.get(docRef(periodKey)));
+    if (!owns(scoring, doc) || !samePage(doc, observed || doc, capturePhase(doc))) return false;
     const now = timing.now();
     if (doc.lease && doc.lease.holder !== holder && doc.lease.untilMs > now) return false;
     tx.update(docRef(periodKey), { lease: { holder, untilMs: now + LEASE_MS }, updatedAt: serverTime() });
@@ -189,11 +209,12 @@ async function acquireLease(periodKey, holder) {
   });
 }
 
-/** Marks M unprovable, unless it is already final. Its board is not touched. */
-async function markUnprovable(periodKey, reason) {
+/** A delayed failure belongs to one unfinished page, under its current lease. */
+async function markUnprovable(periodKey, reason, observed, phase, holder) {
   const done = await db().runTransaction(async (tx) => {
+    const scoring = await guard.readScoring(tx);
     const doc = dataOf(await tx.get(docRef(periodKey)));
-    if (!doc || terminal(doc.status)) return false;
+    if (!owns(scoring, doc) || !samePage(doc, observed, phase) || !heldBy(doc, holder)) return false;
     tx.update(docRef(periodKey), {
       status: Status.UNPROVABLE, unprovable: { reason, atMs: timing.now() }, lease: null, updatedAt: serverTime(),
     });
@@ -307,33 +328,33 @@ async function capturePage(periodKey, phase, holder) {
   if (!doc || terminal(doc.status)) return { stopped: doc ? doc.status : 'not started' };
   const part = doc[phase];
   if (part.complete) return { saved: false, complete: true };
+  const stopCapture = async (reason) => ({
+    stopped: await markUnprovable(periodKey, reason, doc, phase, holder) ? Status.UNPROVABLE : 'capture moved on',
+  });
   const instant = phase === 'end' ? timing.endOf(periodKey) : timing.closeOf(periodKey);
   if (timing.now() < instant) return { stopped: `waiting for the ${phase === 'end' ? 'month end' : 'deadline'}` };
   if (timing.now() >= instant + READ_WINDOW_MS - SAFETY_MS) {
-    await markUnprovable(periodKey, `the ${phase} capture did not finish within its read-time window`);
-    return { stopped: Status.UNPROVABLE };
+    return stopCapture(`the ${phase} capture did not finish within its read-time window`);
   }
   let read;
   try {
     read = phase === 'end' ? await readEndPage(doc) : await readClosePage(doc);
   } catch (err) {
     if (!isReadTimeGone(err)) throw err;
-    await markUnprovable(periodKey, `the ${phase} read time is no longer available: ${err.message}`);
-    return { stopped: Status.UNPROVABLE };
+    return stopCapture(`the ${phase} read time is no longer available: ${err.message}`);
   }
   return db().runTransaction(async (tx) => {
     const scoring = await guard.readScoring(tx);
     const now = dataOf(await tx.get(docRef(periodKey)));
-    if (scoring.role !== guard.Role.ACTIVE || scoring.authority.generation !== now.generation ||
-      scoring.authority.formulaVersion !== now.formulaVersion) {
+    if (!owns(scoring, now)) {
       logger.error('leaderboard closing: this release may not close the month', {
         periodKey, why: guard.whyNotScoring(scoring) || 'the authority changed since the capture began',
       });
       return { stopped: 'not the owning release' };
     }
     if (terminal(now.status)) return { stopped: now.status };
-    if (!now.lease || now.lease.holder !== holder) return { stopped: 'the lease was taken' };
-    if (now[phase].cursor !== part.cursor || now[phase].complete) return { stopped: 'another closer saved this page' };
+    if (!heldBy(now, holder)) return { stopped: 'the lease was taken' };
+    if (!samePage(now, doc, phase)) return { stopped: 'another closer saved this page' };
 
     const n = now[phase].pages + 1;
     let digests;
@@ -386,8 +407,7 @@ async function capturePage(periodKey, phase, holder) {
     return { saved: true, complete };
   }).then(async (r) => {
     if (r.refuse) {
-      await markUnprovable(periodKey, r.refuse);
-      return { stopped: Status.UNPROVABLE };
+      return stopCapture(r.refuse);
     }
     return r;
   });
@@ -693,7 +713,7 @@ async function advance(periodKey, options) {
   const doc = await start(periodKey);
   if (doc.refused) return { periodKey, status: 'not-active', why: doc.refused };
   if (terminal(doc.status)) return { periodKey, status: doc.status };
-  if (!(await acquireLease(periodKey, opts.holder))) return { periodKey, status: 'busy' };
+  if (doc.status !== Status.CAPTURED && !(await acquireLease(periodKey, opts.holder, doc))) return { periodKey, status: 'busy' };
   for (const phase of ['end', 'close']) {
     for (;;) {
       if (timing.now() - started > opts.budgetMs) return { periodKey, status: 'partial' };
@@ -743,7 +763,10 @@ async function nightly(nowMs) {
       logger.error('leaderboard closing could not be finalised', { periodKey, error: err.message });
     }
   } else if (!terminal(doc.status) && timing.now() >= timing.closeOf(periodKey) + READ_WINDOW_MS) {
-    await markUnprovable(periodKey, 'the capture did not finish within its read-time window');
+    const holder = crypto.randomUUID();
+    if (await acquireLease(periodKey, holder, doc)) {
+      await markUnprovable(periodKey, 'the capture did not finish within its read-time window', doc, capturePhase(doc), holder);
+    }
   }
   const now = dataOf(await docRef(periodKey).get());
   // Before its deadline's window has passed, a month is still being closed.
