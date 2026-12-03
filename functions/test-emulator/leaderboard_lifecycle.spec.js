@@ -80,8 +80,8 @@ async function ready() {
 }
 
 /** Approves, then does every step, as --apply does. */
-async function switchAll() {
-  await approveAll();
+async function switchAll(approvalOptions) {
+  await approveAll(approvalOptions);
   for (const p of PERIODS) await cutover.switchBoard(p);
   for (const p of PERIODS) await cutover.settleBoard(p);
   await cutover.publishLive();
@@ -503,7 +503,11 @@ test('opting out while a month settles, and returning after it closes, restores 
 
 test('a month that closed after activation can be repaired, with privacy changes at the same time', async () => {
   await ready();
-  await switchAll();
+  // A pre-closer installation approved the formula while these boards were
+  // future periods. Its archived marker is repaired from the observed copy.
+  // A closer-era month with no capture is provisional and must refuse repair.
+  await guard.boardRef(NEXT).set({ periodKey: NEXT, kind: 'month', status: 'open' });
+  await switchAll({ nowMs: Date.parse('2026-07-15T00:00:00Z') });
   const nowMs = startOf(LATER) + 5 * DAY;
   moveClock(nowMs);
   const result = await publicMonth(LIVE);
@@ -539,6 +543,7 @@ test('a month that closed after activation can be repaired, with privacy changes
   const second = await baselines.capture({ nowMs });
   assert.ok(second.months[LIVE].entries.cat);
   assert.equal(second.saved.cat, undefined);
+  assert.equal(second.classes[LIVE], baselines.MonthClass.LEGACY);
   // While a withdrawal is still being cleaned up, no copy is made.
   await archive.pendingRef('zed').set({ uid: 'zed', periods: [LIVE], token: 'pending' });
   await refused(() => baselines.capture({ nowMs }), /withdrawal is still being cleaned up/);

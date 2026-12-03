@@ -244,12 +244,36 @@ test('a copy is never restored for someone hidden, or onto a board that has chan
 
 test('a late opt-out or deletion event never undoes a newer choice', async () => {
   await reset();
-  await athlete('amy', 100);
+  // This lifetime must predate the competition's close. The ordinary athlete
+  // fixture also invents an August result for an account first created today.
+  await db().doc('users/amy').set({ sex: 'F', dob: '1980-05-01' });
+  await db().doc('users_public/amy').set({ username: 'amy' });
+  await world.weighIn('amy', '2024-01-01', 80);
+  await log('amy', LIVE + '-02', workout([BENCH, 100, 5]));
+  const afterClose = Date.parse(NEXT + '-03T00:00:00Z');
+  assert.ok((await entriesOf(LIVE)).has('amy'));
+  assert.ok((await entriesOf('all_time')).has('amy'));
   const before = await dump();
-  assert.equal(await lb.withdrawUser('amy', Date.now(), { skipPublish: true }), null);
+  assert.equal(await lb.withdrawUser('amy', afterClose, { skipPublish: true }), null);
   const user = (await db().collection('users').doc('amy').get()).data();
-  assert.equal(await lb.handleVisibilityWrite('amy', user, null, Date.now()), 'ignored');
+  assert.equal(await lb.handleVisibilityWrite('amy', user, null, afterClose), 'ignored');
   assert.deepEqual(await dump(), before);
+
+  // Deliver a real deletion after a same-UID recreation. Only the previous
+  // lifetime's row goes. The replacement's updated entry and queue survive.
+  const account = db().doc('users/amy');
+  await account.delete();
+  await account.create(user);
+  const recent = lb.entryRef('all_time', 'amy');
+  await recent.update({ username: 'replacement' });
+  const newRow = await recent.get();
+  const job = lb.queueRef('amy');
+  await job.set({ uid: 'amy', reason: 'new account training' });
+  await lb.handleVisibilityWrite('amy', user, null, afterClose);
+  await lb.handleVisibilityWrite('amy', user, null, afterClose);
+  assert.equal((await lb.entryRef(LIVE, 'amy').get()).exists, false);
+  assert.ok((await recent.get()).updateTime.isEqual(newRow.updateTime));
+  assert.equal((await job.get()).get('reason'), 'new account training');
 });
 
 test('deleting an account removes it from completed months too, and keeps no copy', async () => {
@@ -767,6 +791,8 @@ test('future months switch too, and a retry after midnight keeps to the approved
     const closed = await completedMonth();
 
     const list = [LIVE, NEXT, LATER, 'all_time'];
+    await world.prepareStandardApproval(during);
+    const before = await cutover.inventory({ nowMs: during });
     assert.deepEqual((await approveAll({ nowMs: during })).approval.periods, list);
     for (const p of list.slice(0, stoppedAfter)) await cutover.switchBoard(p, { nowMs: during });
 
@@ -813,7 +839,7 @@ test('future months switch too, and a retry after midnight keeps to the approved
     const after = await cutover.inventory({ nowMs: midnight });
     // Until its closer has switched it, the closed month is still waiting.
     assert.equal(cutover.recoveryState(after).state, toCloser ? 'part-way' : 'switched');
-    assert.deepEqual(after.boards.map((b) => b.periodKey).sort(), [CLOSED, ...list].sort(), 'no new boards');
+    assert.deepEqual(after.boards.map((b) => b.periodKey).sort(), before.boards.map((b) => b.periodKey).sort(), 'no new boards');
 
     // The new month is live. Its profile and board agree, and training counts.
     for (const uid of ['amy', 'bea']) await lb.applyRequestForUser(uid, { monthly: true }, midnight);

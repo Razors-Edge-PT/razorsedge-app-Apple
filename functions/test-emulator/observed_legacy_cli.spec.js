@@ -166,6 +166,21 @@ test('December CLI binds one observed file and resumes named repairs and whole-b
   arc(repair(REFS.P, NOV), 2, /superseded|replaced|not the active formula/i);
   assert.deepEqual((await legacy.receiptRef().get()).data(), receipt);
   assert.equal(fs.readFileSync(file, 'utf8'), original);
+
+  const historicalRow = await row('amy').get();
+  const boundReference = await legacy.receiptRef().get();
+  assert.equal(runAs('G', 'closeFixture', NOV).status, 'not-active');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(runAs('G', 'closeFixture', DEC).status, 'final');
+  }
+  const final = await guard.boardRef(DEC).get();
+  assert.equal(final.get('final.generation'), 1);
+  assert.equal(final.get('final.formulaVersion'), NEW());
+  const decemberFinal = await december.ref.get();
+  assert.equal(decemberFinal.get('totalPointsUnits'), december.get('totalPointsUnits'));
+  assert.equal(decemberFinal.get('scoredDayCount'), 2);
+  assert.ok((await row('amy').get()).updateTime.isEqual(historicalRow.updateTime));
+  assert.ok((await legacy.receiptRef().get()).updateTime.isEqual(boundReference.updateTime));
 });
 
 test('a records-final P month and a legacy month require the active exact CLI and their named hash', exactOnly, async (t) => {

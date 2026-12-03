@@ -78,8 +78,8 @@ async function reset() {
 
 /** Give an ordinary December activation its real P records-final predecessor.
  * Tests of the observed exception construct their own context separately. */
-async function prepareStandardApproval() {
-  if (guard.currentMonthKey() !== '2026-12') return;
+async function prepareStandardApproval(nowMs) {
+  if (guard.currentMonthKey(nowMs) !== '2026-12') return;
   if ((await guard.authorityRef().get()).get('generation') !== 0) return;
   if ((await db().doc('leaderboardClosing/2026-11').get()).exists) return;
   const { runAs } = require('./releases');
@@ -88,7 +88,7 @@ async function prepareStandardApproval() {
 
 /** Approves the proposed boards, as the first --apply does. */
 async function approveAll(options) {
-  if (!options) await prepareStandardApproval();
+  if (!options?.referenceHash) await prepareStandardApproval(options?.nowMs);
   return cutover.approve(cutover.proposedPeriods(await cutover.inventory(options)), options);
 }
 
