@@ -240,12 +240,28 @@ const actions = {
   },
 };
 
+/**
+ * Exits once every request this release started has finished. A transaction
+ * that refuses by throwing is rolled back by a request the SDK does not wait
+ * for. Exiting at once could leave that transaction's locks in the emulator,
+ * and the next writer of those documents would time out (CR01.a T1.9: the
+ * restore after a refused hand-over). terminate() waits for pending requests.
+ */
+async function exitWith(code) {
+  try {
+    await db.terminate();
+  } catch (err) {
+    process.stderr.write(`terminate: ${err && err.message}\n`);
+  }
+  process.exit(code);
+}
+
 actions[name](...args)
   .then((result) => {
     process.stdout.write(`\n${JSON.stringify({ formula: LEADERBOARD_FORMULA_VERSION, result: result || null })}\n`);
-    process.exit(0);
+    return exitWith(0);
   })
   .catch((err) => {
     process.stderr.write(`${err && err.stack}\n`);
-    process.exit(2);
+    return exitWith(2);
   });

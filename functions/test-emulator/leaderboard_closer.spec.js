@@ -523,3 +523,28 @@ test('T2.8: a switch interrupted by noon is switched and finalised in one commit
   assert.deepEqual(got.ages, star.ages);
   assert.equal(canonicalJson(got.medals), canonicalJson(star.medals));
 });
+
+test('the nightly job finishes a captured month, and marks one whose capture can no longer finish', async () => {
+  const { E, C } = await worldW();
+  closer.timing.endOf = () => E;
+  closer.timing.closeOf = () => C;
+  closer.timing.now = () => Date.now();
+  at(AFTER_NOON);
+  await closer.start(M);
+  await closer.acquireLease(M, 'nightly');
+  for (const phase of ['end', 'close']) {
+    for (;;) {
+      const r = await closer.capturePage(M, phase, 'nightly');
+      assert.ok(!r.stopped, JSON.stringify(r));
+      if (r.complete) break;
+    }
+  }
+  const night = nz('2031-02-02T03:30:00');
+  assert.equal((await closer.nightly(night)).status, closer.Status.FINAL, 'a captured month is finalised');
+  // A capture that started, and whose window has since gone.
+  await db().recursiveDelete(closer.docRef(M));
+  await closer.start(M);
+  closer.timing.closeOf = () => Date.now() - closer.READ_WINDOW_MS - 1000;
+  assert.equal((await closer.nightly(night)).status, closer.Status.UNPROVABLE);
+  assert.match((await closer.docRef(M).get()).get('unprovable.reason'), /read-time window/);
+});

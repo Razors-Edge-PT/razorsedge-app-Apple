@@ -185,7 +185,10 @@ test('T5.2: once final from its records, a 1.7.61 backdate is DIFFERENT and repa
   assert.deepEqual(await entries(M), final);
   // A real 1.7.61 function rescoring the closed month after a save at 12:10.
   at(LATER);
+  // Bea is not built on 1.7.61's formula, so its trigger queues her rebuild,
+  // and its worker rescores every month she has, the closed one included.
   runAs('OLD', 'workout', 'bea', `${M}-07`, JSON.stringify(workout(200, 5)));
+  runAs('OLD', 'worker', 'bea');
   const damaged = await entries(M);
   assert.notDeepEqual(damaged.bea, final.bea, '1.7.61 changed the closed month');
   assert.deepEqual(damaged.amy, final.amy);

@@ -293,7 +293,30 @@ function runScript(name, args, preload) {
   return { code: res.status, out: `${res.stdout}${res.stderr}` };
 }
 
+/**
+ * A protected copy of a world whose every closed month is legacy (no closer
+ * has run in these worlds). The archive script refuses to save such a copy
+ * (CR05.a: the transition waits until the latest closed month is final from
+ * its closing records), so this checks that refusal, then saves the same
+ * copy through the library. Returns what the script would print.
+ */
+async function captureLegacyCopy(file) {
+  const refused = runScript('leaderboard_archive.js', ['--capture', '--file', file]);
+  assert.equal(refused.code, 1, refused.out);
+  assert.match(refused.out, /REFUSED. Nothing was saved: the latest closed month, [0-9]{4}-[0-9]{2}, is legacy/);
+  assert.equal(require('node:fs').existsSync(file), false, 'nothing was written');
+  const baselines = require('../../leaderboard/archive_baseline');
+  const baseline = await baselines.capture();
+  const text = baselines.serialize(baseline);
+  require('node:fs').writeFileSync(file, text, { flag: 'wx', mode: 0o600 });
+  const notes = Object.values(baseline.months).filter((m) => !baselines.medalsCanBeWorkedOut(m))
+    .map(() => 'NOTE: these medals cannot be worked out again from the entries.');
+  const lines = [refused.out, ...notes, `SHA-256: ${baselines.sha256(text)}`];
+  return { code: 0, out: lines.join(String.fromCharCode(10)) };
+}
+
 module.exports = {
+  captureLegacyCopy,
   BENCH, SQUAT, CHIN, OLD, OLDER, CLOSED, LIVE, NEXT, LATER, NEW, PROJECT,
   admin, db, showcase, lb, ageFs, medalsFs, cutover, guard, nextPeriodKey,
   reset, approveAll, retrying, workout, log, weighIn, athlete, scoreClosed, setVisible,

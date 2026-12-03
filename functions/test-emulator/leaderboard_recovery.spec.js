@@ -19,7 +19,7 @@ const {
   db, showcase, lb, ageFs, medalsFs, cutover, guard,
   reset, approveAll, workout, log, athlete, setVisible,
   entriesOf, formulasOn, pointerOf, total, dayTotal, makeOld,
-  dump, completedMonth, awards, runScript,
+  dump, completedMonth, awards, runScript, captureLegacyCopy,
 } = require('./helpers/world');
 const baselines = require('../leaderboard/archive_baseline');
 const archive = require('../leaderboard/archive');
@@ -72,7 +72,7 @@ for (const stage of ['before any switch', 'part-way through the switch', 'after 
     const won = await awards(CLOSED);
 
     const file = newFile();
-    const captured = archiveScript('--capture', '--file', file);
+    const captured = await captureLegacyCopy(file);
     assert.equal(captured.code, 0, captured.out);
     assert.doesNotMatch(captured.out, /amy|bea|cat/);
     assert.equal(archiveScript('--compare', '--file', file).code, 0);
@@ -184,7 +184,7 @@ test('a changed month is found and repaired, without bringing anyone back', asyn
   // Already hidden when the copy is made. Eve comes back later. Fay does not.
   for (const uid of ['eve', 'fay']) await setVisible(uid, false);
   const file = newFile();
-  const captured = archiveScript('--capture', '--file', file);
+  const captured = await captureLegacyCopy(file);
   assert.equal(captured.code, 0, captured.out);
   const sha = /SHA-256: ([0-9a-f]{64})/.exec(captured.out)[1];
   assert.equal(archiveScript('--capture', '--file', file).code, 2, 'never replaces a file');
@@ -292,7 +292,7 @@ test('medals that cannot be worked out again are never guessed', async () => {
     categories: { ...medals.categories, horizontalPress: medals.categories.horizontalPress.slice(1) },
   });
   const file = newFile();
-  const captured = archiveScript('--capture', '--file', file);
+  const captured = await captureLegacyCopy(file);
   assert.match(captured.out, /NOTE: these medals cannot be worked out again/);
   assert.equal(archiveScript('--compare', '--file', file).code, 0, 'unchanged is still unchanged');
 

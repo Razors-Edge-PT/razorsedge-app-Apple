@@ -143,6 +143,8 @@ async function main(argv) {
   w(`Project: ${options.projectId}\n`);
 
   if (options.mode === 'capture') {
+    // Never replace a copy that may already be approved.
+    if (fs.existsSync(options.file)) throw Object.assign(new Error('that file already exists'), { code: 'EEXIST' });
     const baseline = await baselines.capture();
     if (baseline.latestClosed && baseline.latestClass !== baselines.MonthClass.FINAL_RECORDS) {
       w(`REFUSED. Nothing was saved: the latest closed month, ${baseline.latestClosed}, is ${baseline.latestClass},`);

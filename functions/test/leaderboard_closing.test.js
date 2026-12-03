@@ -188,3 +188,18 @@ test('a capture is chained: a page that is missing, reordered or changed breaks 
   assert.notEqual(closer.chainOf([pages[0], { ...pages[1], digests: { b: '3' } }]), chain);
   assert.equal(closer.chainOf(pages), chain);
 });
+
+test('an orphan (listed, with no account now or at noon) is left exactly as it is, and reported', () => {
+  const orphan = { uid: 'gone', periodKey: M, totalPointsUnits: 40, formulaVersion: MINE };
+  const p = plan([
+    athlete('amy', [300]),
+    athlete('gone', null, { account: { exists: false, visible: false, createdStamp: null } }),
+  ], new Map([['gone', orphan]]));
+  assert.deepEqual(p.removed, [], 'never removed without a decision');
+  assert.equal(p.next.get('gone'), orphan);
+  assert.equal(p.none.orphan, 1);
+  // An account that existed at noon and is gone now was deleted: privacy.
+  const deleted = plan([athlete('del', [500], { account: { exists: false, visible: false, createdStamp: null } })],
+    new Map([['del', { uid: 'del', totalPointsUnits: 500, formulaVersion: MINE }]]));
+  assert.deepEqual(deleted.removed, ['del']);
+});

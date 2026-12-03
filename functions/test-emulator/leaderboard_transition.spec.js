@@ -462,7 +462,7 @@ test('CR04.c T4.4/T4.5: exact P composes a draft, G rebuilds, P resumes: P never
   await db().doc('users_public/sam').set({ username: 'Sam' });
   await db().doc(`users/sam/workouts/${ago(20)}`).set(JSON.parse(coachSets([60, 25])));
   await db().doc(`users/sam/workouts/${TODAY}`).set(JSON.parse(coachSets([130, 1])));
-  const [k1, k2, k3] = checkpoints();
+  const [k1, k2] = checkpoints();
   assert.equal(runAs('P', 'coach-register', COACH, 'sam').ok, true);
   // T4.5, the control: P creates its report before G claims. It stays.
   assert.equal(runAs('P', 'coach-report', COACH, 'sam', k1).ok, true);
@@ -484,11 +484,17 @@ test('CR04.c T4.4/T4.5: exact P composes a draft, G rebuilds, P resumes: P never
   assert.ok(!report.events.some((e) => e.type === 'e1rmPB' && !e.formulaOnly && e.e1rmKg === 130),
     'a PB only the formula change created is not praised');
   assert.deepEqual((await reportRef(k1).get()).data(), first, 'the earlier report P made is left alone');
-  // A genuine later achievement is praised, by G.
+  // A genuine later achievement is praised, by G. k2's window [k2 - 7, k2)
+  // always covers today (k3's never does: it starts at k1). Make it again, as
+  // the scheduler would after a change.
   await db().doc(`users/sam/workouts/${TODAY}`).set(JSON.parse(coachSets([130, 1], [135, 1])));
   assert.equal(runAs('G', 'coach-workout', 'sam', TODAY, coachSets([130, 1], [135, 1])).ok, true);
-  assert.equal(runAs('G', 'coach-report', COACH, 'sam', k3).ok, true);
-  const later = (await reportRef(k3).get()).data();
-  assert.ok(later.events.some((e) => e.type === 'e1rmPB' && e.e1rmKg === 135 && !e.formulaOnly));
+  await reportRef(k2).delete();
+  assert.equal(runAs('G', 'coach-report', COACH, 'sam', k2).ok, true);
+  const later = (await reportRef(k2).get()).data();
+  const pbs = later.events.filter((e) => e.type === 'e1rmPB');
+  assert.ok(pbs.some((e) => e.e1rmKg === 135 && !e.formulaOnly), JSON.stringify(pbs));
+  assert.ok(!pbs.some((e) => e.e1rmKg === 130 && !e.formulaOnly), 'the 130 kg single is still not praised');
+  assert.deepEqual((await reportRef(k1).get()).data(), first, 'the earlier report P made is still left alone');
   fs.rmSync(dir, { recursive: true, force: true });
 });

@@ -306,6 +306,38 @@ test('a withdrawn completed result stays private, and its owner cannot change it
   }
 });
 
+test('the closer progress and manifest are server-only (R2): no client reads or writes them', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('leaderboardClosing/2026-10').set({ status: 'final', generation: 1 });
+    await ctx.firestore().doc('leaderboardClosing/2026-10/pages/close-00001').set({ digests: { [OWNER]: 'x' } });
+  });
+  for (const db of [as(OWNER), as(OTHER), as(SUPER), anon()]) {
+    await assertFails(db.doc('leaderboardClosing/2026-10').get());
+    await assertFails(db.collection('leaderboardClosing').get());
+    await assertFails(db.doc('leaderboardClosing/2026-10/pages/close-00001').get());
+    await assertFails(db.doc('leaderboardClosing/2026-10').set({ status: 'final' }));
+    await assertFails(db.doc('leaderboardClosing/2026-11').set({ status: 'captured' }));
+    await assertFails(db.doc('leaderboardClosing/2026-10/pages/close-00002').set({ digests: {} }));
+  }
+});
+
+test('a closing record and month-end evidence are for the owner to read, and nobody to write (R2)', async () => {
+  for (const id of ['closing-2026-10', 'monthEnd-2026-10']) {
+    const path = `users/${OWNER}/showcase/${id}`;
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().doc(path).set({ periodKey: '2026-10', schema: 2 });
+    });
+    await assertSucceeds(as(OWNER).doc(path).get());
+    await assertFails(as(OTHER).doc(path).get());
+    await assertFails(anon().doc(path).get());
+    for (const uid of [OWNER, OTHER]) {
+      await assertFails(as(uid).doc(path).set({ days: {} }));
+      await assertFails(as(uid).doc(path).delete());
+      await assertFails(as(uid).doc(`users/${uid}/showcase/closing-2026-11`).set({ days: {} }));
+    }
+  }
+});
+
 test('private demographics stay private: another athlete cannot read users/{uid}.dob', async () => {
   await env.withSecurityRulesDisabled(async (ctx) => {
     await ctx.firestore().doc(`users/${OTHER}`).set({ dob: '01-01-1950', sex: 'male' });

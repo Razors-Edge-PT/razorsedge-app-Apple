@@ -57,7 +57,9 @@
 //
 // Someone takes part in M only if their uid is eligible, their account exists
 // now and is the one that existed at C, they are shown now, and they were not
-// hidden at E. Privacy always wins, at every step.
+// hidden at E. Privacy always wins, at every step. An orphan (an entry whose
+// account is gone now and was gone at C) is left exactly as it is and
+// reported, as the archive leaves one: nobody can tell whether it was deleted.
 
 'use strict';
 
@@ -435,6 +437,15 @@ function planFinal(periodKey, input) {
     return { entry, age: require('./age_firestore').ageEntryDoc(a.uid, periodKey, entry, result, silver), silver };
   };
   for (const a of athletes) {
+    // An orphan: listed, but with no account now and none at noon. Nobody can
+    // tell whether it was deleted, so it is left exactly as it is, as the
+    // archive leaves one (archive_baseline.js), and reported.
+    if (!a.record && !a.account.exists && (entries.has(a.uid) || ages.has(a.uid))) {
+      if (entries.has(a.uid)) next.set(a.uid, entries.get(a.uid));
+      if (ages.has(a.uid)) nextAge.set(a.uid, ages.get(a.uid));
+      none.orphan = (none.orphan || 0) + 1;
+      continue;
+    }
     const sameAccount = !!a.record && a.account.exists && a.account.createdStamp === a.record.accountCreated;
     // Taking part: everything at once, and privacy first.
     const eligible = isLeaderboardEligibleUid(a.uid) && sameAccount && !a.hiddenAtE;
@@ -735,7 +746,10 @@ async function nightly(nowMs) {
     await markUnprovable(periodKey, 'the capture did not finish within its read-time window');
   }
   const now = dataOf(await docRef(periodKey).get());
-  if (now.status !== Status.FINAL) logger.error('leaderboard month is not final', { periodKey, status: now.status });
+  // Before its deadline's window has passed, a month is still being closed.
+  if (now.status !== Status.FINAL && timing.now() >= timing.closeOf(periodKey) + READ_WINDOW_MS) {
+    logger.error('leaderboard month is not final', { periodKey, status: now.status });
+  }
   return { periodKey, status: now.status };
 }
 
