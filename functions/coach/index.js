@@ -264,16 +264,69 @@ function txStore(tx, base) {
  * rule (showcase/bodyweight.js pickBodyweightAsOf) — as a Map. One read of the
  * athlete's weigh-ins before the latest cutoff. Read-only.
  */
-async function recordedBodyweights(athleteUid, dateKeys) {
+async function recordedBodyweights(athleteUid, dateKeys, source) {
   const out = new Map();
   if (dateKeys.length === 0) return out;
   const latest = dateKeys.reduce((a, b) => (a > b ? a : b));
-  const snap = await db.collection('users').doc(athleteUid).collection('weights')
-    .where('timestamp', '<', admin.firestore.Timestamp.fromMillis(bodyweightCutoffMillis(latest)))
-    .get();
+  const query = db.collection('users').doc(athleteUid).collection('weights')
+    .where('timestamp', '<', admin.firestore.Timestamp.fromMillis(bodyweightCutoffMillis(latest)));
+  const snap = await query.get();
+  // Every weigh-in this answer depends on, for the commit checks (CR04.a).
+  if (source) {
+    source.weights = { query, digest: revisionsOf(snap) };
+    if (workoutHooks.afterWeights) await workoutHooks.afterWeights(athleteUid, source);
+  }
   const entries = snap.docs.map(weightEntryOfDoc);
   for (const d of dateKeys) out.set(d, pickBodyweightAsOf(entries, d));
   return out;
+}
+
+// ── The sources a write was worked out from (CR04.a/coach-workout) ──────────
+//
+// Analytics ownership (allowed) orders two RELEASES. It does not order two
+// writers of the same release: A reads a workout, B reads and commits a newer
+// version, then A commits last. So every write also proves, in its own
+// transaction, that what it was worked out from is still what is stored:
+//   * the workout: the same update time, or still absent once deleted;
+//   * on a day scored at a bodyweight: the same weigh-ins, by the exact query
+//     it read (every weigh-in before the cutoff, not a bounded sample).
+// Otherwise it throws StaleSource, writes nothing, and applyOrDefer works it
+// out again from a fresh read. The later change has its own trigger too.
+
+/** Test hooks only: never set in production. */
+const workoutHooks = { afterRead: null, afterWeights: null };
+
+/** Thrown when a workout or its weigh-ins changed since they were read. */
+class StaleSource extends Error {
+  constructor() {
+    super('the workout or its weigh-ins changed while it was being applied');
+    this.staleSource = true;
+  }
+}
+
+/** "id@seconds.nanos" of every document [snap] holds, in order (pure). */
+function revisionsOf(snap) {
+  return snap.docs.map((d) => `${d.id}@${d.updateTime.seconds}.${d.updateTime.nanoseconds}`).join('|');
+}
+
+/** The workout of [dateKey] as stored now, with its revision. */
+async function readSource(uid, dateKey) {
+  const ref = db.collection('users').doc(uid).collection('workouts').doc(dateKey);
+  const snap = await ref.get();
+  return { ref, data: snap.exists ? snap.data() : null, updateTime: snap.exists ? snap.updateTime : null, weights: null };
+}
+
+/** Throws StaleSource unless [source] is still what is stored (read through [tx]). */
+async function assertSourceCurrent(tx, source) {
+  if (!source) return;
+  const snap = await tx.get(source.ref);
+  const same = snap.exists
+    ? !!source.updateTime && snap.updateTime.isEqual(source.updateTime)
+    : !source.updateTime;
+  if (!same) throw new StaleSource();
+  if (source.weights && revisionsOf(await tx.get(source.weights.query)) !== source.weights.digest) {
+    throw new StaleSource();
+  }
 }
 
 /** Thrown when a write is no longer allowed. Nothing in that write happened. */
@@ -289,9 +342,10 @@ async function assertAllowed(tx, athleteUid, allowed) {
  * Applies [ops] (each called with the transaction) only while [allowed]
  * accepts the analytics state, all in one transaction.
  */
-async function commitAllowed(athleteUid, allowed, ops) {
+async function commitAllowed(athleteUid, allowed, ops, source) {
   await db.runTransaction(async (tx) => {
     await assertAllowed(tx, athleteUid, allowed);
+    await assertSourceCurrent(tx, source);
     for (const op of ops) op(tx);
   });
 }
@@ -308,7 +362,7 @@ async function commitAllowed(athleteUid, allowed, ops) {
  * trigger that checked just before a rebuild began, could still overwrite the
  * new run's analytics.
  */
-function firestoreStore(athleteUid, allowed = () => true) {
+function firestoreStore(athleteUid, allowed = () => true, source = null) {
   const base = analyticsRef(athleteUid);
   const typeResolver = makeExerciseTypeResolver(db, athleteUid);
   let pending = [];
@@ -317,7 +371,7 @@ function firestoreStore(athleteUid, allowed = () => true) {
     if (pending.length > 0) {
       const ops = pending;
       pending = [];
-      await commitAllowed(athleteUid, allowed, ops);
+      await commitAllowed(athleteUid, allowed, ops, source);
     }
   }
   async function queue(fn) {
@@ -382,10 +436,12 @@ function firestoreStore(athleteUid, allowed = () => true) {
       await flush(); // buffered writes must land before the txn reads
       await db.runTransaction(async (tx) => {
         await assertAllowed(tx, athleteUid, allowed);
+        // The workout and weigh-ins this was worked out from (CR04.a).
+        await assertSourceCurrent(tx, source);
         await fn(txStore(tx, base));
       });
     },
-    getBodyweightAsOfMany: (dateKeys) => recordedBodyweights(athleteUid, dateKeys),
+    getBodyweightAsOfMany: (dateKeys) => recordedBodyweights(athleteUid, dateKeys, source),
     // THE bounded exercise-type boundary. The resolver caches per exercise id
     // for this store's lifetime, so a whole-history bulk rebuild reads each
     // exercise document at most once, and a row that carries its own `type`
@@ -437,10 +493,11 @@ async function applyOrDefer(uid, dateKeys, work) {
       await work();
       return decision;
     } catch (err) {
-      if (!(err instanceof NotAllowed)) throw err;
+      // Decided again, and worked out again from a fresh read.
+      if (!(err instanceof NotAllowed) && !(err instanceof StaleSource)) throw err;
     }
   }
-  throw new Error('analytics rebuilds kept starting');
+  throw new Error('analytics rebuilds kept starting, or the workout kept changing');
 }
 
 /**
@@ -462,10 +519,12 @@ const coachAnalyticsOnWorkoutWrite = onDocumentWritten(
       await applyOrDefer(uid, [workoutId], async () => {
         // The workout as it is stored now, never the event's copy: a late or
         // repeated delivery must not put back older or deleted training
-        // (the same rule as the profile showcase, CR04.a).
-        const current = await db.collection('users').doc(uid).collection('workouts').doc(workoutId).get();
-        const store = firestoreStore(uid, mayApply);
-        await applyWorkoutDay(store, workoutId, current.exists ? current.data() : null);
+        // (the same rule as the profile showcase, CR04.a). Every write checks
+        // that it is still what is stored.
+        const source = await readSource(uid, workoutId);
+        if (workoutHooks.afterRead) await workoutHooks.afterRead(uid, workoutId, source);
+        const store = firestoreStore(uid, mayApply, source);
+        await applyWorkoutDay(store, workoutId, source.data);
         await store.flush();
       });
     } catch (err) {
@@ -518,8 +577,10 @@ const coachAnalyticsOnWeightWrite = onDocumentWritten(
 
       const decision = await applyOrDefer(uid, days.map((d) => d.id), async () => {
         for (const d of days) {
-          const store = firestoreStore(uid, mayApply);
-          await applyWorkoutDay(store, d.id, d.data());
+          // Each day as stored now, checked again by every write (CR04.a).
+          const source = await readSource(uid, d.id);
+          const store = firestoreStore(uid, mayApply, source);
+          await applyWorkoutDay(store, d.id, source.data);
           await store.flush();
         }
       });
@@ -1073,28 +1134,47 @@ async function lastTrainedWeek(athleteUid, beforeKey) {
 }
 
 /**
- * Generates one athlete's checkpoint report document. Idempotent (create-
- * only). THROWS when analytics are not verifiably ready — a report is never
- * fabricated from missing, failed, mid-bootstrap or wrong-generation
- * analytics; the scheduler leaves the slot empty and retries.
+ * What a report's draft was composed from (CR04.c/draft), read BEFORE it is
+ * composed: the analytics state, the E1RM baseline, the coach's settings, the
+ * PB events in its window and the weigh-ins its bodyweight section uses. The
+ * report is created only if none of them has changed since, in the same
+ * transaction that also requires the analytics to be ready and not owned by
+ * newer code. So a release that composed a draft and was then replaced (the
+ * newer release claimed or rebuilt the analytics) can never create it.
  */
-async function generateReport(coachUid, athleteUid, checkpointKey, tz) {
-  const ref = reportRef(coachUid, athleteUid, checkpointKey);
-  if ((await ref.get()).exists) return false;
+async function reportEvidence(coachUid, athleteUid, checkpointKey) {
+  const maxStartKey = cov.previousSameWeekdayKey(checkpointKey);
+  const [y, m, d] = cov.addDaysKey(checkpointKey, -21).split('-').map(Number);
+  const weights = db.collection('users').doc(athleteUid).collection('weights');
+  const docs = {
+    state: analyticsRef(athleteUid),
+    baseline: e1rmBaselineRef(athleteUid),
+    settings: athleteSettingsRef(coachUid, athleteUid),
+  };
+  const queries = {
+    events: analyticsRef(athleteUid).collection('events')
+      .where('dateKey', '>=', maxStartKey).where('dateKey', '<', checkpointKey),
+    // loadWeightEntries and latestWeighIn, exactly.
+    weighIns: weights.where('timestamp', '>=', admin.firestore.Timestamp.fromDate(new Date(Date.UTC(y, m - 1, d - 1))))
+      .orderBy('timestamp', 'asc'),
+    latest: weights.orderBy('timestamp', 'desc').limit(bwx.LATEST_WEIGH_IN_SCAN),
+  };
+  return { docs, queries };
+}
 
-  // Readiness gate (may self-heal an errored/never-run bootstrap).
-  let stateSnap = await analyticsRef(athleteUid).get();
-  let state = stateSnap.exists ? stateSnap.data() : null;
-  // A report from older code would praise PBs on its own formula (CR04.c).
-  if (enrollment.isNewerState(state, VERSIONS)) throw new OwnedByNewerRelease(athleteUid);
-  if (!enrollment.analyticsReady(state, VERSIONS)) {
-    const ready = await bootstrapIfNeeded(athleteUid, { maintenanceWasOff: false });
-    if (!ready) {
-      throw new Error(`analytics not ready for ${athleteUid} (status=${state && state.bootstrapStatus})`);
-    }
-    stateSnap = await analyticsRef(athleteUid).get();
-    state = stateSnap.data();
+/** The revisions of everything in [evidence], read through [reader] (pure shape). */
+async function revisionsOfEvidence(evidence, get) {
+  const out = {};
+  for (const [k, ref] of Object.entries(evidence.docs)) {
+    const snap = await get(ref);
+    out[k] = snap.exists ? `${snap.updateTime.seconds}.${snap.updateTime.nanoseconds}` : null;
   }
+  for (const [k, q] of Object.entries(evidence.queries)) out[k] = revisionsOf(await get(q));
+  return out;
+}
+
+/** The report document for one checkpoint, composed from what is stored now. */
+async function composeReport(coachUid, athleteUid, checkpointKey, tz, state) {
   const baselineSnap = await e1rmBaselineRef(athleteUid).get();
 
   const settingsSnap = await athleteSettingsRef(coachUid, athleteUid).get();
@@ -1161,7 +1241,7 @@ async function generateReport(coachUid, athleteUid, checkpointKey, tz) {
     e1rmPraiseFloorKey,
   });
 
-  await ref.create({
+  return {
     athleteUid,
     checkpointKey,
     weekday: cov.weekdayOfKey(checkpointKey),
@@ -1186,8 +1266,62 @@ async function generateReport(coachUid, athleteUid, checkpointKey, tz) {
     compositionVersion: COMPOSITION_VERSION,
     analyticsVersion: ANALYTICS_VERSION,
     e1rmFormulaVersion: E1RM_FORMULA_VERSION,
-  });
-  return true;
+  };
+}
+
+const REPORT_ATTEMPTS = 3;
+/** Test hooks only: never set in production. */
+const reportHooks = { afterCompose: null };
+
+/**
+ * Generates one athlete's checkpoint report document. Idempotent (create-
+ * only). THROWS when analytics are not verifiably ready — a report is never
+ * fabricated from missing, failed, mid-bootstrap or wrong-generation
+ * analytics; the scheduler leaves the slot empty and retries. It throws
+ * OwnedByNewerRelease when newer code owns the analytics, also if that
+ * happens while the draft is being composed (CR04.c).
+ */
+async function generateReport(coachUid, athleteUid, checkpointKey, tz) {
+  const ref = reportRef(coachUid, athleteUid, checkpointKey);
+  if ((await ref.get()).exists) return false;
+
+  // Readiness gate (may self-heal an errored/never-run bootstrap).
+  let stateSnap = await analyticsRef(athleteUid).get();
+  let state = stateSnap.exists ? stateSnap.data() : null;
+  // A report from older code would praise PBs on its own formula (CR04.c).
+  if (enrollment.isNewerState(state, VERSIONS)) throw new OwnedByNewerRelease(athleteUid);
+  if (!enrollment.analyticsReady(state, VERSIONS)) {
+    const ready = await bootstrapIfNeeded(athleteUid, { maintenanceWasOff: false });
+    if (!ready) {
+      throw new Error(`analytics not ready for ${athleteUid} (status=${state && state.bootstrapStatus})`);
+    }
+  }
+  const evidence = await reportEvidence(coachUid, athleteUid, checkpointKey);
+  for (let attempt = 1; attempt <= REPORT_ATTEMPTS; attempt += 1) {
+    // The revisions first, then the composition: a commit that finds them
+    // unchanged proves the composition read exactly them.
+    const seen = await revisionsOfEvidence(evidence, (target) => target.get());
+    stateSnap = await analyticsRef(athleteUid).get();
+    state = stateSnap.exists ? stateSnap.data() : null;
+    const doc = await composeReport(coachUid, athleteUid, checkpointKey, tz, state);
+    if (reportHooks.afterCompose) await reportHooks.afterCompose(attempt);
+    const outcome = await db.runTransaction(async (tx) => {
+      if ((await tx.get(ref)).exists) return 'exists';
+      const now = await tx.get(analyticsRef(athleteUid));
+      const current = now.exists ? now.data() : null;
+      if (enrollment.isNewerState(current, VERSIONS)) return 'newer';
+      if (!enrollment.analyticsReady(current, VERSIONS)) return 'not-ready';
+      const revisions = await revisionsOfEvidence(evidence, (target) => tx.get(target));
+      if (JSON.stringify(revisions) !== JSON.stringify(seen)) return 'stale';
+      tx.create(ref, doc);
+      return 'created';
+    });
+    if (outcome === 'created') return true;
+    if (outcome === 'exists') return false;
+    if (outcome === 'newer') throw new OwnedByNewerRelease(athleteUid);
+    if (outcome === 'not-ready') throw new Error(`analytics not ready for ${athleteUid}`);
+  }
+  throw new Error(`the report inputs for ${athleteUid} kept changing`);
 }
 
 /**
@@ -1523,6 +1657,10 @@ module.exports = {
     runBootstrap,
     bootstrapIfNeeded,
     generateReport,
+    reportHooks,
+    workoutHooks,
+    readSource,
+    StaleSource,
     refreshDraftReport,
     reviewContextForAthlete,
     attendanceFor,

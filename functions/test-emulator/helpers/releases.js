@@ -18,7 +18,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 
 assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'emulator only');
 
@@ -102,6 +102,40 @@ function runAs(name, ...args) {
   return out.result;
 }
 
+/**
+ * Starts one thing as [name]'s functions, without waiting (for an action that
+ * pauses: release_act.js pauseAt). Returns { done }, its result.
+ */
+function startAs(name, ...args) {
+  const release = RELEASES[name];
+  const child = spawn(
+    process.execPath,
+    [...release.preload(), path.join(__dirname, 'release_act.js'), release.root(), ...args.map(String)],
+    { env: { ...process.env, NODE_PATH: path.join(FUNCTIONS, 'node_modules') } },
+  );
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  const done = new Promise((resolve, reject) => {
+    child.on('exit', (code) => {
+      if (code !== 0) return reject(new Error(`${name} ${args.join(' ')}: ${out}`));
+      const r = JSON.parse(out.trim().split(String.fromCharCode(10)).pop());
+      assert.equal(r.formula, release.formula, `it really ran as ${name}`);
+      return resolve(r.result);
+    });
+  });
+  return { done };
+}
+
+/** Waits until [file] exists (a paused action has reached its pause). */
+async function waitForFile(file) {
+  for (let i = 0; i < 1200; i += 1) {
+    if (fs.existsSync(file)) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`never reached: ${file}`);
+}
+
 /** Runs one of [name]'s scripts against this emulator. */
 function scriptAs(name, script, args) {
   const release = RELEASES[name];
@@ -123,4 +157,5 @@ const removeOldRelease = removeReleases;
 
 module.exports = {
   GUARD_RELEASE, OLD_COMMIT, REFS, exactArtifacts, removeOldRelease, removeReleases, rootOf, runAs, scriptAs,
+  startAs, waitForFile,
 };

@@ -5,7 +5,8 @@
 //   * only an approved authority can score, and a replaced release cannot;
 //   * a month that has closed never changes again, except for privacy or a
 //     named repair, however many month ends pass;
-//   * one interrupted switch can still finish, once and only for a while;
+//   * an interrupted switch is finished by its closer, from what was saved
+//     before noon, or lapses;
 //   * one total never mixes formulas.
 //
 //   npm run test:emulator
@@ -23,6 +24,7 @@ const {
 } = require('./helpers/world');
 const baselines = require('../leaderboard/archive_baseline');
 const archive = require('../leaderboard/archive');
+const closer = require('../leaderboard/closer');
 
 const V3 = 'lb2-agg2-re6-e1rm3';
 const V3_RELEASE = path.join(__dirname, 'helpers', 'recovery_release.js');
@@ -118,7 +120,7 @@ function v3(...args) {
 // ── 1. Authority (CR01) ─────────────────────────────────────────────────────
 
 test('a marker never opens a board without the whole authority, live or later', async () => {
-  const authority = { generation: 1, formulaVersion: NEW() };
+  const authority = { generation: 1, formulaVersion: NEW(), previousFormula: guard.BASE_FORMULA };
   const approval = {
     ...authority, firstMonth: LIVE, periods: PERIODS, approvedOn: `${LIVE}-01`,
   };
@@ -348,8 +350,11 @@ test('an approval refuses while last month is settling, and if a new board has j
   const listed = cutover.proposedPeriods(await cutover.inventory());
   const get = admin.firestore.Transaction.prototype.get;
   let added = false;
+  // Every decision reads the whole activation history with one query.
+  const isHistory = (ref) => ref.path === guard.authorityRef().path ||
+    (ref._queryOptions && ref._queryOptions.collectionId === guard.ACTIVATION_COLLECTION);
   admin.firestore.Transaction.prototype.get = async function patched(ref) {
-    if (!added && ref.path === guard.authorityRef().path) {
+    if (!added && isHistory(ref)) {
       added = true;
       await lb.periodRef(far).set({ periodKey: far, kind: 'month', status: 'open' });
     }
@@ -589,31 +594,43 @@ test('a closed month that had no awards never gains any, even when someone leave
 
 // ── 3. A switch that was interrupted ────────────────────────────────────────
 
-test('an interrupted switch can finish once after its month closes, with all the held training', async () => {
+test('an interrupted switch is left to its closer, which switches and finalises it in one commit', async () => {
   await ready();
   await approveAll();
   // Saved while the board was held.
   await log('amy', `${LIVE}-07`, workout([BENCH, 140, 5]));
   const held = await publicMonth(LIVE);
+  // The month ends, then closes. Read times are real, so its deadlines are
+  // mapped onto real instants (leaderboard_closer.spec.js).
+  const serverNow = async () => {
+    const t = (await db().collection('zz').limit(1).get()).readTime.toMillis() + 1;
+    await new Promise((r) => setTimeout(r, 30));
+    return t;
+  };
+  const E = await serverNow();
+  const C = await serverNow();
   const at = startOf(NEXT) + 3 * DAY;
   moveClock(at);
-  // CR02.a: a workout saved on the third day, dated in the closed month, was
-  // saved after its deadline. It counts for Bea's profile and All Time, never
-  // for that month, not even through this switch.
+  // CR02.a: a workout saved after noon, dated in the closed month. It counts
+  // for Bea's profile and All Time, never for that month.
   const beaAtNoon = await dayTotal('bea', LIVE);
-  // Nothing but the command can use the exception. (log() saves it at the
-  // clock's time: the third day.)
   await log('bea', `${LIVE}-08`, workout([BENCH, 120, 5]));
   assert.ok(await dayTotal('bea', LIVE) > beaAtNoon, 'her personal data has it');
   await lb.runDailyLeaderboardMaintenance(at);
-  assert.deepEqual(await publicMonth(LIVE), held);
-  const copy = await baselines.capture({ nowMs: at });
+  assert.deepEqual(await publicMonth(LIVE), held, 'nothing incremental touches a closed month');
 
   const inv = await cutover.inventory({ nowMs: at });
   assert.equal(inv.closedSteps[LIVE], 'interrupted');
   assert.ok(cutover.recoveryState(inv).waiting.includes(`switch ${LIVE}`));
-  const plan = await cutover.switchBoard(LIVE, { nowMs: at });
-  assert.equal(plan.applied, true);
+  await refused(() => cutover.switchBoard(LIVE, { nowMs: at }), /closer switches and finalises it/);
+  const real = { ...closer.timing };
+  closer.timing.endOf = () => E;
+  closer.timing.closeOf = () => C;
+  try {
+    assert.equal((await closer.advance(LIVE)).status, closer.Status.FINAL);
+  } finally {
+    Object.assign(closer.timing, real);
+  }
   assert.deepEqual(await formulasOn(LIVE), [NEW()]);
   // Amy's training saved while the board was held counts. Bea's day-three
   // workout does not.
@@ -621,14 +638,12 @@ test('an interrupted switch can finish once after its month closes, with all the
   assert.equal(await total(LIVE, 'bea'), beaAtNoon, 'only what was saved before noon on the 1st');
   assert.ok((await guard.activationRef().get()).get('phases').settled[LIVE], 'recorded in the same commit');
 
-  // It is now closed like any other month.
+  // It is now final like any other month.
   const result = await publicMonth(LIVE);
   await log('amy', `${LIVE}-07`, workout([BENCH, 200, 5]));
   assert.equal((await cutover.switchBoard(LIVE, { nowMs: at })).closed, true);
   assert.equal((await cutover.settleBoard(LIVE, { nowMs: at })).closed, true);
   assert.deepEqual(await publicMonth(LIVE), result);
-  // A copy from before the switch must not undo it.
-  await refused(() => baselines.restoreMonth(copy, LIVE, { nowMs: at }), /switched after this copy/);
 
   for (const p of [NEXT, 'all_time']) await cutover.switchBoard(p, { nowMs: at });
   for (const p of PERIODS) await cutover.settleBoard(p, { nowMs: at });
@@ -642,7 +657,7 @@ test('if the second month end passes first, it lapses: it keeps its result, and 
   const old = await publicMonth(LIVE);
   const at = startOf(LATER) + 2 * HOUR;
   moveClock(at);
-  await refused(() => cutover.switchBoard(LIVE, { nowMs: at }), /too long ago/);
+  await refused(() => cutover.switchBoard(LIVE, { nowMs: at }), /its closer could not finish it/);
   for (const p of [NEXT, 'all_time']) {
     await cutover.switchBoard(p, { nowMs: at });
     await cutover.settleBoard(p, { nowMs: at });

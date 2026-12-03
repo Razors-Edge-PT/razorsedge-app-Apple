@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'exercise_type.dart';
 import 'periodization_model_utils.dart';
+import 'saved_record_match.dart' show savedSetField;
 import 'set_load.dart';
 import 'workout_model.dart';
 
@@ -147,10 +148,15 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
   static num? _numberOrNull(Object? v) =>
       v is num ? v : (v is String ? num.tryParse(v.trim()) : null);
 
+  /// A set's weight, reps or RIR as stored, also under the names older
+  /// screens saved them with (CR09.a). Only reads: the set never changes.
+  static Object? _field(Map<String, dynamic> s, String field) =>
+      savedSetField(s, field);
+
   /// Whether a set of a bodyweight exercise was lifted. +0 kg counts.
   static bool _lifted(Map<String, dynamic> s) => isRawSetPerformed(
-      weightKg: _numberOrNull(s['weight']),
-      reps: _numberOrNull(s['reps']),
+      weightKg: _numberOrNull(_field(s, 'weight')),
+      reps: _numberOrNull(_field(s, 'reps')),
       isBodyweight: true);
 
   /// A set's E1RM, from the same load that BB3 and the training history use.
@@ -159,11 +165,12 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
       Map<String, dynamic> s) {
     final bool isBodyweight = _isBodyweight(ex);
     if (isBodyweight && !_lifted(s)) return null;
-    final double? load = comparedLoadKg(s, _number(s['weight']),
+    final double? load = comparedLoadKg(s, _number(_field(s, 'weight')),
         isBodyweight: isBodyweight, bodyweightKg: _bodyweightKg);
     return load == null
         ? null
-        : formula.estimate(load, _number(s['reps']), _number(s['rir']));
+        : formula.estimate(
+            load, _number(_field(s, 'reps')), _number(_field(s, 'rir')));
   }
 
   Future<void> _loadBodyweight() async {
@@ -254,7 +261,7 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
 
                     if (topSet != null)
                       Text(
-                        '${formatWeightKg(_number(topSet['weight']), _unitOf(ex))} × ${topSet['reps'] ?? '0'} @ RIR ${topSet['rir'] ?? '0'}',
+                        '${formatWeightKg(_number(_field(topSet, 'weight')), _unitOf(ex))} × ${_field(topSet, 'reps') ?? '0'} @ RIR ${_field(topSet, 'rir') ?? '0'}',
                         style: const TextStyle(fontSize: 13, color: Colors.white70),
                       )
                     else if (_bodyweightAsked &&
@@ -276,9 +283,9 @@ class _WorkoutSummaryScreenState extends State<WorkoutSummaryScreen> {
                       ),
                       const SizedBox(height: 4),
                       ...sets.map((set) {
-                        final weight = _number(set['weight']);
-                        final reps = _number(set['reps']);
-                        final rir = _number(set['rir']);
+                        final weight = _number(_field(set, 'weight'));
+                        final reps = _number(_field(set, 'reps'));
+                        final rir = _number(_field(set, 'rir'));
                         final e1rm = e1rmOf(set);
 
                         return Padding(

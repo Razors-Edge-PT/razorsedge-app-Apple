@@ -110,10 +110,11 @@ test('a damaged approval opens nothing', async () => {
   await reset();
   await athlete('amy', 100);
   await makeOld([LIVE, 'all_time']);
-  const authority = { generation: 1, formulaVersion: NEW() };
+  const authority = { generation: 1, formulaVersion: NEW(), previousFormula: guard.BASE_FORMULA };
   const good = { ...authority, firstMonth: LIVE, periods: [LIVE, 'all_time'] };
   await guard.authorityRef().set(authority);
   await guard.activationRef().set(good);
+  const notPositive = /damaged|does not name|consecutive|does not follow|not newer/;
   // Only what is wrong with each one below can hold this board.
   assert.equal((await guard.boardStateOf(LATER)).state, 'open');
   for (const bad of [
@@ -125,11 +126,14 @@ test('a damaged approval opens nothing', async () => {
     { ...good, periods: [LIVE] },
     { ...good, periods: ['all_time'] },
     { ...good, periods: [CLOSED, LIVE, 'all_time'] },
+    // CR01.a: an approval that does not say which formula it replaced.
+    { ...good, previousFormula: undefined },
+    { ...good, previousFormula: NEW() },
   ]) {
-    await guard.activationRef().set(bad);
+    await guard.activationRef().set(JSON.parse(JSON.stringify(bad)));
     assert.equal((await guard.boardStateOf(LATER)).state, 'held', JSON.stringify(bad));
-    await assert.rejects(() => cutover.switchBoard(LIVE), /authority and approval do not agree/);
-    await assert.rejects(() => cutover.approve([LIVE, NEXT, 'all_time']), /damaged|do not agree/);
+    await assert.rejects(() => cutover.switchBoard(LIVE), notPositive);
+    await assert.rejects(() => cutover.approve([LIVE, NEXT, 'all_time']), notPositive);
     assert.equal(cutover.recoveryState(await cutover.inventory()).state, 'unclear');
   }
   assert.deepEqual(await formulasOn(LIVE), [OLD]);
@@ -776,7 +780,15 @@ test('future months switch too, and a retry after midnight keeps to the approved
     assert.deepEqual(inv.approval.periods, list, 'the list is the same');
     assert.equal(inv.approval.firstMonth, LIVE);
     await assert.rejects(() => cutover.approve([...list, CLOSED], { nowMs: midnight }), /completed month/);
+    // A month that closed before its switch is left to its closer, which
+    // switches and finalises it from the database as it was at noon
+    // (leaderboard_closer.spec.js). The other boards still finish.
+    const toCloser = kind === 'closed' && stoppedAfter === 0;
     for (const p of inv.approval.periods) {
+      if (toCloser && p === LIVE) {
+        await assert.rejects(() => cutover.switchBoard(p, { nowMs: midnight }), /closer switches and finalises it/);
+        continue;
+      }
       const plan = await cutover.switchBoard(p, { nowMs: midnight });
       // Only a month that switched before it closed is already final.
       const final = kind === 'closed' && p === LIVE && stoppedAfter === 1;
@@ -787,16 +799,19 @@ test('future months switch too, and a retry after midnight keeps to the approved
     await cutover.publishLive({ nowMs: midnight });
     assert.deepEqual(await cutover.checkLive({ nowMs: midnight }), [], 'the new month is published');
 
-    for (const p of list) {
+    for (const p of list.filter((x) => !(toCloser && x === LIVE))) {
       assert.deepEqual(await formulasOn(p), [NEW()], p);
       assert.equal(await pointerOf(p), NEW(), p);
     }
-    for (const [p, uid] of [[LIVE, 'amy'], [LIVE, 'bea'], [NEXT, 'amy'], [LATER, 'bea']]) {
+    const pairs = [[LIVE, 'amy'], [LIVE, 'bea'], [NEXT, 'amy'], [LATER, 'bea']]
+      .filter(([p]) => !(toCloser && p === LIVE));
+    for (const [p, uid] of pairs) {
       assert.equal(await total(p, uid), await dayTotal(uid, p), `${p} ${uid}`);
     }
     assert.deepEqual(await completedMonth(), closed, 'no completed month joined in');
     const after = await cutover.inventory({ nowMs: midnight });
-    assert.equal(cutover.recoveryState(after).state, 'switched');
+    // Until its closer has switched it, the closed month is still waiting.
+    assert.equal(cutover.recoveryState(after).state, toCloser ? 'part-way' : 'switched');
     assert.deepEqual(after.boards.map((b) => b.periodKey).sort(), [CLOSED, ...list].sort(), 'no new boards');
 
     // The new month is live. Its profile and board agree, and training counts.

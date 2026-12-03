@@ -14,6 +14,7 @@
 //   release_act.js <root> e1rm
 
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const path = require('node:path');
 
 if (!process.env.FIRESTORE_EMULATOR_HOST) throw new Error('emulator only');
@@ -55,6 +56,14 @@ async function orHandOver(uid, fn) {
     if (!err.superseded) throw err;
     if (uid) await showcase.handOverIfSuperseded(uid, err);
     return { superseded: true };
+  }
+}
+
+/** Writes [dir]/[name], then waits until the test writes [dir]/go. */
+async function pauseAt(dir, name) {
+  fs.writeFileSync(path.join(dir, name), '');
+  for (let i = 0; i < 1200 && !fs.existsSync(path.join(dir, 'go')); i += 1) {
+    await new Promise((r) => setTimeout(r, 100));
   }
 }
 
@@ -164,6 +173,41 @@ const actions = {
   // The checkpoint scheduler's report for one athlete.
   async 'coach-report'(coachUid, athleteUid, checkpointKey) {
     const coach = load('coach');
+    try {
+      const made = await coach._internals.generateReport(coachUid, athleteUid, checkpointKey, 'Pacific/Auckland');
+      return { ok: true, made };
+    } catch (err) {
+      return { ok: false, newer: !!err.ownedByNewer, error: String(err.message) };
+    }
+  },
+  // showcaseOnWorkoutWrite's V2 transaction, then a PAUSE between its
+  // superseded failure and the hand-over (CR01.a/handoff). The test changes
+  // the authority while it waits.
+  async 'workout-handover-paused'(uid, dateKey, json, dir) {
+    const data = JSON.parse(json);
+    await db.doc(`users/${uid}/workouts/${dateKey}`).set(data);
+    let failure = null;
+    try {
+      await retrying(() => showcase.applyWorkoutDayV2Transactionally(uid, dateKey, data));
+    } catch (err) {
+      failure = err;
+    }
+    if (!failure || !failure.superseded) return { superseded: false };
+    await pauseAt(dir, 'failed');
+    try {
+      await showcase.handOverIfSuperseded(uid, failure);
+      return { superseded: true, handover: 'done' };
+    } catch (err) {
+      return { superseded: true, handover: 'refused', indeterminate: !!err.indeterminate };
+    }
+  },
+  // The checkpoint scheduler's report, PAUSED once its draft is composed
+  // (CR04.c/draft). The test lets newer code take the analytics meanwhile.
+  async 'coach-report-paused'(coachUid, athleteUid, checkpointKey, dir) {
+    const coach = load('coach');
+    coach._internals.reportHooks.afterCompose = async (attempt) => {
+      if (attempt === 1) await pauseAt(dir, 'composed');
+    };
     try {
       const made = await coach._internals.generateReport(coachUid, athleteUid, checkpointKey, 'Pacific/Auckland');
       return { ok: true, made };

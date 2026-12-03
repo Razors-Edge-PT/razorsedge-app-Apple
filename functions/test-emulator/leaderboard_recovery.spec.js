@@ -106,9 +106,10 @@ for (const stage of ['before any switch', 'part-way through the switch', 'after 
     assert.equal(JSON.stringify([...(await entriesOf(LIVE))]), held, 'deploying it publishes nothing');
 
     recover('backfill_profile_showcase_v2.js', '--apply', '--force');
-    recover('backfill_profile_showcase_v2.js', '--verify');
+    // A candidate verifying its own rebuild (ROLLOUT.md step 6).
+    recover('backfill_profile_showcase_v2.js', '--verify', '--candidate');
     recover('backfill_profile_showcase.js', '--apply', '--force');
-    recover('backfill_profile_showcase.js', '--verify');
+    recover('backfill_profile_showcase.js', '--verify', '--candidate');
     assert.match(recover('cutover_leaderboard_formula.js'), /READY\. This was a dry run/);
     recover('cutover_leaderboard_formula.js', '--apply', '--periods', LIST);
     recover('cutover_leaderboard_formula.js', '--verify');

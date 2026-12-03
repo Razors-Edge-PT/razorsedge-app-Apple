@@ -85,6 +85,9 @@ const LEASE_MS = 3 * 60 * 1000;
 const MAX_WRITES = 450;
 const READ_CONCURRENCY = 10;
 
+/** The page size in use. Only tests make it smaller. */
+const limits = { pageSize: PAGE_SIZE };
+
 const Status = Object.freeze({
   CAPTURING_END: 'capturing-end',
   CAPTURING_CLOSE: 'capturing-close',
@@ -205,7 +208,10 @@ async function markUnprovable(periodKey, reason) {
 async function whyMayNotApprove(tx, nowMs) {
   const periodKey = guard.previousMonthKey(guard.currentMonthKey(nowMs));
   const doc = dataOf(await tx.get(docRef(periodKey)));
-  if (doc) return terminal(doc.status) ? null : `${periodKey} is still closing (${doc.status})`;
+  if (doc && doc.status === Status.UNPROVABLE) {
+    return `${periodKey} could not be proved, so it is unresolved. The owner decides first (OD2)`;
+  }
+  if (doc) return doc.status === Status.FINAL ? null : `${periodKey} is still closing (${doc.status})`;
   if (nowMs < guard.closingTimeOf(periodKey) + READ_WINDOW_MS) return `${periodKey} has not been closed yet`;
   // After the closer's first month, every month must have been closed.
   const anyClosed = !(await tx.get(db().collection(COLLECTION).limit(1))).empty;
@@ -223,7 +229,7 @@ function isReadTimeGone(err) {
 
 /** The users page after [cursor], at the transaction's read time. */
 function usersPage(tx, cursor, fields) {
-  let q = db().collection('users').orderBy(admin.firestore.FieldPath.documentId()).limit(PAGE_SIZE);
+  let q = db().collection('users').orderBy(admin.firestore.FieldPath.documentId()).limit(limits.pageSize);
   if (cursor) q = q.startAfter(cursor);
   return tx.get(q.select(...fields));
 }
@@ -236,7 +242,7 @@ async function readEndPage(doc) {
       scanned: page.docs.map((d) => d.id),
       hidden: page.docs.filter((d) => d.get(LEADERBOARD_VISIBLE_FIELD) === false).map((d) => d.id),
       last: page.docs.length ? page.docs[page.docs.length - 1].id : null,
-      full: page.size === PAGE_SIZE,
+      full: page.size === limits.pageSize,
     };
   });
 }
@@ -285,7 +291,7 @@ async function readClosePage(doc) {
       scanned: page.docs.map((d) => d.id),
       records,
       last: page.docs.length ? page.docs[page.docs.length - 1].id : null,
-      full: page.size === PAGE_SIZE,
+      full: page.size === limits.pageSize,
     };
   });
 }
@@ -517,7 +523,8 @@ async function finalise(periodKey, options) {
   const { repair, dryRun, beforeCommit } = Object.assign({ repair: false, dryRun: false }, options);
   const result = await db().runTransaction(async (tx) => {
     const scoring = await guard.readScoring(tx);
-    if (scoring.role !== guard.Role.ACTIVE) {
+    // A dry run only reads: any release with a positive history may compare.
+    if (scoring.role !== guard.Role.ACTIVE && !(dryRun && scoring.history.positive)) {
       return { refused: guard.whyNotScoring(scoring) || 'this release is not active' };
     }
     const doc = dataOf(await tx.get(docRef(periodKey)));
@@ -656,7 +663,7 @@ async function finalise(periodKey, options) {
       updatedAt: serverTime(),
     });
     return { applied: true, writes, interrupted, entries: plan.next.size, none: plan.none, plan };
-  });
+  }, dryRun ? { readOnly: true } : undefined);
   if (result.refused) throw Object.assign(new Error(result.refused), { refused: true });
   return result;
 }
@@ -761,6 +768,7 @@ module.exports = {
   finalise,
   io,
   leaderboardMonthCloser,
+  limits,
   markUnprovable,
   monthToClose,
   nightly,

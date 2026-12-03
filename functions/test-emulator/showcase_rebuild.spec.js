@@ -311,13 +311,14 @@ test('a wrong day is reported even when the month, the board and the profile all
   assert.doesNotMatch(refused.out, /amy/);
   assert.equal((await guard.activationRef().get()).exists, false);
 
-  const verify = runScript('backfill_profile_showcase_v2.js', ['--verify']);
+  // This release is a candidate, verifying its own data (ROLLOUT.md step 6).
+  const verify = runScript('backfill_profile_showcase_v2.js', ['--verify', '--candidate']);
   assert.equal(verify.code, 1, verify.out);
   assert.match(verify.out, new RegExp(`amy: ${LIVE}-03 horizontalPress: day score is nothing`));
 
   const rebuilt = runScript('backfill_profile_showcase_v2.js', ['--apply', '--force']);
   assert.equal(rebuilt.code, 0, rebuilt.out);
-  assert.equal(runScript('backfill_profile_showcase_v2.js', ['--verify']).code, 0);
+  assert.equal(runScript('backfill_profile_showcase_v2.js', ['--verify', '--candidate']).code, 0);
   const applied = runScript('cutover_leaderboard_formula.js', ['--apply', '--periods', list]);
   assert.equal(applied.code, 0, applied.out);
   assert.match(applied.out, /Replayed 4 accounts from their workouts: everything matches/);

@@ -66,6 +66,28 @@ double? _number(Object? v) {
   return n == null || !n.isFinite ? null : (n == 0 ? 0.0 : n);
 }
 
+/// The names older screens saved a set's values under.
+const Map<String, String> _legacyNames = <String, String>{
+  'weight': 'actualWeight',
+  'reps': 'actualReps',
+  'rir': 'actualRir',
+};
+
+/// A saved set's [field] ('weight', 'reps' or 'rir') as it is stored: under
+/// its name, or, only when that is missing, under the name older screens used
+/// (CR09.a). Only reads: the set is never changed.
+Object? savedSetField(Map<dynamic, dynamic> set, String field) =>
+    set[field] ?? set[_legacyNames[field]];
+
+/// A saved set's weight, reps or RIR as a number, as scoring and [RecordMatch]
+/// read it. Null when it has none: a missing RIR is not a RIR of 0.
+double? savedSetWeight(Map<dynamic, dynamic> set) =>
+    _number(savedSetField(set, 'weight'));
+double? savedSetReps(Map<dynamic, dynamic> set) =>
+    _number(savedSetField(set, 'reps'));
+double? savedSetRir(Map<dynamic, dynamic> set) =>
+    _number(savedSetField(set, 'rir'));
+
 List<_Set> _setsOf(Object? exercises) {
   final List<_Set> out = <_Set>[];
   if (exercises is! List) return out;
@@ -80,8 +102,8 @@ List<_Set> _setsOf(Object? exercises) {
     for (final Object? s in row['sets'] as List<Object?>) {
       if (s is! Map) continue;
       // The names older screens saved are read as scoring reads them.
-      final double? weight = _number(s['weight'] ?? s['actualWeight']);
-      final double? reps = _number(s['reps'] ?? s['actualReps']);
+      final double? weight = savedSetWeight(s);
+      final double? reps = savedSetReps(s);
       if (weight == null && reps == null) continue; // nothing was lifted
       final String unit = _text(s['unit'] ?? row['unit']);
       out.add(_Set(
@@ -94,7 +116,7 @@ List<_Set> _setsOf(Object? exercises) {
           _number(s['weightAdded']) ?? _number(s['addedWeight']),
           reps,
           // A missing RIR is not a RIR of 0.
-          _number(s['rir'] ?? s['actualRir']),
+          savedSetRir(s),
         ].join('|'),
         '$weight x $reps',
       ));

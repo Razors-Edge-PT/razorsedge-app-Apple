@@ -393,3 +393,30 @@ module.exports = {
   monthlyProblems,
   sameDerived: same,
 };
+
+/**
+ * Why --verify must not run from this checkout, or null (pure, CR04.b/replay).
+ * The verifiers compare stored private data with a replay on THIS code's
+ * formula. While another formula is the active one, the stored data is on
+ * that formula, and every athlete would look wrong: a repair prompted by it
+ * would move them to the wrong formula. So they run from the active release.
+ * A candidate may verify only its own rebuild (ROLLOUT.md step 6), and only
+ * when the operator says so with --candidate.
+ */
+function verifierRefusal(scoring, { candidate } = {}) {
+  const { Role, whyNotScoring } = require('../leaderboard/board_formula');
+  const { LEADERBOARD_FORMULA_VERSION } = require('../leaderboard/reducer');
+  if (scoring.role === Role.ACTIVE) return null;
+  if (scoring.role === Role.CANDIDATE) {
+    if (candidate) return null;
+    return `${LEADERBOARD_FORMULA_VERSION} is not the active formula: ${scoring.authority.formulaVersion} is `
+      + `(generation ${scoring.authority.generation}). Verify from the exact commit of `
+      + `${scoring.authority.formulaVersion}. Only after this release's own rebuild (ROLLOUT.md step 6) add --candidate`;
+  }
+  if (scoring.role === Role.SUPERSEDED) {
+    return `${whyNotScoring(scoring)}. Verify from the exact commit of ${scoring.authority.formulaVersion}`;
+  }
+  return `the activation history is not positive (${whyNotScoring(scoring)}), so no formula can be verified`;
+}
+
+module.exports.verifierRefusal = verifierRefusal;

@@ -22,8 +22,11 @@
 //
 // ── One committed state, or nothing (CR05.a) ────────────────────────────────
 // The copy is read at ONE moment: a read-only transaction at a single read
-// time T0 covers every closed month, every saved copy, everyone's choice and
-// every withdrawal still being cleaned up. As a check that also holds where
+// time T0 covers WHICH months exist (board documents, age boards, and every
+// board that has entries but no document of its own, found by one paged
+// collection-group read), every closed month, every saved copy, everyone's
+// choice, every month's closing status and every withdrawal still being
+// cleaned up. Nothing is listed outside T0. As a check that also holds where
 // read times are not kept (the emulator), every document read must have been
 // written at or before T0, both reads must match, and no withdrawal may be in
 // progress. Otherwise it tries again, then refuses. Two matching reads, or a
@@ -31,6 +34,24 @@
 // Medals stay exactly as they were while the same people are listed. Otherwise
 // they are worked out again from the original entries. Training after the copy
 // was made is never part of it, and workouts and media are never touched.
+//
+// ── What each month's reference is (CR05.a/finality) ────────────────────────
+// Each closed month in the copy is labelled at T0:
+//   final-records  its closer has finalised it (closer.js). Its reference is
+//                  its closing records, with everyone's CURRENT choice: a
+//                  comparison re-derives it, and a repair finalises it again.
+//                  It can never take away a result earned before noon, or
+//                  keep a change saved after it.
+//   legacy         it closed before the closer's first month. Its reference
+//                  is the result OBSERVED in this copy. It is not claimed to be
+//                  exactly the pre-noon result, and it is never recomputed.
+//   provisional    anything else: still closing, unprovable, or never closed
+//                  although the closer was running. It is never judged, and
+//                  never repaired from a copy. Only its closer finishes it.
+// The copy that protects a transition must have its latest closed month
+// final-records (scripts/leaderboard_archive.js refuses to save one that
+// does not). A legacy month can only receive a late pre-noon save long after
+// it closed, and that would be reported like any other change, for the owner.
 
 'use strict';
 
@@ -57,13 +78,18 @@ const {
   boardRef,
   clock,
   currentMonthKey,
+  isBoardPeriod,
   phaseOf,
   readScoring,
   settlingMonth,
   whyNotScoring,
 } = require('./board_formula');
 
-const BASELINE_SCHEMA = 'leaderboardArchive/2';
+const BASELINE_SCHEMA = 'leaderboardArchive/3';
+const MonthClass = Object.freeze({ FINAL_RECORDS: 'final-records', LEGACY: 'legacy', PROVISIONAL: 'provisional' });
+/** Entries read per page when finding which boards exist, and the most read in all. */
+const ENUMERATION_PAGE = 1000;
+const MAX_ENUMERATED = 500000;
 /** Kept well inside one Firestore commit, as in cutover.js. */
 const MAX_WRITES = 450;
 
@@ -116,7 +142,7 @@ const serialize = (baseline) => `${JSON.stringify(encode(baseline), null, 1)}\n`
 function parse(text) {
   const baseline = decode(JSON.parse(text));
   if (!baseline || baseline.schema !== BASELINE_SCHEMA || !baseline.months || !baseline.choices ||
-      !isMonthPeriod(baseline.openFrom)) {
+      !baseline.classes || !isMonthPeriod(baseline.openFrom)) {
     throw new Error('this file is not a leaderboard archive');
   }
   return baseline;
@@ -187,11 +213,59 @@ function switchedAt(board) {
 
 const atOneMoment = (fn) => db().runTransaction(fn, { readOnly: true });
 
-/** Every month with a board, before [openFrom]. */
-async function monthsBefore(openFrom) {
-  const { boards, ageBoards } = await archive.listBoards();
-  return [...new Set([...boards, ...ageBoards])]
-    .filter((p) => isMonthPeriod(p) && p < openFrom).sort();
+/**
+ * Every board named at [tx]'s read time: the documents of leaderboards and
+ * leaderboardsAge, and every board that only has entries (one paged,
+ * bounded collection-group read). Throws `refused` past MAX_ENUMERATED.
+ */
+async function boardsAt(tx) {
+  const ids = new Set();
+  const homes = ['leaderboards', ageFs.AGE_COLLECTION];
+  for (const name of homes) {
+    for (const d of (await tx.get(db().collection(name).select())).docs) if (isBoardPeriod(d.id)) ids.add(d.id);
+  }
+  let last = null;
+  let count = 0;
+  for (;;) {
+    let q = db().collectionGroup('entries').orderBy(admin.firestore.FieldPath.documentId())
+      .select().limit(ENUMERATION_PAGE);
+    if (last) q = q.startAfter(last);
+    const page = await tx.get(q);
+    for (const d of page.docs) {
+      const board = d.ref.parent.parent;
+      if (board && board.parent && !board.parent.parent && homes.includes(board.parent.id) && isBoardPeriod(board.id)) {
+        ids.add(board.id);
+      }
+    }
+    count += page.size;
+    if (count > MAX_ENUMERATED) {
+      throw Object.assign(new Error(`more than ${MAX_ENUMERATED} entries: too many to list at one moment`), { refused: true });
+    }
+    if (page.size < ENUMERATION_PAGE) break;
+    last = page.docs[page.docs.length - 1];
+  }
+  return ids;
+}
+
+/** Every month with a board before [openFrom], at [tx]'s read time. */
+async function monthsAt(tx, openFrom) {
+  return [...await boardsAt(tx)].filter((p) => isMonthPeriod(p) && p < openFrom).sort();
+}
+
+/** Each month's closing status, at [tx]'s read time: { periodKey: status }. */
+async function closingStatusesAt(tx) {
+  const closer = require('./closer');
+  const q = await tx.get(db().collection(closer.COLLECTION).select('status'));
+  return Object.fromEntries(q.docs.filter((d) => isMonthPeriod(d.id)).map((d) => [d.id, d.get('status') || null]));
+}
+
+/** A month's class (pure). See "What each month's reference is". */
+function classOf(periodKey, board, statuses) {
+  const status = statuses[periodKey];
+  if (status === 'final' && board && board.final) return MonthClass.FINAL_RECORDS;
+  if (status) return MonthClass.PROVISIONAL;
+  const first = Object.keys(statuses).sort()[0];
+  return !first || periodKey < first ? MonthClass.LEGACY : MonthClass.PROVISIONAL;
 }
 
 const MAX_CAPTURE_ATTEMPTS = 5;
@@ -221,10 +295,14 @@ async function capture(options) {
     } else if (serialize(first.copy) !== serialize(second.copy)) {
       why = 'the two reads did not match';
     } else {
+      const months = Object.keys(second.copy.months).sort();
+      const latest = months[months.length - 1] || null;
       return Object.assign({
         schema: BASELINE_SCHEMA,
         capturedAt: new Date(opts.nowMs).toISOString(),
         readTime: t0.toDate().toISOString(),
+        latestClosed: latest,
+        latestClass: latest ? second.copy.classes[latest] : null,
       }, second.copy);
     }
   }
@@ -248,7 +326,6 @@ async function readEverything(opts, t0, attempt, read) {
   // The earliest month that is not closed. It and any later month have no
   // final result yet, so they are never in the copy.
   const openFrom = settlingMonth(opts.nowMs) || currentMonthKey(opts.nowMs);
-  const periods = await monthsBefore(openFrom);
   const step = async (name) => {
     if (opts.during) await opts.during(attempt, read, name);
   };
@@ -258,6 +335,10 @@ async function readEverything(opts, t0, attempt, read) {
       const t = snap && snap.exists && snap.updateTime;
       if (t && t.toMillis() > latestMs) latestMs = t.toMillis();
     };
+    // Which months exist, at T0 (CR05.a/enumeration).
+    const periods = await monthsAt(tx, openFrom);
+    await step('listed');
+    const statuses = await closingStatusesAt(tx);
     const users = await tx.get(db().collection('users').select());
     users.docs.forEach(seen);
     const uids = new Set(users.docs.map((d) => d.id));
@@ -281,8 +362,9 @@ async function readEverything(opts, t0, attempt, read) {
     const choices = all.length ? await readChoices(tx, all, seen) : {};
     const withdrawals = await tx.get(archive.pendingCol().limit(1));
     withdrawals.docs.forEach(seen);
+    const classes = Object.fromEntries(periods.map((p) => [p, classOf(p, months[p].board, statuses)]));
     return {
-      copy: { openFrom, months, saved, choices },
+      copy: { openFrom, months, saved, choices, classes },
       latestMs,
       withdrawing: !withdrawals.empty,
     };
@@ -398,12 +480,68 @@ function monthDifferences(expected, current) {
  * includes any such month that has appeared since.
  */
 async function compare(baseline) {
-  const now = await monthsBefore(baseline.openFrom);
+  const { now, statuses, boards } = await atOneMoment(async (tx) => {
+    const months = await monthsAt(tx, baseline.openFrom);
+    const snaps = months.length ? await tx.getAll(...months.map((p) => boardRef(p))) : [];
+    return {
+      now: months,
+      statuses: await closingStatusesAt(tx),
+      boards: Object.fromEntries(months.map((p, i) => [p, dataOf(snaps[i])])),
+    };
+  });
   const out = [];
   for (const periodKey of [...new Set([...Object.keys(baseline.months), ...now])].sort()) {
-    out.push(await atOneMoment((tx) => compareMonth(tx, baseline, periodKey)));
+    const cls = currentClass(baseline, periodKey, boards[periodKey], statuses);
+    if (cls === MonthClass.FINAL_RECORDS) out.push(await compareFinal(baseline, periodKey));
+    else if (cls === MonthClass.PROVISIONAL) out.push(provisional(periodKey));
+    else out.push(await atOneMoment((tx) => compareMonth(tx, baseline, periodKey)));
   }
   return out;
+}
+
+/**
+ * A month's class for comparing and repairing: final-records once its closer
+ * has finalised it (whatever the copy said: a later capture replaces a
+ * provisional one), otherwise what the copy says. A month the copy does not
+ * have is compared as legacy (with nothing), unless it is closing.
+ */
+function currentClass(baseline, periodKey, board, statuses) {
+  if (statuses[periodKey] === 'final' && board && board.final) return MonthClass.FINAL_RECORDS;
+  if (statuses[periodKey]) return MonthClass.PROVISIONAL;
+  return (baseline.classes || {})[periodKey] || MonthClass.LEGACY;
+}
+
+const provisional = (periodKey) => ({
+  periodKey, cls: MonthClass.PROVISIONAL, provisional: true,
+  differences: [], removed: [], returned: [], unsure: false, orphans: [],
+});
+
+/**
+ * A final month, compared with what its closing records and everyone's
+ * CURRENT choice give (closer.finalise, as a dry run). Read-only.
+ */
+async function compareFinal(baseline, periodKey) {
+  const closer = require('./closer');
+  const r = await closer.finalise(periodKey, { repair: true, dryRun: true });
+  const p = r.plan;
+  const differences = [
+    ...p.changed.map((uid) => ({ what: 'entry', uid, reason: 'differs from its closing records' })),
+    ...p.removed.map((uid) => ({ what: 'entry', uid, reason: 'should not be there' })),
+    ...p.ageChanged.map((uid) => ({ what: 'age entry', uid, reason: 'differs from its closing records' })),
+    ...p.ageRemoved.map((uid) => ({ what: 'age entry', uid, reason: 'should not be there' })),
+    ...(p.ageBoard ? [{ what: 'silver', reason: 'has changed' }] : []),
+    ...(p.medals ? [{ what: 'medals', reason: 'have changed' }] : []),
+    ...p.savedChanged.map((uid) => ({ what: 'saved copy', uid, reason: 'differs from its closing records' })),
+  ];
+  const copy = baseline.months[periodKey];
+  const stamp = copy && copy.board && copy.board.final;
+  const now = (await boardRef(periodKey).get()).get('final');
+  if (stamp && (!now || now.recordsDigest !== stamp.recordsDigest)) {
+    differences.push({ what: 'closing records', reason: 'have changed since the copy was made' });
+  }
+  return {
+    periodKey, cls: MonthClass.FINAL_RECORDS, differences, removed: [], returned: [], unsure: false, orphans: [],
+  };
 }
 
 const EMPTY = { board: null, entries: {}, ageBoard: null, ages: {}, medals: null };
@@ -452,6 +590,19 @@ async function compareMonth(tx, baseline, periodKey, options) {
  */
 async function restoreMonth(baseline, periodKey, options) {
   const { nowMs, orphans: orphanChoice } = Object.assign({ nowMs: clock.now() }, options);
+  const { statuses, board } = await atOneMoment(async (tx) => ({
+    statuses: await closingStatusesAt(tx), board: dataOf(await tx.get(boardRef(periodKey))),
+  }));
+  const cls = currentClass(baseline, periodKey, board, statuses);
+  if (cls === MonthClass.PROVISIONAL) {
+    throw Object.assign(new Error(`${periodKey} is provisional: it is never repaired from a copy. Its closer finishes it`),
+      { refused: true });
+  }
+  if (cls === MonthClass.FINAL_RECORDS) {
+    // Finalised again from its closing records, with everyone's current choice.
+    const r = await require('./closer').finalise(periodKey, { repair: true });
+    return { writes: r.writes, cls };
+  }
   const result = await db().runTransaction(async (tx) => {
     const scoring = await readScoring(tx);
     if (scoring.role === Role.SUPERSEDED || scoring.role === Role.UNKNOWN) {
@@ -523,6 +674,8 @@ async function restoreMonth(baseline, periodKey, options) {
 module.exports = {
   BASELINE_SCHEMA,
   Choice,
+  MonthClass,
+  classOf,
   serialize,
   parse,
   sha256,

@@ -64,12 +64,12 @@ Record the exact release SHA. Deployment and AAB production must use that same s
 Determine deployment needs from the changes since the relevant deployment baseline and live state, not just the latest commit or dirty files.
 
 - **Scoring changes have their own guide.** If `LEADERBOARD_FORMULA_VERSION` (or a version it is built from) differs from the live functions, or its boards have not all been switched, follow `docs/e1rm/ROLLOUT.md` instead of this section. The first such release runs in this order:
-  1. Bootstrap the scoring authority (`cutover_leaderboard_formula.js --bootstrap`, from P).
-  2. Record **every** live revision with traffic or a tag, and every trigger route.
-  3. Save the protected copy of closed months **before** P.
-  4. Deploy the guard release (P), with unchanged scores, to all **23** functions: the 13 that write to a board or publish one, and the 10 coach functions.
-  5. Prove that none of the recorded revisions still runs.
-  6. Compare the closed months with that copy (UNCHANGED, or stop), and replay private data.
+  1. Bootstrap the scoring authority (`cutover_leaderboard_formula.js --bootstrap`, from P), and deploy P's closer (`leaderboardMonthCloser`) before a month ends. Wait until that month is final (`scripts/leaderboard_closer.js --status`).
+  2. Record **every** live revision with traffic or a tag, its own timeout, and every trigger route, as `gcloud` JSON, and run `scripts/release_drain_manifest.js` on it (it stops on missing evidence).
+  3. Save the protected copy of closed months **before** the rest of P. It refuses unless the latest closed month is final from its closing records.
+  4. Deploy the guard release (P), with unchanged scores, to every function in `functions/release/functions.json` (writers, publishers, the closer and the coach functions). Never a fixed count.
+  5. Prove that none of the recorded revisions still runs, after the manifest's wait.
+  6. Compare the closed months with that copy (UNCHANGED, or stop), and run the V1/V2 verifiers and replays **from the exact P commit** (they refuse from a release that is not active).
   7. Only then can the new scoring release (G) be deployed. Deploying any G function can start a hold on the live boards, and it must never run beside functions from before P. Merge with a merge commit, never a squash or rebase, so that P and G keep their tested SHAs. Deploying P, deploying G, each rebuild and the list of boards need separate approvals, and Internal Testing comes first. An app release request does not include any of them. Once P is live, never deploy functions from before it. Once G is approved, recover only with a newer release, never P.
 - Client-only changes require no Firebase deployment.
 - Trace changes in shared Functions helpers to every affected exported function. Build a precise `--only` list using selectors such as `functions:exportName`; do not use the broad `npm run deploy` script by default.

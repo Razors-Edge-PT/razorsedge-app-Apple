@@ -52,6 +52,16 @@ Use synthetic athletes only. Never copy, export or import production data.
   leaves and returns between, and inside, its two reads. The copy must describe
   the moment it started, or refuse. The emulator honours read times, but only
   managed Firestore can show it for a large copy.
+- It also checks the closer's read times (R2, V03): within one hour, a
+  read-only transaction and a query at a **microsecond** read time return
+  exactly the versions committed at or before it, including a document deleted
+  and one created a microsecond later; a read time more than an hour old (with
+  point-in-time recovery off) is refused, and the error is recorded; one capture
+  of a few thousand synthetic accounts, paged as the closer pages, finishes
+  well inside the hour. Record the times and the exact error.
+- It checks the archive's listing at one read time (R4): a board with entries
+  but no document, added and removed between the copy's reads, is listed
+  exactly as it was at T0.
 - No production function, schedule, trigger or website points at it.
 - It sets a hard limit on reads, writes and time, and stops when it reaches one.
 

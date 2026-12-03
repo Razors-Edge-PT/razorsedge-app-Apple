@@ -1,0 +1,102 @@
+{
+  "schema": 1,
+  "note": "The functions a scoring release (P or G) deploys, and how each is triggered. ROLLOUT.md, its scripts and test/release_functions.test.js read this file.",
+  "functions": [
+    {
+      "name": "showcaseRebuildWorker",
+      "trigger": "firestore"
+    },
+    {
+      "name": "showcaseOnWorkoutWrite",
+      "trigger": "firestore"
+    },
+    {
+      "name": "showcaseOnWeightWrite",
+      "trigger": "firestore"
+    },
+    {
+      "name": "showcaseOnSexChange",
+      "trigger": "firestore"
+    },
+    {
+      "name": "showcaseOnExerciseUnitWrite",
+      "trigger": "firestore"
+    },
+    {
+      "name": "leaderboardOnPublicProfileWrite",
+      "trigger": "firestore"
+    },
+    {
+      "name": "leaderboardOnShowcaseWrite",
+      "trigger": "firestore"
+    },
+    {
+      "name": "leaderboardOnVisibilityWrite",
+      "trigger": "firestore"
+    },
+    {
+      "name": "leaderboardReconcileDaily",
+      "trigger": "schedule"
+    },
+    {
+      "name": "leaderboardMedalsOnEntryWrite",
+      "trigger": "firestore"
+    },
+    {
+      "name": "leaderboardAgeOnEntryWrite",
+      "trigger": "firestore"
+    },
+    {
+      "name": "leaderboardPublicPublisher",
+      "trigger": "schedule"
+    },
+    {
+      "name": "publicLeaderboard",
+      "trigger": "https"
+    },
+    {
+      "name": "leaderboardMonthCloser",
+      "trigger": "schedule"
+    },
+    {
+      "name": "coachAnalyticsOnWorkoutWrite",
+      "trigger": "firestore"
+    },
+    {
+      "name": "coachAnalyticsOnWeightWrite",
+      "trigger": "firestore"
+    },
+    {
+      "name": "coachOnAthleteSettingsWritten",
+      "trigger": "firestore"
+    },
+    {
+      "name": "coachOnAthleteAssignmentsWritten",
+      "trigger": "firestore"
+    },
+    {
+      "name": "coachOnCoachAssignmentsWritten",
+      "trigger": "firestore"
+    },
+    {
+      "name": "coachCheckpointScheduler",
+      "trigger": "schedule"
+    },
+    {
+      "name": "coachReviewContext",
+      "trigger": "callable"
+    },
+    {
+      "name": "coachPrepareCheckInCopy",
+      "trigger": "callable"
+    },
+    {
+      "name": "coachUndoCheckIn",
+      "trigger": "callable"
+    },
+    {
+      "name": "coachSkipCheckIn",
+      "trigger": "callable"
+    }
+  ]
+}

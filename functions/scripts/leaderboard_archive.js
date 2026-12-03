@@ -13,6 +13,11 @@
 //     month, a later one, all time, workouts, private scores or media.
 //   * Each month is repaired in ONE transaction that reads everyone's current
 //     choice. Nobody who has opted out, or deleted their account, comes back.
+//   * Each month has a reference (archive_baseline.js): its closing records
+//     once its closer has finalised it, or the copy for a legacy month. A
+//     provisional month is never judged or repaired. A copy whose latest
+//     closed month is not final from its records is refused: the transition
+//     waits for safe evidence (CR05.a).
 //   * THE FILE HOLDS NAMES, IDS AND SCORES. Keep it private. It must be outside
 //     the repository: a deploy uploads everything in functions/.
 //   * The output shows months, counts and shortened hashes, never who.
@@ -103,12 +108,14 @@ const hash = (uid) => crypto.createHash('sha256').update(uid).digest('hex').slic
 
 /** One month's comparison, with no identities. */
 function report(r) {
+  if (r.provisional) return `${r.periodKey}: PROVISIONAL, not judged. Only its closer can finish it`;
   const notes = [];
   if (r.removed.length) notes.push(`${r.removed.length} removed for privacy`);
   if (r.returned.length) notes.push(`${r.returned.length} opted back in`);
+  const against = r.cls === 'final-records' ? ' [against its closing records]' : ' [against the copy]';
   const lines = [
     `${r.periodKey}: ${r.differences.length ? `${r.differences.length} DIFFERENCE(S)` : 'unchanged'}` +
-    `${notes.length ? ` (${notes.join(', ')})` : ''}`,
+    `${notes.length ? ` (${notes.join(', ')})` : ''}${against}`,
   ];
   if (r.unsure) lines.push('  DECIDE: these medals cannot be worked out again from the entries');
   if (r.orphans && r.orphans.length) {
@@ -137,13 +144,18 @@ async function main(argv) {
 
   if (options.mode === 'capture') {
     const baseline = await baselines.capture();
+    if (baseline.latestClosed && baseline.latestClass !== baselines.MonthClass.FINAL_RECORDS) {
+      w(`REFUSED. Nothing was saved: the latest closed month, ${baseline.latestClosed}, is ${baseline.latestClass},`);
+      w('not final from its closing records. Wait until its closer has finalised it (ROLLOUT.md, step 3).');
+      return 1;
+    }
     const text = baselines.serialize(baseline);
     baselines.parse(text);
     // Never replace a copy that may already be approved.
     fs.writeFileSync(options.file, text, { flag: 'wx', mode: 0o600 });
     for (const [p, month] of Object.entries(baseline.months)) {
-      w(`${p}: ${Object.keys(month.entries).length} entries, ${Object.keys(month.ages).length} age entries, ` +
-        `medals ${month.medals ? `on ${month.medals.formulaVersion}` : 'none'}`);
+      w(`${p} (${baseline.classes[p]}): ${Object.keys(month.entries).length} entries, ` +
+        `${Object.keys(month.ages).length} age entries, medals ${month.medals ? `on ${month.medals.formulaVersion}` : 'none'}`);
       if (!baselines.medalsCanBeWorkedOut(month)) {
         w('  NOTE: these medals cannot be worked out again from the entries. If someone leaves');
         w('  this month, someone has to decide its medals.');
@@ -167,9 +179,12 @@ async function main(argv) {
   const results = await baselines.compare(baseline);
   for (const r of results) w(report(r));
   const changed = results.filter((r) => r.differences.length);
+  const unjudged = results.filter((r) => r.provisional).map((r) => r.periodKey);
   if (options.mode === 'compare') {
-    w(`\nComparison: ${changed.length ? 'DIFFERENT' : 'UNCHANGED'}`);
-    return changed.length ? 1 : 0;
+    if (changed.length) w('\nComparison: DIFFERENT');
+    else if (unjudged.length) w(`\nComparison: PROVISIONAL (${unjudged.join(', ')} not judged). Stop until its closer finishes`);
+    else w('\nComparison: UNCHANGED');
+    return changed.length || unjudged.length ? 1 : 0;
   }
   // A month whose only issue is an undecided orphan can still be repaired,
   // once someone has decided (--orphans remove).

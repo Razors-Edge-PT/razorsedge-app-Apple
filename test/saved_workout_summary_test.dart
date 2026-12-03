@@ -628,6 +628,106 @@ void main() {
       }
     });
 
+    // CR09.a: the list passes a record's sets through as they are stored. A
+    // set an older screen saved as {actualWeight, actualReps} is shown,
+    // chosen and estimated as it was lifted, through a read-only accessor.
+    testWidgets('a set saved under the older names is shown and estimated as '
+        'lifted, and nothing is written', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(900, 3000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      final workouts =
+          db.collection('users').doc(_uid).collection('workouts');
+      final Map<String, dynamic> saved = <String, dynamic>{
+        'date': '2026-11-12',
+        'exercises': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'exerciseId': 'B', 'name': 'Bench',
+            'sets': <Map<String, dynamic>>[
+              <String, dynamic>{'weight': 150, 'reps': 3, 'rir': 0},
+              <String, dynamic>{'actualWeight': 52.5, 'actualReps': 10},
+            ],
+          },
+          <String, dynamic>{
+            'exerciseId': 'C', 'name': 'Curl',
+            'sets': <Map<String, dynamic>>[
+              <String, dynamic>{'actualWeight': 40, 'actualReps': 8, 'actualRir': 2},
+            ],
+          },
+        ],
+      };
+      await workouts.doc('2026-11-12').set(saved);
+      final stored = await _all(workouts);
+      final writes = <String>[];
+      final logged = _LoggedDb(db, writes);
+      prefs.dispose();
+      prefs = ExerciseFormulaPreferences(firestore: logged);
+      ExerciseFormulaPreferences.shared = prefs;
+      ExerciseUnitRegistry.shared = ExerciseUnitRegistry(firestore: logged);
+
+      // The E1RM a canonical set of the same load gets: the twin.
+      Future<String> twinE1rm(Map<String, dynamic> set, String id, String name) async {
+        await tester.pumpWidget(const SizedBox());
+        await tester.pumpWidget(MaterialApp(
+          home: WorkoutSummaryScreen(
+            workoutName: 'Twin',
+            exercises: <Map<String, dynamic>>[
+              <String, dynamic>{'exerciseId': id, 'name': name, 'sets': <Map<String, dynamic>>[set]},
+            ],
+            uid: _uid,
+            bodyweight: () async => null,
+          ),
+        ));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(name));
+        await tester.pumpAndSettle();
+        // The expanded table: its header, then weight, reps, RIR and E1RM.
+        final List<String?> texts =
+            tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).toList();
+        return texts[texts.indexOf('E1RM') + 4]!;
+      }
+      final String benchTwin = await twinE1rm(
+          <String, dynamic>{'weight': 52.5, 'reps': 10}, 'B', 'Bench');
+      final String curlTwin = await twinE1rm(
+          <String, dynamic>{'weight': 40, 'reps': 8, 'rir': 2}, 'C', 'Curl');
+      expect(benchTwin, isNot('—'));
+
+      await tester.pumpWidget(MaterialApp(
+        home: SavedWorkoutsScreen(firestore: logged, uid: _uid),
+      ));
+      await tester.pumpAndSettle();
+      await tester
+          .tap(find.byKey(const ValueKey<String>('saved-workout-2026-11-12')));
+      await tester.pumpAndSettle();
+      final String kg150 = formatWeightKg(150, ExerciseWeightUnit.kg);
+      final String kg52 = formatWeightKg(52.5, ExerciseWeightUnit.kg);
+      final String kg40 = formatWeightKg(40, ExerciseWeightUnit.kg);
+      expect(find.text('$kg150 × 3 @ RIR 0'), findsOneWidget,
+          reason: 'the heavier canonical set is still the best');
+      expect(find.text('$kg40 × 8 @ RIR 2'), findsOneWidget,
+          reason: 'an older set alone is the best set, with its own RIR');
+      await tester.tap(find.text('Bench'));
+      await tester.tap(find.text('Curl'));
+      await tester.pumpAndSettle();
+      expect(find.text(kg52), findsOneWidget, reason: '52.5, not 0');
+      expect(find.text('10'), findsOneWidget, reason: '10 reps, not 0');
+      expect(find.text('0 kg'), findsNothing);
+      expect(find.text('2.0'), findsOneWidget, reason: 'an explicit RIR is kept');
+      expect(find.text('0.0'), findsNWidgets(2),
+          reason: 'an explicit 0, and a missing RIR shown as today');
+      expect(find.text(benchTwin), findsOneWidget,
+          reason: 'estimated exactly like the same set saved canonically');
+      expect(find.text(curlTwin), findsOneWidget);
+
+      final WorkoutSummaryScreen summary = tester
+          .widget<WorkoutSummaryScreen>(find.byType(WorkoutSummaryScreen));
+      expect(summary.exercises, saved['exercises'],
+          reason: 'the sets are passed and kept exactly as stored');
+      expect(writes, isEmpty, reason: 'nothing is ever written');
+      expect(await _all(workouts), stored);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets("a bodyweight set uses its own day's weigh-in, when known",
         (WidgetTester tester) async {
       final user = db.collection('users').doc(_uid);

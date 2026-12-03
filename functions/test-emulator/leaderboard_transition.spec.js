@@ -326,3 +326,169 @@ test('CR04.c: no older coach function puts its formula back over GoodLift analyt
   assert.ok(!praised.events.some((e) => e.formulaOnly), 'the 130 kg single is not praised');
   assert.equal((await coachState()).formula, 2);
 });
+
+// ── RAP-v1: the residual corrections, on the exact releases ─────────────────
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { startAs, waitForFile } = require('./helpers/releases');
+const G_FORMULA = 'lb2-agg2-re5-e1rm2';
+const pauseDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'goodlift-pause-'));
+
+test('CR01.a T1.3, the probe: generation 0 beside G\'s approval is not positive for P or G', async () => {
+  await legacyWorld('P');
+  await approveAll(); // G, generation 1, replacing the base formula
+  // The authority is rolled back to a genuine-shaped generation 0.
+  await guard.authorityRef().set(guard.baseAuthorityDoc());
+  await db().doc(`leaderboards/${NEXT}`).set({ periodKey: NEXT, kind: 'month', status: 'open' });
+  const before = JSON.stringify(await outputs());
+  await db().doc('profileRebuildJobs/amy').set({ status: 'queued', mode: 'full', phase: 'days', step: 5, generation: 3 });
+  const job = (await db().doc('profileRebuildJobs/amy').get()).data();
+  for (const release of ['P', 'G']) {
+    const r = runAs(release, 'deliver', 'amy', `${NEXT}-03`, 'null', sets([BENCH, 140, 3]), new Date().toISOString());
+    assert.deepEqual([r.ok, r.indeterminate], [false, true], `${release}: no private score, no hand-over`);
+    assert.deepEqual(runAs(release, 'worker', 'amy'), { indeterminate: true }, `${release}: no job progress`);
+  }
+  assert.equal(JSON.stringify(await outputs()), before, 'no entry, marker, board or private score moved');
+  assert.deepEqual((await db().doc('profileRebuildJobs/amy').get()).data(), job);
+  // Privacy still works.
+  runAs('P', 'visible', 'cat', false);
+  assert.equal((await entriesOf(LIVE)).has('cat'), false);
+});
+
+test('CR01.a T1.9: a hand-over paused while the authority becomes unknown changes nothing, then happens once', async () => {
+  await legacyWorld('P');
+  await approveAll(); // P is now superseded
+  await db().doc('profileRebuildJobs/amy').set({ status: 'done', mode: 'full', step: 9, generation: 4 });
+  const job = (await db().doc('profileRebuildJobs/amy').get()).data();
+  const dir = pauseDir();
+  const run = startAs('P', 'workout-handover-paused', 'amy', `${LIVE}-04`, sets([BENCH, 150, 3]), dir);
+  await waitForFile(path.join(dir, 'failed'));
+  await guard.authorityRef().set(guard.baseAuthorityDoc()); // unknown now
+  fs.writeFileSync(path.join(dir, 'go'), '');
+  const r = await run.done;
+  assert.deepEqual(r, { superseded: true, handover: 'refused', indeterminate: true });
+  assert.deepEqual((await db().doc('profileRebuildJobs/amy').get()).data(), job, 'the job is byte-identical');
+  // The authority is restored from the verified chain, with the operator's
+  // approval of the exact result. The event's retry then hands over, once.
+  const restored = scriptAs('G', 'cutover_leaderboard_formula.js',
+    ['--restore-authority', '--expect', `${G_FORMULA}@1`, '--apply']);
+  assert.equal(restored.code, 0, restored.out);
+  const retry = runAs('P', 'workout', 'amy', `${LIVE}-04`, sets([BENCH, 150, 3]));
+  assert.equal(retry.superseded, true);
+  const after = (await db().doc('profileRebuildJobs/amy').get()).data();
+  assert.equal(after.generation, job.generation + 1, 'exactly one restart');
+  assert.deepEqual(after.reasons, ['superseded']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('CR01.a T1.10: a candidate preparing private data stops writing once the authority is damaged', async () => {
+  await legacyWorld('P');
+  const ok = runAs('G', 'workout', 'amy', `${LIVE}-05`, sets([BENCH, 120, 3]));
+  assert.ok(!ok.indeterminate && !ok.superseded, 'a candidate prepares private data');
+  const days = async (d) => (await db().collection('users/amy/showcase/v2/days').where('dateKey', '==', d).get()).size;
+  assert.ok(await days(`${LIVE}-05`) > 0);
+  await guard.authorityRef().update({ generation: 'damaged' });
+  const r = runAs('G', 'workout', 'amy', `${LIVE}-06`, sets([BENCH, 125, 3]));
+  assert.equal(r.indeterminate, true);
+  assert.equal(await days(`${LIVE}-06`), 0, 'no further private write');
+});
+
+test('CR05.b T3.1: after an account is deleted, G\'s late refreshes never put it back anywhere', async () => {
+  await reset(); // G active
+  for (const [uid, kg] of [['amy', 160], ['bea', 90], ['cat', 80]]) {
+    await db().doc(`users/${uid}`).set(uid === 'bea' ? { sex: 'F' } : { sex: 'M', leaderboardVisible: true });
+    await db().doc(`users_public/${uid}`).set({ username: uid });
+    runAs('G', 'weight', uid, '2024-01-01', 90);
+    train('G', uid, `${LIVE}-02`, sets([BENCH, kg, 3]));
+  }
+  for (const p of [LIVE, 'all_time']) runAs('G', 'medals', p);
+  assert.ok((await entriesOf('all_time')).has('amy'));
+  // The account is deleted and its deletion has run. Its public profile and
+  // showcase survive (CR05.b).
+  await db().doc('users/amy').delete();
+  await require('../leaderboard/firestore_store').withdrawUser('amy', Date.now(), { deleted: true });
+  for (let i = 0; i < 2; i += 1) {
+    runAs('G', 'all-time', 'amy');
+    runAs('G', 'deliver', 'amy', `${LIVE}-02`, 'null', sets([BENCH, 160, 3]), new Date().toISOString());
+    runAs('G', 'worker', 'amy');
+    for (const p of [LIVE, 'all_time']) runAs('G', 'medals', p);
+  }
+  const ageFs = require('../leaderboard/age_firestore');
+  for (const p of [LIVE, 'all_time']) {
+    assert.equal((await entriesOf(p)).has('amy'), false, `${p}: no raw entry (Friends reads it)`);
+    assert.equal((await ageFs.ageEntryRef(p, 'amy').get()).exists, false, `${p}: no age entry`);
+    assert.ok(!JSON.stringify((await db().doc(`leaderboardMedals/${p}`).get()).data() || {}).includes('"amy"'), `${p}: no award`);
+  }
+  await ageFs.publishAll(Date.now());
+  const published = (await db().collection('leaderboardPublic').get()).docs.map((d) => JSON.stringify(d.data()));
+  const appBoards = await Promise.all(['_male', '_female'].map(async (s) => JSON.stringify(
+    [(await db().doc(`leaderboards/${LIVE}${s}`).get()).data(), (await db().doc(`leaderboardsAge/${LIVE}${s}`).get()).data()])));
+  assert.ok(published.length >= 6, 'the website snapshots');
+  assert.ok(![...published, ...appBoards].some((t) => t.includes('"amy"')), 'nowhere in the published snapshots');
+  // Controls: an account without the field is shown; a genuine return is.
+  assert.ok((await entriesOf('all_time')).has('bea'));
+  runAs('G', 'visible', 'cat', false);
+  runAs('G', 'visible', 'cat', true);
+  runAs('G', 'worker', 'cat');
+  runAs('G', 'all-time', 'cat');
+  assert.ok((await entriesOf('all_time')).has('cat'), 'an opt-back-in is shown again');
+});
+
+test('CR04.b/replay: on a P installation, verify from P is clean, from G it refuses, and P repairs a stale 1.7.61 delivery', async () => {
+  await legacyWorld('P');
+  const fromP = scriptAs('P', 'backfill_profile_showcase_v2.js', ['--verify']);
+  assert.equal(fromP.code, 0, fromP.out);
+  const fromG = scriptAs('G', 'backfill_profile_showcase_v2.js', ['--verify']);
+  assert.equal(fromG.code, 1, fromG.out);
+  assert.match(fromG.out, new RegExp(`REFUSED\\. Nothing was checked: ${G_FORMULA} is not the active formula: ${P_FORMULA}`));
+  const v1FromG = scriptAs('G', 'backfill_profile_showcase.js', ['--verify']);
+  assert.match(v1FromG.out, /REFUSED\. Nothing was checked/);
+  // A stale 1.7.61 delivery: the event's copy of an older version.
+  runAs('OLD', 'deliver', 'amy', `${LIVE}-02`, 'null', sets([BENCH, 60, 1]), new Date().toISOString());
+  const stale = scriptAs('P', 'backfill_profile_showcase_v2.js', ['--verify']);
+  assert.equal(stale.code, 1, 'detected');
+  const repaired = scriptAs('P', 'backfill_profile_showcase_v2.js', ['--uid', 'amy', '--apply', '--force']);
+  assert.equal(repaired.code, 0, repaired.out);
+  assert.equal(scriptAs('P', 'backfill_profile_showcase_v2.js', ['--verify']).code, 0, 'P\'s replay restores P\'s result');
+});
+
+test('CR04.c T4.4/T4.5: exact P composes a draft, G rebuilds, P resumes: P never creates it; a report P made first stays', async () => {
+  await reset();
+  await db().doc(`coachAssignments/${COACH}`).set({ athletes: { sam: true } });
+  await db().doc(`accountEntitlements/${COACH}`).set({ coach: { state: 'active' } });
+  await db().doc('users/sam').set({ sex: 'M' });
+  await db().doc('users_public/sam').set({ username: 'Sam' });
+  await db().doc(`users/sam/workouts/${ago(20)}`).set(JSON.parse(coachSets([60, 25])));
+  await db().doc(`users/sam/workouts/${TODAY}`).set(JSON.parse(coachSets([130, 1])));
+  const [k1, k2, k3] = checkpoints();
+  assert.equal(runAs('P', 'coach-register', COACH, 'sam').ok, true);
+  // T4.5, the control: P creates its report before G claims. It stays.
+  assert.equal(runAs('P', 'coach-report', COACH, 'sam', k1).ok, true);
+  const first = (await reportRef(k1).get()).data();
+  // T4.4: P composes, then waits while G rebuilds the analytics.
+  const dir = pauseDir();
+  const run = startAs('P', 'coach-report-paused', COACH, 'sam', k2, dir);
+  await waitForFile(path.join(dir, 'composed'));
+  assert.equal(runAs('G', 'coach-register', COACH, 'sam').ok, true);
+  const g = await coachState();
+  assert.deepEqual([g.formula, g.status], [2, 'complete']);
+  fs.writeFileSync(path.join(dir, 'go'), '');
+  const p = await run.done;
+  assert.deepEqual([p.ok, p.newer], [false, true], 'P\'s create is refused, and retried by the scheduler');
+  assert.equal((await reportRef(k2).get()).exists, false);
+  assert.equal(runAs('G', 'coach-report', COACH, 'sam', k2).ok, true);
+  const report = (await reportRef(k2).get()).data();
+  assert.equal(report.e1rmFormulaVersion, 2, 'G\'s draft');
+  assert.ok(!report.events.some((e) => e.type === 'e1rmPB' && !e.formulaOnly && e.e1rmKg === 130),
+    'a PB only the formula change created is not praised');
+  assert.deepEqual((await reportRef(k1).get()).data(), first, 'the earlier report P made is left alone');
+  // A genuine later achievement is praised, by G.
+  await db().doc(`users/sam/workouts/${TODAY}`).set(JSON.parse(coachSets([130, 1], [135, 1])));
+  assert.equal(runAs('G', 'coach-workout', 'sam', TODAY, coachSets([130, 1], [135, 1])).ok, true);
+  assert.equal(runAs('G', 'coach-report', COACH, 'sam', k3).ok, true);
+  const later = (await reportRef(k3).get()).data();
+  assert.ok(later.events.some((e) => e.type === 'e1rmPB' && e.e1rmKg === 135 && !e.formulaOnly));
+  fs.rmSync(dir, { recursive: true, force: true });
+});

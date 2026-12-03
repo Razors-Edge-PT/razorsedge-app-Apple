@@ -15,11 +15,19 @@ async function activateScoring() {
   if (!process.env.FIRESTORE_EMULATOR_HOST) throw new Error('emulator only');
   const guard = require('../../leaderboard/board_formula');
   const { LEADERBOARD_FORMULA_VERSION } = require('../../leaderboard/reducer');
-  const authority = { generation: 1, formulaVersion: LEADERBOARD_FORMULA_VERSION };
   const batch = admin.firestore().batch();
-  batch.set(guard.authorityRef(), authority);
+  if (LEADERBOARD_FORMULA_VERSION === guard.BASE_FORMULA) {
+    // The guard release is active under the bootstrapped generation 0.
+    batch.set(guard.authorityRef(), guard.baseAuthorityDoc());
+    await batch.commit();
+    return;
+  }
+  // One verified chain (CR01.a): the base formula, then this one.
+  const authority = { generation: 1, formulaVersion: LEADERBOARD_FORMULA_VERSION };
+  batch.set(guard.authorityRef(), { ...authority, previousFormula: guard.BASE_FORMULA });
   batch.set(guard.activationRef(), {
     ...authority,
+    previousFormula: guard.BASE_FORMULA,
     firstMonth: FIRST_MONTH,
     periods: [FIRST_MONTH, 'all_time'],
     approvedOn: `${FIRST_MONTH}-01`,

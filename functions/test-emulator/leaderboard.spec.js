@@ -55,7 +55,14 @@ async function wipe(uid) {
   await showcase.jobRef(uid).delete().catch(() => {});
 }
 
+/**
+ * Every athlete here has an account (users/{uid}). A missing account is never
+ * shown on a board (CR05.b).
+ */
+const account = (uid) => db().collection('users').doc(uid).set({}, { merge: true });
+
 async function weighIn(uid, dateKey, weight) {
+  await account(uid);
   const [y, m, d] = dateKey.split('-').map(Number);
   return db().collection('users').doc(uid).collection('weights')
     .add({ weight, unit: 'kg', tod: 'am', timestamp: admin.firestore.Timestamp.fromMillis(Date.UTC(y, m - 1, d, 0, 0, 0)) });
@@ -63,6 +70,7 @@ async function weighIn(uid, dateKey, weight) {
 
 /** What showcaseOnWorkoutWrite does for one workout write. */
 async function logWorkout(uid, dateKey, data) {
+  await account(uid);
   const ref = db().collection('users').doc(uid).collection('workouts').doc(dateKey);
   if (data) await ref.set(data);
   else await ref.delete();

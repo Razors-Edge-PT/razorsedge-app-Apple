@@ -52,6 +52,7 @@ function parseArgs(argv) {
     uid: null,
     apply: false,
     verify: false,
+    candidate: false,
     force: false,
     limit: 0,
     concurrency: 3,
@@ -62,6 +63,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--apply') out.apply = true;
     else if (arg === '--verify') out.verify = true;
+    else if (arg === '--candidate') out.candidate = true;
     else if (arg === '--force') out.force = true;
     else if (arg === '--uid') out.uid = argv[++i];
     else if (arg === '--limit') out.limit = Number(argv[++i]) || 0;
@@ -73,6 +75,7 @@ function parseArgs(argv) {
   }
   if (!out.projectId) throw new Error('--project requires a value');
   if (out.apply && out.verify) throw new Error('Choose either --apply or --verify, not both');
+  if (out.candidate && !out.verify) throw new Error('--candidate only works with --verify');
   if (!Number.isInteger(out.concurrency) || out.concurrency < 1 || out.concurrency > 8) {
     throw new Error('--concurrency must be 1..8');
   }
@@ -106,6 +109,15 @@ async function main() {
   const mode = options.verify ? 'verify' : options.apply ? 'apply' : 'dry-run';
   process.stdout.write(`Profile showcase V2 backfill — mode: ${mode}\nProject: ${options.projectId}\n\n`);
 
+  if (options.verify) {
+    // CR04.b/replay: only the active release's formula is the one to check.
+    const why = require('../showcase/replay_check').verifierRefusal(
+      await require('../leaderboard/board_formula').readScoring(), { candidate: options.candidate });
+    if (why) {
+      process.stdout.write(`REFUSED. Nothing was checked: ${why}.\n`);
+      return 1;
+    }
+  }
   let uids;
   if (options.uid) uids = [options.uid];
   else {

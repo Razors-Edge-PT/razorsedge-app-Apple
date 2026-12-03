@@ -56,8 +56,11 @@ test('a dry run is the default, and unsafe or unknown options are refused', () =
     verify: false,
     inventory: false,
     bootstrap: false,
+    restore: false,
+    expect: null,
     help: false,
   });
+  assert.equal(parseArgs(['--restore-authority', '--expect', 'lb2-agg2-re5-e1rm2@1']).restore, true);
   assert.deepEqual(
     parseArgs(['--apply', '--periods', 'all_time, 2026-12,2027-01,2026-12']).periods,
     ['2026-12', '2027-01', 'all_time'],
@@ -65,6 +68,11 @@ test('a dry run is the default, and unsafe or unknown options are refused', () =
   for (const bad of [
     ['--apply', '--verify'],
     ['--apply', '--inventory'],
+    // A restore names exactly what it must produce, and nothing else.
+    ['--restore-authority'],
+    ['--restore-authority', '--bootstrap', '--expect', 'x@1'],
+    ['--expect', 'x@1'],
+    ['--restore-authority', '--expect', 'x@1', '--periods', '2026-12,all_time'],
     ['--verify', '--inventory'],
     ['--force'],
     ['--periods'],
