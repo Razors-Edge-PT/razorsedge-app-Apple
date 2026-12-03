@@ -270,11 +270,17 @@ module.exports = { parseArgs, report, main };
 
 if (require.main === module) {
   main(process.argv.slice(2))
-    .then((code) => process.exit(code))
+    .then((code) => { process.exitCode = code; })
     .catch((err) => {
       process.stderr.write(`\nArchive ${err && err.code === 'EEXIST'
         ? 'not saved: that file already exists'
         : `failed: ${err && err.message}`}\n`);
-      process.exit(2);
+      process.exitCode = 2;
+    })
+    .finally(async () => {
+      // A refused transaction may still have a pending SDK rollback. Let it
+      // release its locks before a retry opens the approved archive again.
+      const admin = require('firebase-admin');
+      if (admin.apps.length) await admin.firestore().terminate();
     });
 }

@@ -8,7 +8,7 @@ const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { db, reset, guard, OLD, NEW, BENCH, workout, admin } = require('./helpers/world');
-const { exactArtifacts, REFS } = require('./helpers/releases');
+const { exactArtifacts, REFS, runAs, removeReleases } = require('./helpers/releases');
 const legacy = require('../leaderboard/observed_legacy');
 const archive = require('../leaderboard/archive_baseline');
 
@@ -18,9 +18,10 @@ const DEC = '2026-12';
 const boards = '2026-12,2027-01,all_time';
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-test('December CLI binds one observed file and resumes named repairs and whole-board activation on its exact pair', {
-  skip: exactArtifacts() ? false : 'requires exact GOODLIFT_P_REF and GOODLIFT_G_REF',
-}, async (t) => {
+const exactOnly = { skip: exactArtifacts() ? false : 'requires exact GOODLIFT_P_REF and GOODLIFT_G_REF' };
+test.after(removeReleases);
+
+function releaseCheckout(t) {
   assert.equal(process.env.GCLOUD_PROJECT || 'rules-test', 'rules-test');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'goodlift-observed-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -42,20 +43,33 @@ test('December CLI binds one observed file and resumes named repairs and whole-b
   }
   const arc = (args, code, pattern) => cli('leaderboard_archive', ['--file', file, ...args], code, pattern);
   const cut = (args, code, pattern) => cli('cutover_leaderboard_formula', args, code, pattern);
-  const pair = ['--observed-legacy', NOV, '--p', REFS.P, '--g', REFS.G];
-  const row = (uid) => db().doc('leaderboards/' + NOV + '/entries/' + uid);
+  return { dir, file, git, use, cli, arc, cut };
+}
 
+async function bootstrapP(cut) {
   await reset();
   await db().recursiveDelete(db().collection('leaderboardActivation'));
   await db().recursiveDelete(db().collection('leaderboards'));
-  use(REFS.P);
   cut(['--bootstrap', '--apply'], 0, /CREATED/);
+}
+
+test('December CLI binds one observed file and resumes named repairs and whole-board activation on its exact pair', exactOnly, async (t) => {
+  const { dir, file, git, use, cli, arc, cut } = releaseCheckout(t);
+  const pair = ['--observed-legacy', NOV, '--p', REFS.P, '--g', REFS.G];
+  const row = (uid) => db().doc('leaderboards/' + NOV + '/entries/' + uid);
+  use(REFS.P);
+  await bootstrapP(cut);
+  const emptyFile = path.join(dir, 'empty-before-seed.json');
+  arc(['--capture', ...pair, '--file', emptyFile], 0);
+  const empty = archive.parse(fs.readFileSync(emptyFile, 'utf8'));
+  assert.deepEqual([empty.latestClosed, empty.precedingEmpty, Object.keys(empty.months)], [NOV, true, []]);
+
   for (const [uid, units] of [['amy', 850], ['bea', 600]]) {
     await db().doc('users/' + uid).set({ leaderboardVisible: true });
     await row(uid).set({ uid, totalPointsUnits: units, formulaVersion: OLD });
   }
   // No workout could replay these recorded standings. A closing-only period
-  // still precludes the exception, including when the latest board is empty.
+  // still precludes the exception even without a board for that period.
   const progress = db().doc('leaderboardClosing/2026-10');
   await progress.set({ status: 'unprovable' });
   arc(['--capture', ...pair], 2, /closer history/);
@@ -136,7 +150,9 @@ test('December CLI binds one observed file and resumes named repairs and whole-b
   const december = await db().doc('leaderboards/2026-12/entries/amy').get();
   assert.equal(december.get('scoredDayCount'), 2);
   assert.equal(december.get('formulaVersion'), NEW());
-  assert.equal((await db().doc('leaderboards/all_time/entries/amy').get()).get('formulaVersion'), NEW());
+  const lifetime = await db().doc('leaderboards/all_time/entries/amy').get();
+  assert.equal(lifetime.get('formulaVersion'), NEW());
+  assert.equal(lifetime.get('categoryDateKeys.horizontalPress'), '2026-11-01');
   assert.equal((await row('amy').get()).get('formulaVersion'), OLD);
   assert.equal((await row('amy').get()).get('totalPointsUnits'), 850);
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '--allow-empty', '-m', 'Unapproved same-formula checkout');
@@ -150,4 +166,36 @@ test('December CLI binds one observed file and resumes named repairs and whole-b
   arc(repair(REFS.P, NOV), 2, /superseded|replaced|not the active formula/i);
   assert.deepEqual((await legacy.receiptRef().get()).data(), receipt);
   assert.equal(fs.readFileSync(file, 'utf8'), original);
+});
+
+test('a records-final P month and a legacy month require the active exact CLI and their named hash', exactOnly, async (t) => {
+  const { file, use, cut, arc } = releaseCheckout(t);
+  use(REFS.P);
+  await bootstrapP(cut);
+  await db().doc('users/amy').set({ dob: '1970-01-01', sex: 'F' });
+  await db().doc('users_public/amy').set({ username: 'Amy' });
+  await db().doc('users/amy/weights/baseline').set({ weight: 70, unit: 'kg', tod: 'am',
+    timestamp: admin.firestore.Timestamp.fromDate(new Date('2026-09-01T00:00:00Z')) });
+  await db().doc('users/amy/workouts/2026-11-02').set(workout([BENCH, 100, 5]));
+  const october = db().doc('leaderboards/2026-10/entries/amy');
+  await october.set({ uid: 'amy', totalPointsUnits: 725, formulaVersion: OLD });
+  assert.equal(runAs('P', 'closeFixture', NOV).status, 'final');
+  const november = db().doc('leaderboards/2026-11/entries/amy');
+  const earned = (await november.get()).get('totalPointsUnits');
+  assert.ok(earned > 0);
+  arc(['--capture'], 0);
+  const approved = hash(fs.readFileSync(file));
+  const repair = (artifact, period) => ['--restore', '--apply', '--periods', period, '--sha256', approved, '--artifact', artifact];
+  await october.update({ totalPointsUnits: 1 });
+  await november.update({ totalPointsUnits: 2 });
+  use(REFS.G);
+  arc(['--compare'], 1, /against its closing records/);
+  arc(repair(REFS.G, NOV), 2, /is not approved/);
+  use(REFS.P);
+  arc(repair(REFS.P, NOV), 1, /2026-11: RESTORED/);
+  assert.equal((await november.get()).get('totalPointsUnits'), earned);
+  assert.equal((await october.get()).get('totalPointsUnits'), 1);
+  arc(repair(REFS.P, '2026-10'), 0, /RESTORED/);
+  use(REFS.G);
+  arc(['--compare'], 0, /UNCHANGED/);
 });
