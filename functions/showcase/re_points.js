@@ -25,7 +25,7 @@
  *   4 — Incline Bench Dumbbell Press (2.11), Safety Bar Squat (0.8),
  *       and Hip Thrust, Unilateral (1.10) added.
  */
-const RE_POINTS_FORMULA_VERSION = 5;
+const RE_POINTS_FORMULA_VERSION = 4;
 
 const Sex = { MALE: 'male', FEMALE: 'female' };
 
