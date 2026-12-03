@@ -94,6 +94,8 @@ function parseArgs(argv) {
     else if (arg === '--inventory') out.inventory = true;
     else if (arg === '--bootstrap') out.bootstrap = true;
     else if (arg === '--restore-authority') out.restore = true;
+    else if (arg === '--reference-hash') out.referenceHash = value();
+    else if (arg === '--artifact') out.artifact = value();
     else if (arg === '--expect') out.expect = value();
     else if (arg === '--help' || arg === '-h') out.help = true;
     else throw new Error(`Unknown option: ${arg}`);
@@ -256,6 +258,12 @@ async function main(argv) {
   // clock again (CR02.b). A run that crosses midnight or noon on the 1st then
   // decides every write with the time it commits at.
   const opts = {};
+  if (options.artifact || options.referenceHash) {
+    if (!/^[0-9a-f]{64}$/.test(options.referenceHash)) throw new Error('--reference-hash needs the approved SHA-256');
+    require('./release_checkout').requireArtifact(options.artifact);
+    opts.referenceHash = options.referenceHash;
+    opts.artifact = options.artifact;
+  }
   let mode = 'dry run';
   if (options.apply) mode = 'APPLY';
   else if (options.verify) mode = 'verify';

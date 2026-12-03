@@ -731,6 +731,20 @@ async function approve(periods, options) {
     if (missed.length) {
       return { refused: `a new board has just been created: ${missed.join(', ')}. Run the dry run again` };
     }
+    const legacy = require('./observed_legacy');
+    let observation = null;
+    if (current === legacy.FIRST && authority.generation === 0) {
+      const previous = await tx.get(require('./closer').docRef(legacy.LAST));
+      if (!previous.exists) {
+        const bound = await tx.get(legacy.receiptRef());
+        if (!bound.exists || !options || bound.get('sha256') !== options.referenceHash ||
+          bound.get('g') !== options.artifact || bound.get('project') !== admin.app().options.projectId) {
+          return { refused: 'December first activation needs the approved observed November reference and exact G' };
+        }
+        observation = bound.get('sha256');
+      }
+    }
+    if (options && options.referenceHash && !observation) return { refused: 'observed legacy is only for first December activation' };
     const closing = await require('./closer').whyMayNotApprove(tx, nowMs);
     if (closing) return { refused: closing };
     if (authority.generation + 1 > MAX_GENERATION) {
@@ -747,6 +761,7 @@ async function approve(periods, options) {
       firstMonth: current,
       periods: wanted,
       approvedOn: ageFs.todayKeyOf(nowMs),
+      ...(observation ? { observedLegacyHash: observation } : {}),
     };
     tx.create(activationRef(), Object.assign({ createdAt: serverTime() }, approval));
     tx.set(authorityRef(), {

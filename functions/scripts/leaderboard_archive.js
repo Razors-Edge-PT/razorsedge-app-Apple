@@ -68,6 +68,8 @@ function parseArgs(argv) {
       return v;
     };
     if (arg === '--project') out.projectId = value();
+    else if (arg === '--observed-legacy') out.observed = value();
+    else if (arg === '--p' || arg === '--g') out[arg.slice(2)] = value();
     else if (arg === '--artifact') out.artifact = value();
     else if (arg === '--file') out.file = value();
     else if (arg === '--periods') out.periods = value().split(',').map((p) => p.trim());
@@ -78,7 +80,7 @@ function parseArgs(argv) {
       if (out.orphans !== 'remove') throw new Error('--orphans only accepts "remove"');
     }
     else if (arg === '--help' || arg === '-h') out.help = true;
-    else if (['--capture', '--compare', '--restore'].includes(arg)) {
+    else if (['--capture', '--compare', '--restore', '--bind-reference'].includes(arg)) {
       if (out.mode) throw new Error('Choose only one of --capture, --compare and --restore');
       out.mode = arg.slice(2);
     } else throw new Error(`Unknown option: ${arg}`);
@@ -90,6 +92,11 @@ function parseArgs(argv) {
   const inside = path.relative(REPO_ROOT, out.file);
   if (!inside.startsWith('..') && !path.isAbsolute(inside)) {
     throw new Error('The file must be outside the repository: it holds personal data');
+  }
+  if (out.mode === 'bind-reference' && (!out.sha256 || !out.observed)) throw new Error('binding requires --observed-legacy and approved --sha256');
+  if (out.observed || out.p || out.g) {
+    if (!['capture', 'bind-reference'].includes(out.mode) || out.observed !== '2026-11' ||
+      ![out.p, out.g].every((v) => /^[a-f0-9]{40}$/.test(v))) throw new Error('observed reference requires November and exact P/G');
   }
   if (out.apply && out.mode !== 'restore') throw new Error('--apply only works with --restore');
   if (out.periods.length && !out.apply) throw new Error('--periods only works with --apply');
@@ -144,11 +151,15 @@ async function main(argv) {
   w(`Completed-month archive — mode: ${options.mode}${options.apply ? ' APPLY' : ''}`);
   w(`Project: ${options.projectId}\n`);
 
+  const checkout = require('./release_checkout');
+  const observation = options.observed ? { kind: 'observed-legacy', last: options.observed, p: options.p, g: options.g,
+    project: options.projectId, database: '(default)' } : null;
+  if (observation) checkout.requirePair(observation.p, observation.g);
   if (options.mode === 'capture') {
     // Never replace a copy that may already be approved.
     if (fs.existsSync(options.file)) throw Object.assign(new Error('that file already exists'), { code: 'EEXIST' });
-    const baseline = await baselines.capture();
-    if (baseline.latestClosed && baseline.latestClass !== baselines.MonthClass.FINAL_RECORDS) {
+    const baseline = await baselines.capture({ observation });
+    if (!observation && baseline.latestClosed && baseline.latestClass !== baselines.MonthClass.FINAL_RECORDS) {
       w(`REFUSED. Nothing was saved: the latest closed month, ${baseline.latestClosed}, is ${baseline.latestClass},`);
       w('not final from its closing records. Wait until its closer has finalised it (ROLLOUT.md, step 3).');
       return 1;
@@ -180,11 +191,16 @@ async function main(argv) {
     return 1;
   }
 
-  if (options.apply) {
-    const git = (args) => require('node:child_process').execFileSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8' }).trim();
-    if (git(['rev-parse', 'HEAD']) !== options.artifact || git(['status', '--porcelain', '--untracked-files=no', '--', 'functions'])) {
-      throw new Error('archive repair requires a clean checkout at the approved artifact');
+  if (options.mode === 'bind-reference') {
+    if (!baseline.observation || Object.keys(observation).some((k) => observation[k] !== baseline.observation[k])) {
+      throw new Error('the file is for a different project, month or artifact pair');
     }
+    const created = await require('../leaderboard/observed_legacy').bind(baseline, sha);
+    w(created ? 'BOUND the approved reference' : 'Already bound to this same reference');
+    return 0;
+  }
+  if (options.apply) {
+    checkout.requireArtifact(options.artifact);
     await require('../leaderboard/board_formula').assertActive();
   }
   const results = await baselines.compare(baseline);

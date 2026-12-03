@@ -182,11 +182,28 @@ This only shows the setting. **It does not prove that a restore works.** If it i
 
 **Never run `npm run deploy`, and never use `--force`.** Avoid the whole morning of the 1st, and the 3:30 am job. Do 3a to 3g in order, and record each result.
 
-3a and 3b happen **before a month ends**. 3c to 3g happen in the following month, **from the 2nd to the 25th**, once `--status` says that month is final from its closing records. So step 3 spans one month end.
+For the first December 2026 activation the owner accepts the recorded results through November as observed. Complete approvals, V04 and the D8 recovery proof first. Bootstrap from P (3a), inventory OLD routes (3c), then capture and bind the reference below **before replacing any OLD writer**. On this path skip the advance deployment in 3b and the ordinary capture in 3d. Deploy the entire P list in 3e, including the closer for December's future midnight/noon. Keep the existing safe operating window. If it is missed, qualify the next normal open period. No November replay or reconstruction is required.
 
-**The earliest activation.** Every month that closed before the closer's first month is **legacy**: November 2026 and earlier, and later months too until the closer is live. That is the same in every timeline. A legacy month is protected as the result observed in the copy, and never recomputed. The closer can never make one final from its records, because the read times it would need last only one hour. The copy refuses a **legacy latest** month for one reason: nothing proves that every change saved before its noon has reached its board, and time passing is not proof (CR05.a/finality). So the first activation needs one month end with P's closer live:
-- Approvals 1 to 5, V03 and V04 come first, then 3a and 3b at least a day before a month ends. If that is done by 30 December, 3c onwards, and activation in step 7, can start on 2 January.
-- **A December activation is not possible with these tools.** The copy would have to accept November as its latest month. That needs new evidence that no change saved before 1 December's noon is still on its way: a read-only check, from exact P, that November's board entries equal a replay of everyone's current workouts, with nothing queued for rebuild. The V2 verifier checks private data, not month boards. It would be a code change, so it would need new P and G commits, a new regression and a new review.
+From the clean repository root, use the full P/G commits already verified above. The file is private. Keep the same file on interruption.
+```powershell
+git switch --detach $P
+Set-Location functions
+$archive = "$HOME\Documents\goodlift-observed-November-2026.json"
+node scripts/leaderboard_archive.js --project goodlift-us-storage --capture --observed-legacy 2026-11 --p $P --g $G --file "$archive"
+if ($LASTEXITCODE -ne 0) { throw "Capture failed; recover the original reference if it already exists" }
+(Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+```
+Obtain approval for that exact hash, month, project, T0 and pair. Set `$approvedHash` to the independently recorded approved value. Binding writes one create-only receipt. On retry the same binding is idempotent.
+```powershell
+node scripts/leaderboard_archive.js --project goodlift-us-storage --bind-reference --observed-legacy 2026-11 --p $P --g $G --sha256 $approvedHash --file "$archive"
+if ($LASTEXITCODE -ne 0) { throw "Stop before replacing any writer" }
+node scripts/leaderboard_archive.js --project goodlift-us-storage --compare --file "$archive"
+if ($LASTEXITCODE -ne 0) { throw "Reconcile changes to the observed reference" }
+Set-Location ..
+```
+After positive OLD retirement, before G and after cutover, repeat the comparison against this same receipt. Separately approve any exact-period repair from the active artifact with the original hash. Respect current consent, deletion and the originating account. At step 7 include `--artifact $G --reference-hash $approvedHash` on the first December approval. Rebuild historical All Time and the full open December under GoodLift, plus the normal D2 future boards. November and earlier stay outside that manifest. Subsequent closings use ordinary E/C snapshots.
+
+For ordinary releases, the latest preceding month must qualify under the standard closer rules. Steps 3a and 3b precede that month end, with 3c–3g in the next safe window.
 
 ### 3a. Bootstrap the scoring authority (from P)
 

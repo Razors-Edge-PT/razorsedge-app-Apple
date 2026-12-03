@@ -333,6 +333,11 @@ async function readEverything(opts, t0, attempt, read) {
     if (opts.during) await opts.during(attempt, read, name);
   };
   return atTime(t0, async (tx) => {
+    if (opts.observation) {
+      const legacy = require('./observed_legacy');
+      await legacy.initialContext(tx, opts.observation, t0.toMillis());
+      if ((await tx.get(legacy.receiptRef())).exists) throw new Error('already bound: reuse the original approved file');
+    }
     let latestMs = 0;
     const seen = (snap) => {
       const t = snap && snap.exists && snap.updateTime;
@@ -376,7 +381,8 @@ async function readEverything(opts, t0, attempt, read) {
     withdrawals.docs.forEach(seen);
     const classes = Object.fromEntries(Object.keys(months).map((p) => [p, classOf(p, months[p].board, statuses)]));
     return {
-      copy: { openFrom, months, saved, choices, accounts, classes, precedingClass, precedingEmpty: !months[preceding] },
+      copy: { openFrom, months, saved, choices, accounts, classes, precedingClass, precedingEmpty: !months[preceding],
+        ...(opts.observation ? { observation: opts.observation } : {}) },
       latestMs,
       withdrawing: !withdrawals.empty,
     };
@@ -494,6 +500,7 @@ function monthDifferences(expected, current) {
  */
 async function compare(baseline) {
   const { now, statuses, boards } = await atOneMoment(async (tx) => {
+    if (baseline.observation) await require('./observed_legacy').checkBound(tx, baseline, sha256(serialize(baseline)));
     const months = await monthsAt(tx, baseline.openFrom);
     const snaps = months.length ? await tx.getAll(...months.map((p) => boardRef(p))) : [];
     return {
@@ -519,6 +526,7 @@ async function compare(baseline) {
  * have is compared as legacy (with nothing), unless it is closing.
  */
 function currentClass(baseline, periodKey, board, statuses) {
+  if (baseline.observation && statuses[periodKey]) throw new Error('closer history conflicts with observed legacy evidence');
   if (statuses[periodKey] === 'final' && board && board.final) return MonthClass.FINAL_RECORDS;
   if (statuses[periodKey]) return MonthClass.PROVISIONAL;
   return (baseline.classes || {})[periodKey] || MonthClass.LEGACY;
@@ -607,7 +615,8 @@ async function restoreMonth(baseline, periodKey, options) {
   if (!isMonthPeriod(periodKey) || phaseOf(periodKey, nowMs) !== Phase.CLOSED) {
     throw Object.assign(new Error(`${periodKey} is not a closed month`), { refused: true });
   }
-  if (!baseline.months[periodKey]) throw Object.assign(new Error(`${periodKey} is not in this file`), { refused: true });
+  const observed = baseline.observation && periodKey < baseline.openFrom;
+  if (!baseline.months[periodKey] && !observed) throw Object.assign(new Error(`${periodKey} is not in this file`), { refused: true });
   const { statuses, board } = await atOneMoment(async (tx) => ({
     statuses: await closingStatusesAt(tx), board: dataOf(await tx.get(boardRef(periodKey))),
   }));
@@ -629,11 +638,16 @@ async function restoreMonth(baseline, periodKey, options) {
     if (!isMonthPeriod(periodKey) || phaseOf(periodKey, nowMs) !== Phase.CLOSED) {
       return { refused: `${periodKey} is not a closed month` };
     }
+    if (!observed && periodKey <= require('./observed_legacy').LAST &&
+      (await tx.get(require('./observed_legacy').receiptRef())).exists) {
+      return { refused: 'repair of observed history requires the original bound reference' };
+    }
+    if (observed) await require('./observed_legacy').checkBound(tx, baseline, sha256(serialize(baseline)));
     const liveStatus = await closingStatusesAt(tx);
     if (currentClass(baseline, periodKey, dataOf(await tx.get(boardRef(periodKey))), liveStatus) !== MonthClass.LEGACY) {
       return { refused: 'the month changed class during repair' };
     }
-    const saved = baseline.months[periodKey];
+    const saved = baseline.months[periodKey] || (observed ? EMPTY : null);
     if (!saved) return { refused: `${periodKey} is not in this file` };
     const first = await compareMonth(tx, baseline, periodKey);
     if (switchedAt(first.current.board) > switchedAt(saved.board)) {
