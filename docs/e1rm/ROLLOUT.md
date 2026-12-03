@@ -252,6 +252,8 @@ Save these files in a new folder outside the repository, with the date in its na
 ```powershell
 $live = "$HOME\Documents\goodlift-live-before-P-$(Get-Date -Format yyyyMMdd-HHmm)"
 New-Item -ItemType Directory $live | Out-Null
+gcloud projects describe goodlift-us-storage --format=json | Out-File -Encoding utf8 "$live\project.json"
+gcloud firestore databases describe --database="(default)" --project=goodlift-us-storage --format=json | Out-File -Encoding utf8 "$live\database.json"
 gcloud run services list --project=goodlift-us-storage --region=us-central1 --format=json | Out-File -Encoding utf8 "$live\run-services.json"
 gcloud run revisions list --project=goodlift-us-storage --region=us-central1 --format=json | Out-File -Encoding utf8 "$live\run-revisions.json"
 gcloud scheduler jobs list --project=goodlift-us-storage --location=us-central1 --format=json | Out-File -Encoding utf8 "$live\scheduler-jobs.json"
@@ -261,7 +263,11 @@ foreach ($loc in @('us-central1', $db) | Select-Object -Unique) {
   gcloud eventarc triggers list --project=goodlift-us-storage --location=$loc --format=json | Out-File -Encoding utf8 "$live\eventarc-$loc.json"
 }
 Set-Location functions
-node scripts/release_drain_manifest.js --dir "$live" --out "$live\manifest.json"    # must say Complete
+# Set this only for the pre-P inventory of the approved December transition.
+$phase = @()
+if ($beforeFirstDecemberInstallation) { $phase = @('--before-observed') }
+node scripts/release_drain_manifest.js --dir "$live" --out "$live\manifest.json" @phase
+if ($LASTEXITCODE -ne 0) { throw "Incomplete release inventory" }
 Set-Location ..
 ```
 
@@ -321,7 +327,16 @@ Do all of this, in order, and record the results. **A successful deploy does not
 4. In the Firestore console, `profileRebuildJobs` must have nothing `queued`, `running` or `error`.
 5. Confirm that nobody is running a script from an older checkout.
 
-If any of this is unclear, **stop**. Deploying P again is safe.
+6. For the unguarded OLD → P transition, also require **affirmative retirement**. Preserve the before-P manifest. Under separate operational authority, collect successful terminal Cloud Run revision deletion operations for every revision in its inventory, including zero-traffic revisions. Use the V03-qualified method in the intended runtime. A failed operation, an initial audit entry, a timeout, and an empty log search cannot establish retirement. Keep the release commits and recovery artifacts. Any required revision retirement is a separately authorised operator action. This procedure never deletes a service.
+7. In the after-P evidence directory save the provider's completion audit records, then collect the Run, Scheduler and Eventarc inventories again. Reset the pre-installation switch to false. Use the two original, distinct directories. Run from the repository root:
+
+   ```powershell
+   gcloud logging read 'protoPayload.methodName=google.cloud.run.v2.Revisions.DeleteRevision AND operation.last=true' --project=goodlift-us-storage --freshness=30d --limit=10000 --format=json | Out-File -Encoding utf8 "$afterP\retirement-audit.json"
+   node functions/scripts/release_drain_manifest.js --dir "$afterP" --retirement-from "$beforeP\manifest.json"
+   if ($LASTEXITCODE -ne 0) { throw "OLD retirement proof incomplete" }
+   ```
+
+   Require terminal success for the named project, region, service and revision, its disappearance from the fresh inventory and one 100% successor route. Reconcile any dropped or outstanding invocation, retry and queued job. Compare the original protected reference again. If the managed platform cannot supply or qualify this evidence, hold activation at V03. The guarded P → G transition retains its positive authority and handoff checks.
 
 ### 3g. Check P
 

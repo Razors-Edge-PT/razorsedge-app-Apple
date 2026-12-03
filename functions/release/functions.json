@@ -1,54 +1,78 @@
 {
-  "schema": 1,
+  "schema": 2,
   "note": "The functions a scoring release (P or G) deploys, and how each is triggered. ROLLOUT.md, its scripts and test/release_functions.test.js read this file.",
   "functions": [
     {
       "name": "showcaseRebuildWorker",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "profileRebuildJobs/{uid}"
     },
     {
       "name": "showcaseOnWorkoutWrite",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users/{uid}/workouts/{workoutId}"
     },
     {
       "name": "showcaseOnWeightWrite",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users/{uid}/weights/{weightId}"
     },
     {
       "name": "showcaseOnSexChange",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.updated",
+      "document": "users/{uid}"
     },
     {
       "name": "showcaseOnExerciseUnitWrite",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users/{uid}/planned_blocks/{blockId}"
     },
     {
       "name": "leaderboardOnPublicProfileWrite",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users_public/{uid}"
     },
     {
       "name": "leaderboardOnShowcaseWrite",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users_showcase/{uid}"
     },
     {
       "name": "leaderboardOnVisibilityWrite",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users/{uid}"
     },
     {
       "name": "leaderboardReconcileDaily",
-      "trigger": "schedule"
+      "trigger": "schedule",
+      "schedule": "every day 03:30",
+      "timeZone": "Pacific/Auckland"
     },
     {
       "name": "leaderboardMedalsOnEntryWrite",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "leaderboards/{periodKey}/entries/{uid}"
     },
     {
       "name": "leaderboardAgeOnEntryWrite",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "leaderboards/{periodKey}/entries/{uid}"
     },
     {
       "name": "leaderboardPublicPublisher",
-      "trigger": "schedule"
+      "trigger": "schedule",
+      "schedule": "0 * * * *",
+      "timeZone": "Pacific/Auckland"
     },
     {
       "name": "publicLeaderboard",
@@ -56,31 +80,45 @@
     },
     {
       "name": "leaderboardMonthCloser",
-      "trigger": "schedule"
+      "trigger": "schedule",
+      "schedule": "*/5 * 1 * *",
+      "timeZone": "Pacific/Auckland"
     },
     {
       "name": "coachAnalyticsOnWorkoutWrite",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users/{uid}/workouts/{workoutId}"
     },
     {
       "name": "coachAnalyticsOnWeightWrite",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users/{uid}/weights/{weightId}"
     },
     {
       "name": "coachOnAthleteSettingsWritten",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "coachCheckIns/{coachUid}/athletes/{athleteUid}"
     },
     {
       "name": "coachOnAthleteAssignmentsWritten",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "athleteAssignments/{athleteUid}"
     },
     {
       "name": "coachOnCoachAssignmentsWritten",
-      "trigger": "firestore"
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "coachAssignments/{coachUid}"
     },
     {
       "name": "coachCheckpointScheduler",
-      "trigger": "schedule"
+      "trigger": "schedule",
+      "schedule": "every 60 minutes",
+      "timeZone": "UTC"
     },
     {
       "name": "coachReviewContext",

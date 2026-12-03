@@ -143,6 +143,10 @@ Only a difference that remains once everything has settled is a failure.
 3. Recover, check, then recover again. The second recovery must change no score
    and no visible content.
 
+### OLD retirement under V03
+
+In the separately authorised synthetic managed environment, hold an unguarded invocation across route replacement. Include a tagged long-timeout revision, a timeout with work still pending and a retry delivered after replacement. Show that the manifest refuses quiet logs without terminal evidence. Qualify the actual completion audit format and fresh revision inventory used in ROLLOUT step 3f. Verify a delayed OLD write can no longer succeed, the retry reaches P, legitimate work is reconciled and the original observed archive compares correctly under current privacy. Stop if the platform cannot substantiate retirement.
+
 ## What to record
 
 Put only totals and hashes in issue #12. Keep synthetic document contents with
