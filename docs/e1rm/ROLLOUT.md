@@ -182,7 +182,11 @@ This only shows the setting. **It does not prove that a restore works.** If it i
 
 **Never run `npm run deploy`, and never use `--force`.** Avoid the whole morning of the 1st, and the 3:30 am job. Do 3a to 3g in order, and record each result.
 
-3a and 3b happen **before a month ends**. 3c to 3g happen in the following month, **between the 8th and the 25th**, once that month is final from its closing records. So step 3 spans two months.
+3a and 3b happen **before a month ends**. 3c to 3g happen in the following month, **from the 2nd to the 25th**, once `--status` says that month is final from its closing records. So step 3 spans one month end.
+
+**The earliest activation.** Every month that closed before the closer's first month is **legacy**: November 2026 and earlier, and later months too until the closer is live. That is the same in every timeline. A legacy month is protected as the result observed in the copy, and never recomputed. The closer can never make one final from its records, because the read times it would need last only one hour. The copy refuses a **legacy latest** month for one reason: nothing proves that every change saved before its noon has reached its board, and time passing is not proof (CR05.a/finality). So the first activation needs one month end with P's closer live:
+- Approvals 1 to 5, V03 and V04 come first, then 3a and 3b at least a day before a month ends. If that is done by 30 December, 3c onwards, and activation in step 7, can start on 2 January.
+- **A December activation is not possible with these tools.** The copy would have to accept November as its latest month. That needs new evidence that no change saved before 1 December's noon is still on its way: a read-only check, from exact P, that November's board entries equal a replay of everyone's current workouts, with nothing queued for rebuild. The V2 verifier checks private data, not month boards. It would be a code change, so it would need new P and G commits, a new regression and a new review.
 
 ### 3a. Bootstrap the scoring authority (from P)
 
