@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 const {
   BENCH, SQUAT, CHIN, CLOSED, LIVE, NEXT,
   admin, db, showcase, lb, cutover, guard,
-  reset, retrying, workout, log, weighIn, athlete, makeOld, runScript,
+  reset, retrying, workout, log, weighIn, athlete, makeOld, runScript, prepareStandardApproval,
 } = require('./helpers/world');
 const {
   checkAll, checkV1, checkV2, classifyLegacyWorkouts, describeProblem,
@@ -319,6 +319,9 @@ test('a wrong day is reported even when the month, the board and the profile all
   const rebuilt = runScript('backfill_profile_showcase_v2.js', ['--apply', '--force']);
   assert.equal(rebuilt.code, 0, rebuilt.out);
   assert.equal(runScript('backfill_profile_showcase_v2.js', ['--verify', '--candidate']).code, 0);
+  // In December 2026 an ordinary first activation needs a records-final
+  // November (or the observed reference, tested in observed_legacy_cli).
+  await prepareStandardApproval();
   const applied = runScript('cutover_leaderboard_formula.js', ['--apply', '--periods', list]);
   assert.equal(applied.code, 0, applied.out);
   assert.match(applied.out, /Replayed 4 accounts from their workouts: everything matches/);
