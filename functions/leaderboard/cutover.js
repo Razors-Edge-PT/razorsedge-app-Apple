@@ -703,6 +703,14 @@ async function approve(periods, options) {
     const scoring = await readScoring(tx);
     const { role, authority, approval: saved } = scoring;
     if (role === Role.ACTIVE && saved) {
+      if (options && options.referenceHash) {
+        const bound = await tx.get(require('./observed_legacy').receiptRef());
+        if (!bound.exists || saved.observedLegacyHash !== options.referenceHash ||
+          bound.get('sha256') !== options.referenceHash || bound.get('g') !== options.artifact ||
+          bound.get('project') !== admin.app().options.projectId) {
+          return { refused: 'retry must match the approved observed November reference and exact G' };
+        }
+      }
       const missing = saved.periods.filter((p) => !wanted.includes(p));
       if (missing.length) {
         return { refused: `already approved, so it cannot be left out: ${missing.join(', ')}` };

@@ -345,7 +345,7 @@ async function readEverything(opts, t0, attempt, read) {
   return atTime(t0, async (tx) => {
     if (opts.observation) {
       const legacy = require('./observed_legacy');
-      await legacy.initialContext(tx, opts.observation, t0.toMillis());
+      await legacy.initialContext(tx, opts.observation, clock.commitMs(t0));
       if ((await tx.get(legacy.receiptRef())).exists) throw new Error('already bound: reuse the original approved file');
     }
     let latestMs = 0;
@@ -611,6 +611,15 @@ async function compareMonth(tx, baseline, periodKey, options) {
   };
 }
 
+function assertRepairPeriod(baseline, periodKey, nowMs = clock.now()) {
+  if (!isMonthPeriod(periodKey) || phaseOf(periodKey, nowMs) !== Phase.CLOSED) {
+    throw Object.assign(new Error(`${periodKey} is not a closed month`), { refused: true });
+  }
+  if (!baseline.months[periodKey] && !(baseline.observation && periodKey < baseline.openFrom)) {
+    throw Object.assign(new Error(`${periodKey} is not in this file`), { refused: true });
+  }
+}
+
 /**
  * Puts one closed month back to what it should hold, in ONE transaction that
  * also reads everyone's current choice. It never brings back someone who has
@@ -629,11 +638,8 @@ async function compareMonth(tx, baseline, periodKey, options) {
  */
 async function restoreMonth(baseline, periodKey, options) {
   const { nowMs, orphans: orphanChoice } = Object.assign({ nowMs: clock.now() }, options);
-  if (!isMonthPeriod(periodKey) || phaseOf(periodKey, nowMs) !== Phase.CLOSED) {
-    throw Object.assign(new Error(`${periodKey} is not a closed month`), { refused: true });
-  }
+  assertRepairPeriod(baseline, periodKey, nowMs);
   const observed = baseline.observation && periodKey < baseline.openFrom;
-  if (!baseline.months[periodKey] && !observed) throw Object.assign(new Error(`${periodKey} is not in this file`), { refused: true });
   const { statuses, board } = await atOneMoment(async (tx) => ({
     statuses: await closingStatusesAt(tx), board: dataOf(await tx.get(boardRef(periodKey))),
   }));
@@ -737,5 +743,6 @@ module.exports = {
   medalsCanBeWorkedOut,
   monthDifferences,
   compare,
+  assertRepairPeriod,
   restoreMonth,
 };

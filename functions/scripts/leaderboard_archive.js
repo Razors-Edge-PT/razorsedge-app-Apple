@@ -191,6 +191,10 @@ async function main(argv) {
     return 1;
   }
 
+  if (baseline.observation && text !== baselines.serialize(baseline)) {
+    throw new Error('observed reference must use the original canonical file bytes');
+  }
+
   if (options.mode === 'bind-reference') {
     if (!baseline.observation || Object.keys(observation).some((k) => observation[k] !== baseline.observation[k])) {
       throw new Error('the file is for a different project, month or artifact pair');
@@ -201,6 +205,9 @@ async function main(argv) {
   }
   if (options.apply) {
     checkout.requireArtifact(options.artifact);
+    if (baseline.observation && ![baseline.observation.p, baseline.observation.g].includes(options.artifact)) {
+      throw new Error('artifact is outside the approved observed reference pair');
+    }
     await require('../leaderboard/board_formula').assertActive();
   }
   const results = await baselines.compare(baseline);
@@ -217,6 +224,21 @@ async function main(argv) {
   // once someone has decided (--orphans remove).
   const toDecide = results.filter((r) => r.orphans && r.orphans.length);
   const months = [...new Set([...changed, ...toDecide].map((r) => r.periodKey))].sort();
+  if (options.apply) {
+    for (const p of options.periods) {
+      try {
+        baselines.assertRepairPeriod(baseline, p);
+      } catch (err) {
+        if (!err.refused) throw err;
+        w(`${p}: REFUSED. It was not changed: ${err.message}`);
+        return 1;
+      }
+      if (unjudged.includes(p)) {
+        w(`${p}: REFUSED. Its closer must finish first.`);
+        return 1;
+      }
+    }
+  }
   if (!months.length) {
     w('\nNothing to restore.');
     return 0;
