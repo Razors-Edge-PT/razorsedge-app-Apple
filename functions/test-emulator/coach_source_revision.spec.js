@@ -305,3 +305,25 @@ test('a PB event added while a report is composed: the report is composed again,
   assert.ok(events.some((e) => e.get('dateKey') === ago(1)));
   assert.ok(report.events.some((e) => e.dateKey === ago(1)), 'the new PB is in the draft');
 });
+
+test('AV5: an attendance-only deletion during composition cannot win create-only', async () => {
+  const key = nextCheckpoint();
+  const day = cov.addDaysKey(key, -1);
+  const uid = await athlete({ [day]: workout([BENCH, [100, 5]]) });
+  let attempts = 0;
+  coach.reportHooks.afterCompose = async (attempt) => {
+    attempts = attempt;
+    if (attempt === 1) await user(uid).collection('workouts').doc(day).delete();
+  };
+  try {
+    assert.equal(await coach.generateReport(COACH, uid, key, TZ), true);
+    assert.equal(attempts, 2);
+    const report = await reportRef(uid, key).get();
+    assert.ok(!report.get('workoutDates').includes(day));
+    await user(uid).collection('workouts').doc(day).set(workout([BENCH, [100, 5]]));
+    assert.equal(await coach.generateReport(COACH, uid, key, TZ), false);
+    assert.ok((await reportRef(uid, key).get()).updateTime.isEqual(report.updateTime));
+  } finally {
+    coach.reportHooks.afterCompose = null;
+  }
+});
