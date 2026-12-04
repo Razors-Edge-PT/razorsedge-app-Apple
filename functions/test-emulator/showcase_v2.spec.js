@@ -16,6 +16,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
 
+const { activateScoring } = require('./helpers/activation');
+
 const BENCH = 'AmfUWbF1DH3I7qPAdh5k';
 const DB_BENCH = 'kTs5fLSTKjUkUZL10iii';
 const SUMO = '10pEctikt6PP8eAg9Eip';
@@ -27,7 +29,7 @@ let reCoefficient;
 let buildShowcaseV2;
 let pickBodyweightAsOf;
 
-test.before(() => {
+test.before(async () => {
   assert.ok(
     process.env.FIRESTORE_EMULATOR_HOST,
     'FIRESTORE_EMULATOR_HOST must be set — run through `npm run test:emulator`',
@@ -39,6 +41,7 @@ test.before(() => {
   reCoefficient = require('../showcase/re_points').reCoefficient;
   buildShowcaseV2 = require('../showcase/reducer_v2').buildShowcaseV2;
   pickBodyweightAsOf = require('../showcase/bodyweight').pickBodyweightAsOf;
+  await activateScoring();
 });
 
 function workout(...rows) {

@@ -29,11 +29,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:localtest222/WES2_models.dart';
 import 'package:localtest222/active_instance.dart';
 import 'package:localtest222/bb3_hint_service.dart';
+import 'package:localtest222/e1rm.dart';
 import 'package:localtest222/periodization_model_utils.dart';
 import 'package:localtest222/units/weight_unit.dart';
 import 'package:localtest222/wes2_hint_input.dart';
 
 import 'support/bb3_wes2_instance_fixture.dart';
+import 'support/fixed_formula.dart';
 
 /// Set-by-set shown values, for readable failure messages.
 String describe(Wes2ExerciseRow r) => r.sets
@@ -646,8 +648,12 @@ void main() {
 
   // ─────────────────────────────────────────────────────────────────────────
   // Characterisation: the pre-change output of the two model families this
-  // work must NOT alter, pinned on the same fixture and history.
+  // work must NOT alter, pinned on the same fixture and history. It was
+  // captured with Brzycki, so it uses Brzycki. Every other test in this file
+  // compares two production paths and runs with GoodLift, the default.
   group('DUP, By Week and linear models are unchanged', () {
+    useFormulaForTests(E1rmFormula.brzycki);
+
     final Map<String, Map<String, String>> expected =
         <String, Map<String, String>>{
       'DUP, By Week': <String, String>{

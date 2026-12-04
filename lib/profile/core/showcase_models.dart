@@ -277,7 +277,7 @@ class ProfileShowcase {
       lifts: out,
       schema: (raw['schema'] as String?) ?? kProfileShowcaseSchema,
       formulaVersion:
-          (raw['formulaVersion'] as num?)?.toInt() ?? kE1rmFormulaVersion,
+          (raw['formulaVersion'] as num?)?.toInt() ?? 0,
       updatedAtMs: updated is num ? updated.toInt() : null,
     );
   }

@@ -192,11 +192,13 @@ async function stepDays(io, job) {
     const existing = await v2.listDaysInRange(from, nextFrom);
     const produced = new Set();
     let latest = job.latestDateKey || '';
-    for (const [dateKey, data] of rows) {
+    for (const [dateKey, data, savedMs] of rows) {
       const bw = bwByDate.has(dateKey)
         ? bwByDate.get(dateKey)
         : (await io.v2.bodyweightsForDates([dateKey])).get(dateKey) || null;
       const next = summarizeWorkoutDayV2(dateKey, data, { bodyweight: bw, sex });
+      // The commit time of this workout version (closing.js).
+      if (Number.isFinite(savedMs)) for (const slot of Object.keys(next)) next[slot].sourceMs = savedMs;
       for (const slot of Object.keys(next)) {
         produced.add(`${slot}__${dateKey}`);
         const prev = existing.find((d) => d.slot === slot && d.dateKey === dateKey);
@@ -330,7 +332,9 @@ async function stepLbMonths(io, job) {
   }
   return io.unit(job, async ({ lb, job: fresh }) => {
     await L.refreshAllTime(lb);
-    await L.refreshMonthly(lb);
+    if ((await L.refreshMonthly(lb)) === 'stale') {
+      return newJob(fresh, { mode: 'full', reason: 'mixed-days' }, io.now());
+    }
     if ((fresh.touches || 0) !== (fresh.lbTouches || 0)) {
       const cycles = (fresh.cycles || 0) + 1;
       if (cycles > MAX_CYCLES) {
@@ -357,6 +361,13 @@ async function stepLbMonths(io, job) {
  * Runs ONE bounded step of the athlete's active job. Returns
  * { done: boolean, phase, committed }. Never throws for a step failure: the
  * failure is recorded on the job (attempts / lastError / status 'error').
+ *
+ * There are two exceptions:
+ *   * If this release has been replaced, it throws and leaves the job as it
+ *     is. The worker's event is then retried, or the daily job nudges the job,
+ *     until the current release runs it.
+ *   * If a day score is on another formula (leaderboard/store.js), the whole
+ *     job starts again, which scores every day with this one.
  */
 async function rebuildStep(io) {
   const job = await io.getJob();
@@ -364,7 +375,8 @@ async function rebuildStep(io) {
   try {
     // A stale checkpoint or showcase can be missing day contributions for
     // newly eligible lifts. Go back to the original workouts in that case.
-    const startsWithDerivedDays = job.mode === 'leaderboard' && job.phase === Phase.LB_DAYS && !job.cursor;
+    const startsWithDerivedDays = (job.mode === 'leaderboard' && job.phase === Phase.LB_DAYS && !job.cursor) ||
+      (job.mode === 'fold' && job.phase === Phase.FOLD && !job.foldIndex);
     if (job.rePointsFormulaVersion !== RE_POINTS_FORMULA_VERSION ||
         (startsWithDerivedDays && !isCurrentState(await io.v2.getState()))) {
       const committed = await io.unit(job, async ({ job: fresh }) =>
@@ -395,6 +407,13 @@ async function rebuildStep(io) {
     const after = await io.getJob();
     return { done: !isActive(after), phase: after && after.phase, committed: !!committed };
   } catch (err) {
+    // Replaced, or no positive authority: the job is left exactly as it is.
+    if (err.superseded || err.indeterminate) throw err;
+    if (err.staleDays) {
+      const committed = await io.unit(job, async ({ job: fresh }) =>
+        newJob(fresh, { mode: 'full', reason: 'mixed-days' }, io.now()));
+      return { done: false, phase: Phase.DAYS, committed: !!committed };
+    }
     const attempts = (job.attempts || 0) + 1;
     await io.unit(job, async () => ({
       attempts,

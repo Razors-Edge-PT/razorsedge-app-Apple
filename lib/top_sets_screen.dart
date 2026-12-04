@@ -1,3 +1,6 @@
+import 'e1rm.dart';
+import 'exercise_formula_field.dart';
+import 'exercise_formula_preferences.dart';
 import 'units/exercise_unit_registry.dart';
 import 'units/weight_unit.dart';
 import 'package:flutter/foundation.dart';
@@ -5,12 +8,16 @@ import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:intl/intl.dart';
+import 'analytics_history_loader.dart';
+import 'exercise_catalog.dart';
+import 'exercise_details_screen.dart';
 import 'workout_model.dart';
 import 'user_context.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'periodization_model_utils.dart';
 import 'bodyweight_load.dart';
 import 'top_sets_bodyweight_metrics.dart';
+import 'top_sets_weigh_ins.dart';
 
 typedef TopSetWorkoutSelected = Future<void> Function(DateTime workoutDate);
 
@@ -73,6 +80,7 @@ class _TopSetWorkoutTileState extends State<TopSetWorkoutTile> {
 }
 
 class TopSetsScreen extends StatefulWidget {
+  final FirebaseFirestore? firestore;
   final String exerciseName;
   final String? exerciseId;
   final String? exerciseType;
@@ -80,8 +88,13 @@ class TopSetsScreen extends StatefulWidget {
   final List<Workout> recentWorkouts;
   final TopSetWorkoutSelected? onWorkoutSelected;
 
+  /// Loads the catalogue, as Analytics does. Tests replace it.
+  final Future<List<CatalogExercise>> Function(String uid)? catalogLoaderForUid;
+
   const TopSetsScreen({
     super.key,
+    this.firestore,
+    this.catalogLoaderForUid,
     required this.exerciseName,
     this.exerciseId,
     this.exerciseType,
@@ -97,31 +110,100 @@ class TopSetsScreen extends StatefulWidget {
 
 class _TopSetsScreenState extends State<TopSetsScreen> {
 
-  bool _isLoading = true;
+  FirebaseFirestore get _db => widget.firestore ?? FirebaseFirestore.instance;
 
   final int _pageSize = 50;
   final ScrollController _scrollController = ScrollController();
 
-  List<Workout> _workouts = [];             // replaces using widget.recentWorkouts
+  /// Every workout the server has sent so far, as stored.
+  final List<RawWorkoutDoc> _docs = [];
+
+  /// Older workouts saved on this device, shown while the server can't be
+  /// reached. Any of them may be missing, so [_lastDoc] never moves past them
+  /// and they never end the history. The server's next page replaces them.
+  List<RawWorkoutDoc> _savedDocs = const [];
+
+  /// [_workouts] comes from these.
+  List<RawWorkoutDoc> get _allDocs => [..._docs, ..._savedDocs];
+  List<Workout> _workouts = [];             // only this exercise's rows
   DocumentSnapshot? _lastDoc;               // pagination anchor
   bool _isInitialLoading = true;
   bool _isLoadingMore = false;
   bool _hasMore = true;
+
+  /// The last page failed, or came from this device and not the server.
+  /// Retrying continues from [_lastDoc].
+  bool _pageFailed = false;
+
+  late WeighInHistory _weighIns;
+  bool _loadingWeighIns = false;
+  bool _weighInsFailed = false;
+
+  bool _catalogueRequested = false;
+  Map<String, String>? _catalogNameById;
+  Set<String> _customIds = const <String>{};
+
+  /// Increases when the screen changes athlete or exercise. A load that
+  /// started under an earlier number must not change anything.
+  int _session = 0;
+
+  /// The temporary formula for this screen. It lives in this State only, so
+  /// closing the screen drops it and reopening starts from the saved formula.
+  E1rmFormula? _analysisFormula;
+  E1rmFormula get _formula => _analysisFormula ??
+      PeriodizationModelUtils.formulaFor(widget.exerciseId, widget.exerciseName, uid: userId);
   String _sortOption = 'date';
+
+  @visibleForTesting
+  String get sortOption => _sortOption;
   int? _selectedRepTarget;
 
-  String get userId =>
-      widget.athleteUid ?? UserContext.of(context, listen: false).currentUid;
+  /// Fixed for each session, so one athlete's results never mix with another's.
+  late String userId;
 
   /// This exercise's display unit; top sets stay canonical kilograms.
   ExerciseWeightUnit get _unit =>
       ExerciseUnitRegistry.shared.unitsFor(userId).unitFor(widget.exerciseId);
 
-  bool _matchesExercise(Exercise exercise) {
-    final String targetId = widget.exerciseId?.trim() ?? '';
-    final String rowId = exercise.id?.trim() ?? '';
-    if (targetId.isNotEmpty && rowId.isNotEmpty) return targetId == rowId;
-    return exercise.name == widget.exerciseName;
+  /// Rebuilds [_workouts] from [_docs] with only this exercise's rows, using
+  /// the same matching as Analytics. A new page can change which name-only
+  /// rows belong to it, so every row is checked again.
+  void _selectRows() {
+    final List<RawWorkoutDoc> docs = _allDocs;
+    final target = exerciseHistoryTarget(
+      resolveExerciseSelection(
+        deriveExerciseHistoryOptions(
+          docs: docs,
+          catalogNameById: _catalogNameById,
+          customIds: _customIds,
+        ),
+        id: widget.exerciseId,
+        name: widget.exerciseName,
+      ),
+      id: widget.exerciseId,
+      name: widget.exerciseName,
+    );
+    _workouts = [
+      for (final doc in docs)
+        Workout(name: 'Workout', date: doc.date, exercises: [
+          for (final row in doc.exercises)
+            if (row['sets'] is List &&
+                exerciseEntryMatches(
+                  rawExerciseIdOf(row),
+                  row['name']?.toString(),
+                  targetId: target.id,
+                  targetName: target.name,
+                  targetLegacyNames: target.legacyNames,
+                  targetMemberIds: target.memberIds,
+                ))
+              Exercise.fromFirestore({
+                ...row,
+                'sets': (row['sets'] as List)
+                    .whereType<Map<String, dynamic>>()
+                    .toList(),
+              }),
+        ]),
+    ];
   }
 
   bool get _isBodyweightExercise =>
@@ -139,53 +221,116 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
   void initState() {
     super.initState();
     // Loads are shown in each exercise's unit; rebuild when a unit arrives.
+    ExerciseFormulaPreferences.shared.addListener(_sortWorkouts);
     ExerciseUnitRegistry.shared.addListener(_onUnitsChanged);
-    _loadInitialWorkouts();
     _scrollController.addListener(_onScroll);
-    final uid = userId;
-    _primeBwHistory(uid).then((_) {
-      if (mounted) setState(() {});
-    });
+    _start();
   }
 
-  Future<void> _primeBwHistory(String uid) async {
-    try {
-      final snap = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(uid)
-          .collection('weights')
-          .orderBy('timestamp', descending: true)
-          .limit(1000)
-          .get();
-      final entries = <Map<String, dynamic>>[];
-      for (final d in snap.docs) {
-        final data = d.data();
-        final double? bw = (data['weight'] as num?)?.toDouble();
-        final rawTimestamp = data['timestamp'];
-        final unit = ((data['unit'] as String?) ?? 'kg').trim().toLowerCase();
-        if (bw != null &&
-            bw > 0 &&
-            unit == 'kg' &&
-            rawTimestamp is Timestamp) {
-          entries.add({
-            'date': rawTimestamp.toDate(),
-            'weight': bw,
-            'unit': 'kg',
-            'tod': data['tod'],
-            'id': d.id,
-          });
-        }
-      }
-      // A successful empty read clears a previously cached history for this
-      // athlete; stale bodyweight must never be used to invent an E1RM.
-      PeriodizationModelUtils.setBodyweightHistory(uid: uid, entries: entries);
-    } catch (e) {
-      debugPrint('⚠️ [TopSets] BW history load failed: $e');
+  @override
+  void didUpdateWidget(TopSetsScreen old) {
+    super.didUpdateWidget(old);
+    if (old.athleteUid == widget.athleteUid &&
+        old.exerciseId == widget.exerciseId &&
+        old.exerciseName == widget.exerciseName &&
+        old.firestore == widget.firestore) {
+      return;
     }
+    _analysisFormula = null;
+    _weighIns.close();
+    _start();
+  }
+
+  /// Starts again for the current athlete and exercise.
+  void _start() {
+    _session++;
+    userId =
+        widget.athleteUid ?? UserContext.of(context, listen: false).currentUid;
+    _docs.clear();
+    _savedDocs = const [];
+    _workouts = [];
+    _lastDoc = null;
+    _pageLoad = null;
+    _isInitialLoading = true;
+    _isLoadingMore = false;
+    _hasMore = true;
+    _pageFailed = false;
+    _weighIns = WeighInHistory(
+        _db.collection('users').doc(userId).collection('weights'));
+    _loadingWeighIns = false;
+    _weighInsFailed = false;
+    _catalogueRequested = false;
+    _catalogNameById = null;
+    _customIds = const <String>{};
+    ExerciseFormulaPreferences.shared.watch(userId);
+    // ignore: discarded_futures
+    _continueLoading();
+  }
+
+  /// Best effort, as in Analytics: if it fails, stored names are used. Loaded
+  /// only when it could change which rows match, because it reads every
+  /// exercise.
+  Future<void> _loadCatalogueIfNeeded() async {
+    if (_catalogueRequested || !historyNeedsCatalogue(_allDocs)) return;
+    _catalogueRequested = true;
+    final int session = _session;
+    try {
+      final catalog = await (widget.catalogLoaderForUid?.call(userId) ??
+          ExerciseCatalog.loadCombinedExercisesForUser(userId));
+      if (!mounted || session != _session) return;
+      _catalogNameById = {for (final c in catalog) c.id: c.name};
+      _customIds = {
+        for (final c in catalog)
+          if (c.source == ExerciseSource.custom) c.id.toLowerCase()
+      };
+      _selectRows();
+      _sortWorkouts();
+    } catch (e) {
+      debugPrint('⚠️ [TopSets] catalogue load failed: $e');
+    }
+  }
+
+  /// Loads the weigh-ins needed for every workout loaded so far.
+  Future<void> _loadWeighIns() async {
+    if (_loadingWeighIns || _weighInsFailed || _weighInsKnown) return;
+    final int session = _session;
+    setState(() => _loadingWeighIns = true);
+    bool failed = false;
+    try {
+      // Another page may add older workouts while this loads.
+      while (mounted && session == _session && !_weighInsKnown) {
+        await _weighIns.loadBackTo(_oldestWorkout!);
+      }
+    } catch (e) {
+      debugPrint('⚠️ [TopSets] weigh-ins failed: $e');
+      failed = true;
+    }
+    if (!mounted || session != _session) return;
+    _loadingWeighIns = false;
+    _weighInsFailed = failed;
+    _sortWorkouts();
+  }
+
+  DateTime? get _oldestWorkout {
+    DateTime? oldest;
+    for (final w in _workouts) {
+      if (w.exercises.isEmpty) continue;
+      if (oldest == null || w.date.isBefore(oldest)) oldest = w.date;
+    }
+    return oldest;
+  }
+
+  /// Whether every workout shown has all the weigh-ins it could need.
+  bool get _weighInsKnown {
+    if (!_isBodyweightExercise) return true;
+    final DateTime? oldest = _oldestWorkout;
+    return oldest == null || _weighIns.on(oldest).known;
   }
 
   @override
   void dispose() {
+    _weighIns.close();
+    ExerciseFormulaPreferences.shared.removeListener(_sortWorkouts);
     ExerciseUnitRegistry.shared.removeListener(_onUnitsChanged);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
@@ -193,125 +338,193 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
   }
 
 
-  Future<void> _loadInitialWorkouts() async {
-    setState(() => _isInitialLoading = true);
+  Future<void>? _pageLoad;
 
+  /// Loads the next page, or joins the load already running.
+  Future<void> _loadMoreWorkouts() {
+    final Future<void>? running = _pageLoad;
+    if (running != null) return running;
+    late final Future<void> load;
+    load = _loadNextPage().whenComplete(() {
+      if (identical(_pageLoad, load)) _pageLoad = null;
+    });
+    return _pageLoad = load;
+  }
 
-    try {
-      final snap = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(userId) // 👈 selected user, not logged-in
-          .collection('workouts')
-          .orderBy('date', descending: true)
-          .limit(_pageSize)
-          .get();
-
-      final docs = snap.docs;
-      setState(() {
-        _workouts = docs.map((d) => Workout.fromFirestore(d)).toList();
-        _lastDoc = docs.isNotEmpty ? docs.last : null;
-        _hasMore = docs.length == _pageSize;
-        _isInitialLoading = false;
-      });
-
-      print('📊 [TopSets] (uid=$userId) Loaded initial ${_workouts.length} workouts.');
-    } catch (e) {
-      print('❌ [TopSets] Error loading initial workouts for uid=$userId: $e');
-      setState(() => _isInitialLoading = false);
+  /// "Sort by Top E1RM" ranks every workout, so it needs every page, even when
+  /// none of the first ones include this exercise. Stops if the sort changes,
+  /// a page fails, the athlete or exercise changes, or the screen closes.
+  /// Until the last page arrives, [_missingMessage] says the ranking is
+  /// partial.
+  Future<void> _loadEveryPageForE1rmSort() async {
+    final int session = _session;
+    while (mounted &&
+        session == _session &&
+        _sortOption == 'e1rm' &&
+        _hasMore) {
+      await _loadMoreWorkouts();
+      if (session != _session || _pageFailed) return;
     }
   }
 
+  /// Loads the next page, then the others if the E1RM ranking needs them.
+  Future<void> _continueLoading() async {
+    await _loadMoreWorkouts();
+    if (!_pageFailed) await _loadEveryPageForE1rmSort();
+  }
 
-  Future<void> _loadMoreWorkouts() async {
-    if (!_hasMore || _isLoadingMore || _lastDoc == null) return;
+  /// Tries again from where loading stopped. Nothing is loaded twice.
+  void _retry() {
+    _weighInsFailed = false;
+    // ignore: discarded_futures
+    _loadWeighIns();
+    // ignore: discarded_futures
+    if (_pageFailed) _continueLoading();
+  }
 
-    setState(() => _isLoadingMore = true);
+  Future<void> _loadNextPage() async {
+    if (!_hasMore) return;
+    final int session = _session;
+
+    setState(() {
+      _isLoadingMore = true;
+      _pageFailed = false;
+    });
 
     try {
-      final snap = await FirebaseFirestore.instance
+      Query<Map<String, dynamic>> query = _db
           .collection('users')
           .doc(userId) // 👈 selected user, not logged-in
           .collection('workouts')
-          .orderBy('date', descending: true)
-          .startAfterDocument(_lastDoc!)
-          .limit(_pageSize)
-          .get();
+          .orderBy('date', descending: true);
+      if (_lastDoc != null) query = query.startAfterDocument(_lastDoc!);
+      final page = await query.limit(_pageSize).get();
 
-      final docs = snap.docs;
-      setState(() {
-        _workouts.addAll(docs.map((d) => Workout.fromFirestore(d)));
+      if (!mounted || session != _session) return;
+      List<RawWorkoutDoc> raw(QuerySnapshot<Map<String, dynamic>> result) =>
+          result.docs
+              .map((d) => rawWorkoutDocOf(d.id, d.data()))
+              .whereType<RawWorkoutDoc>()
+              .toList();
+      final docs = page.docs;
+      if (page.metadata.isFromCache) {
+        // A full page means that this device may have more.
+        final saved = docs.length < _pageSize
+            ? page
+            : await query.get(const GetOptions(source: Source.cache));
+        if (!mounted || session != _session) return;
+        _savedDocs = raw(saved);
+        _pageFailed = true;
+      } else {
+        _docs.addAll(raw(page));
+        _savedDocs = const [];
         _lastDoc = docs.isNotEmpty ? docs.last : _lastDoc;
         _hasMore = docs.length == _pageSize;
-        _isLoadingMore = false;
-      });
-
-      print('📊 [TopSets] (uid=$userId) Loaded +${docs.length} more. Total=${_workouts.length}');
+      }
+      _isInitialLoading = false;
+      _isLoadingMore = false;
+      _selectRows();
+      _sortWorkouts();
+      // ignore: discarded_futures
+      _loadCatalogueIfNeeded();
+      print('📊 [TopSets] Loaded +${docs.length}. Total=${_allDocs.length}');
     } catch (e) {
-      print('❌ [TopSets] Error loading more workouts for uid=$userId: $e');
-      setState(() => _isLoadingMore = false);
+      if (!mounted || session != _session) return;
+      print('❌ [TopSets] Error loading workouts: $e');
+      setState(() {
+        _isInitialLoading = false;
+        _isLoadingMore = false;
+        _pageFailed = true;
+      });
     }
   }
 
+  /// What is still missing, or null when everything shown is final. An E1RM
+  /// ranking is never final until every workout, and every weigh-in it needs,
+  /// has loaded.
+  String? get _missingMessage {
+    final bool ranking = _sortOption == 'e1rm';
+    final String prefix = ranking ? 'Partial ranking: ' : '';
+    if (_pageFailed) return '${prefix}some workouts could not be loaded.';
+    if (_weighInsFailed && !_weighInsKnown) {
+      return '${prefix}some weigh-ins could not be loaded.';
+    }
+    if (ranking && _hasMore) return '${prefix}still loading older workouts…';
+    if (ranking && !_weighInsKnown) return '${prefix}still loading weigh-ins…';
+    return null;
+  }
 
   void _sortWorkouts() {
     setState(() {
       if (_sortOption == 'date') {
         _workouts.sort((a, b) => b.date.compareTo(a.date));
       } else if (_sortOption == 'e1rm') {
-        final isBw = _isBodyweightExercise;
-        if (isBw) {
+        // Each workout's best set is worked out once, not in every comparison.
+        // Equal workouts are ordered newest first.
+        if (_isBodyweightExercise) {
           TopSetBodyweightMetrics? topMetrics(Workout w) {
-            final double? bw = PeriodizationModelUtils
-                .recordedBodyweightKgOnOrBefore(uid: userId, asOf: w.date);
+            final double? bw = _weighIns.on(w.date).kg;
             TopSetBodyweightMetrics? best;
-            for (final ex in w.exercises) {
-              if (!_matchesExercise(ex)) continue;
-              for (final s in ex.sets) {
-                final metrics = topSetBodyweightMetrics(s, bw);
-                if (best == null || bodyweightTopSetBeats(metrics, best)) {
-                  best = metrics;
-                }
+            for (final s in w.exercises.expand((e) => e.sets)) {
+              if (_selectedRepTarget != null && s.reps != _selectedRepTarget) continue;
+              if (!_formula.supports(s.reps ?? 0, s.rir ?? 0)) continue;
+              final metrics = topSetBodyweightMetrics(s, bw, formula: _formula);
+              if (best == null || bodyweightTopSetBeats(metrics, best)) {
+                best = metrics;
               }
             }
             return best;
           }
+          final best = Map<Workout, TopSetBodyweightMetrics?>.identity()
+            ..addEntries(_workouts.map((w) => MapEntry(w, topMetrics(w))));
           _workouts.sort((a, b) {
-            final am = topMetrics(a);
-            final bm = topMetrics(b);
-            if (am == null) return bm == null ? 0 : 1;
-            if (bm == null) return -1;
-            if (bodyweightTopSetBeats(am, bm)) return -1;
-            if (bodyweightTopSetBeats(bm, am)) return 1;
-            return 0;
+            final am = best[a];
+            final bm = best[b];
+            if (am != null && bm != null) {
+              if (bodyweightTopSetBeats(am, bm)) return -1;
+              if (bodyweightTopSetBeats(bm, am)) return 1;
+            } else if (am != null || bm != null) {
+              return am == null ? 1 : -1;
+            }
+            return b.date.compareTo(a.date);
           });
         } else {
           double topE1rm(Workout w) => w.exercises
-              .where(_matchesExercise)
               .expand((e) => e.sets)
+              .where((s) => _selectedRepTarget == null || s.reps == _selectedRepTarget)
               .map((s) => calculateE1RM(s.weight ?? 0, (s.reps ?? 0).toDouble(), s.rir ?? 0))
               .fold(0.0, (p, c) => c > p ? c : p);
-          _workouts.sort((a, b) => topE1rm(b).compareTo(topE1rm(a)));
+          final best = Map<Workout, double>.identity()
+            ..addEntries(_workouts.map((w) => MapEntry(w, topE1rm(w))));
+          _workouts.sort((a, b) {
+            final int byE1rm = best[b]!.compareTo(best[a]!);
+            return byE1rm != 0 ? byE1rm : b.date.compareTo(a.date);
+          });
         }
       }
     });
+    // The catalogue may only now have shown that this is a bodyweight exercise.
+    // ignore: discarded_futures
+    _loadWeighIns();
   }
 
 
 // Trigger load-more when near the end of the list
   void _onScroll() {
-    if (!_hasMore || _isLoadingMore) return;
+    // Saved workouts are all shown already. Only Retry or "Load more" asks again.
+    if (!_hasMore || _isLoadingMore || _savedDocs.isNotEmpty) return;
     if (!_scrollController.hasClients) return;
 
     final threshold = 200.0; // px from bottom to trigger pagination
     final position = _scrollController.position;
     if (position.maxScrollExtent - position.pixels <= threshold) {
-      _loadMoreWorkouts();
+      _continueLoading();
     }
   }
 
 
   double calculateE1RM(double weight, double reps, double rir) {
-    return PeriodizationModelUtils.calculateE1RM(weight, reps, rir);
+    return _formula.estimate(weight, reps, rir) ?? 0;
   }
 
 
@@ -339,6 +552,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
               if (manualInput != null && manualInput > 0) {
                 setState(() {
                   _selectedRepTarget = manualInput;
+                  _sortWorkouts();
                 });
               }
             },
@@ -348,6 +562,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
               onPressed: () {
                 setState(() {
                   _selectedRepTarget = null;
+                  _sortWorkouts();
                 });
                 Navigator.pop(context);
               },
@@ -374,6 +589,13 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
       ),
       body: Column(
         children: [
+          Padding(padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: ExerciseFormulaField(uid: userId, exerciseId: widget.exerciseId,
+              selection: _formula, analysis: true, onSelected: (f) {
+                _analysisFormula = f;
+                _sortWorkouts();
+              })),
+
           Padding(
             padding: const EdgeInsets.all(8.0),
             child: Row(
@@ -395,10 +617,10 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
                     borderRadius: BorderRadius.circular(12.0), // Rounded edges for the dropdown
                   ),
                   onSelected: (String value) {
-                    setState(() {
-                      _sortOption = value;
-                      _sortWorkouts();
-                    });
+                    _sortOption = value;
+                    _sortWorkouts();
+                    // ignore: discarded_futures
+                    _loadEveryPageForE1rmSort();
                   },
                   itemBuilder: (BuildContext context) => [
                     const PopupMenuItem(value: 'date', child: Text('Sort by Date')),
@@ -425,10 +647,21 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
               ],
             ),
           ),
+          if (!_isInitialLoading && _missingMessage != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Row(
+                children: [
+                  Expanded(child: Text(_missingMessage!)),
+                  if (_pageFailed || _weighInsFailed)
+                    TextButton(onPressed: _retry, child: const Text('Retry')),
+                ],
+              ),
+            ),
           Expanded(
             child: _isInitialLoading
                 ? const Center(child: CircularProgressIndicator())
-                : _workouts.isEmpty
+                : _workouts.isEmpty && !_hasMore
                 ? const Center(child: Text("No previous workouts found."))
                 : ListView.builder(
               controller: _scrollController,
@@ -447,7 +680,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
                       padding: const EdgeInsets.symmetric(vertical: 8),
                       child: Center(
                         child: TextButton(
-                          onPressed: _loadMoreWorkouts,
+                          onPressed: _continueLoading,
                           child: const Text('Load more'),
                         ),
                       ),
@@ -464,10 +697,10 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
                 // read at the bodyweight recorded on or before this day and
                 // ranked on its added-load E1RM. Bodyweight itself is never
                 // presented or ranked as if it were external load.
-                final double? dayBw = isBw
-                    ? PeriodizationModelUtils.recordedBodyweightKgOnOrBefore(
-                        uid: userId, asOf: workout.date)
-                    : null;
+                final weighIn = isBw
+                    ? _weighIns.on(workout.date)
+                    : (kg: null, known: true);
+                final double? dayBw = weighIn.kg;
                 // 🔎 Only consider sets for the selected exercise
                 SetDetails? topSet;
                 TopSetBodyweightMetrics? topBodyweightMetrics;
@@ -475,8 +708,6 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
                 String? topExerciseName;
 
                 for (var exercise in workout.exercises) {
-                  if (!_matchesExercise(exercise)) continue;
-
                   for (var set in exercise.sets) {
                     if (_selectedRepTarget != null && set.reps != _selectedRepTarget) {
                       continue;
@@ -486,8 +717,9 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
                     final rir  = set.rir ?? 0.0;
                     final e1rm = calculateE1RM(weight, reps, rir);
 
+                    if (!_formula.supports(reps, rir) || (!isBw && e1rm <= 0)) continue;
                     if (isBw) {
-                      final metrics = topSetBodyweightMetrics(set, dayBw);
+                      final metrics = topSetBodyweightMetrics(set, dayBw, formula: _formula);
                       if (topBodyweightMetrics == null ||
                           bodyweightTopSetBeats(
                             metrics,
@@ -505,6 +737,7 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
                     // as that date's history can never be different sets.
                     if (topSet == null ||
                         PeriodizationModelUtils.beatsTopSet(
+                          formula: _formula,
                           candidateWeight: weight,
                           candidateReps: reps,
                           candidateRir: rir,
@@ -538,7 +771,9 @@ class _TopSetsScreenState extends State<TopSetsScreen> {
                       _unit,
                     );
                   } else {
-                    e1rmLabel = '— (BW not recorded)';
+                    e1rmLabel = weighIn.known
+                        ? '— (BW not recorded)'
+                        : '— (BW not loaded)';
                   }
                 } else {
                   weightLabel = formatWeightKg(topSet!.weight ?? 0.0, _unit);

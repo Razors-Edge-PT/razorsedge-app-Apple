@@ -116,8 +116,9 @@ void main() {
       expect(h.value, 'BW');
       expect(h.source, 'BW × 10');
       expect(h.bodyweightNote, 'at 85 kg BW');
-      // Ten bodyweight reps still estimate a single with added load.
-      expect(e1rmOf(rec(weight: 85, reps: 10, bw: 85)).value, '+28.3 kg');
+      // Ten bodyweight reps still estimate a single with added load:
+      // 85 × 1.305623 = 110.978; minus 85 = 25.978.
+      expect(e1rmOf(rec(weight: 85, reps: 10, bw: 85)).value, '+26 kg');
     });
 
     test('a load below the recorded bodyweight is shown honestly, never "+-"',
@@ -176,8 +177,8 @@ void main() {
           rec(weight: 20, reps: 5, basis: ShowcaseLoadBasis.added, bw: 85);
       expect(heaviestOf(r).value, '+20 kg');
       expect(heaviestOf(r).source, '+20 kg × 5');
-      // E1RM(105 × 5) = 118.125; minus 85 = 33.125.
-      expect(e1rmOf(r).value, '+33.1 kg');
+      // E1RM(105 × 5) = 105 × 1.123090 = 117.924; minus 85 = 32.924.
+      expect(e1rmOf(r).value, '+32.9 kg');
       expect(e1rmOf(r).bodyweightNote, 'at 85 kg BW');
     });
 

@@ -148,6 +148,7 @@ Future<void> writeBestEffortsToCurrentBlock(
       weight,
       reps.toDouble(),
       0.0, // ignore RIR, default 0
+      formula: PeriodizationModelUtils.formulaFor(exerciseId, null, uid: uid),
     );
 
     final settings = (updates['exerciseSettings'] ??= <String, dynamic>{})

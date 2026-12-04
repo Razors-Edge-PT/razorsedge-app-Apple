@@ -25,6 +25,8 @@ test.before(() => {
   if (!admin.apps.length) admin.initializeApp({ projectId: process.env.GCLOUD_PROJECT || 'rules-test' });
   ageFs = require('../leaderboard/age_firestore');
   age = require('../leaderboard/age');
+  // Private scoring writes need positive authority (CR01.a).
+  return require('./helpers/activation').bootstrapLegacyAuthority();
 });
 
 const db = () => admin.firestore();
@@ -57,7 +59,10 @@ test.after(async () => {
 });
 
 async function seedMonth(periodKey, uid, { dob, days, username }) {
-  if (dob !== undefined) await db().collection('users').doc(uid).set({ dob, email: 'secret@example.com' }, { merge: true });
+  // Every athlete has an account (users/{uid}): one with no birth date simply
+  // has no `dob`. A missing account is never shown on a board (CR05.b).
+  await db().collection('users').doc(uid).set(
+    dob !== undefined ? { dob, email: 'secret@example.com' } : { email: 'secret@example.com' }, { merge: true });
   let total = 0;
   const categoryTotalsUnits = { horizontalPress: 0, verticalPull: 0, overheadPress: 0, hipHinge: 0, squatPattern: 0 };
   let tie = null;

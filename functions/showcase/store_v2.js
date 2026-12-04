@@ -174,7 +174,10 @@ async function requestRebuild(store, request) {
  *   'queued'   the date's day contributions were written and a rebuild job
  *              requested or notified; nothing published
  */
-async function applyWorkoutDayV2(store, dateKey, workoutData) {
+async function applyWorkoutDayV2(store, dateKey, workoutData, options) {
+  // The commit time of the workout version this is derived from (closing.js).
+  // It is private, and never decides whether a day changed.
+  const sourceMs = options && Number.isFinite(options.sourceMs) ? options.sourceMs : null;
   const sex = await scoringSex(store);
   let next = summarizeWorkoutDayV2(dateKey, workoutData, { sex });
   const seed = [];
@@ -195,8 +198,11 @@ async function applyWorkoutDayV2(store, dateKey, workoutData) {
   if (changed.length === 0) return { changed: false, slots: [], path: 'noop' };
 
   for (const slot of changed) {
-    if (next[slot]) await store.setDay(slot, dateKey, next[slot]);
-    else await store.deleteDay(slot, dateKey);
+    if (next[slot]) {
+      await store.setDay(slot, dateKey, sourceMs === null ? next[slot] : Object.assign({}, next[slot], { sourceMs }));
+    } else {
+      await store.deleteDay(slot, dateKey);
+    }
   }
 
   const job = typeof store.getRebuildJob === 'function' ? await store.getRebuildJob() : null;
@@ -300,6 +306,8 @@ async function refreshV2(store, options) {
   for (const d of days) {
     const re = resummarizeDayV2(d, bwByDate.get(d.dateKey) || null, sex);
     if (sameDayV2(re, d)) continue;
+    // Still the same workout version: keep its commit time (closing.js).
+    if (Number.isFinite(d.sourceMs)) re.sourceMs = d.sourceMs;
     await store.setDay(re.slot, re.dateKey, re);
     moved.add(re.slot);
   }

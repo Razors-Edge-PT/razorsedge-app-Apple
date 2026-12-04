@@ -1,4 +1,8 @@
-// Ordinary WES2 (no BB3 prescription) must match unchanged origin/main.
+import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
+import 'package:localtest222/exercise_formula_preferences.dart';
+import 'package:localtest222/e1rm.dart';
+// The original low-rep reference used traditional Brzycki. Selecting that
+// personal curve must reproduce its training rules and field provenance.
 //
 // The golden values were captured from origin/main (fdc94e41) by the
 // two-tree parity harness over every rep model × progression model × date ×
@@ -106,6 +110,21 @@ const Map<String, Ex> _exercises = <String, Ex>{
 };
 
 void main() {
+  setUpAll(() async {
+    final prefs = ExerciseFormulaPreferences(firestore: FakeFirebaseFirestore());
+    ExerciseFormulaPreferences.shared = prefs;
+    for (final ex in _exercises.values) {
+      await prefs.save(kUid, ex.id, E1rmFormula.brzycki);
+    }
+    await Future<void>.delayed(Duration.zero);
+    PeriodizationModelUtils.historyUid = kUid;
+  });
+  tearDownAll(() {
+    PeriodizationModelUtils.clearHistorySnapshot();
+    ExerciseFormulaPreferences.shared.dispose();
+    ExerciseFormulaPreferences.shared = ExerciseFormulaPreferences();
+  });
+
   tearDown(() {
     PeriodizationModelUtils.savedWorkoutsList = <Map<String, dynamic>>[];
     PeriodizationModelUtils.topSetsByExercise.clear();

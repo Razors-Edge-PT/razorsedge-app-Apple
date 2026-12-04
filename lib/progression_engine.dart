@@ -162,6 +162,10 @@ class ProgressionEngine {
       ProgressionEngineInputs i,
       int exerciseIndex,
       ) {
+    final row = i.selectedExercisesWithCircuits[exerciseIndex];
+    final formula = PeriodizationModelUtils.formulaFor(
+      (row['exerciseId'] ?? row['id'])?.toString(), row['name']?.toString(), uid: i.cachedUid);
+    final formulaKey = 'v2-${formula.name}';
     // --- Local aliases so the pasted body can stay as intact as possible ---
     final DateTime? blockStartDate = i.blockStartDate;
     final DateTime? blockEndDate = i.blockEndDate;
@@ -193,7 +197,7 @@ class ProgressionEngine {
 
     // -------------------- BEGIN: original function body --------------------
     // 🧠 STEP 1: If we already cached a GOOD value, return it
-    final key = _rowCacheKey(exerciseIndex);
+    final key = '${_rowCacheKey(exerciseIndex)}|$formulaKey';
     final cached = _cachedProgressedValues[key];
     if (cached != null && blockStartDate != null && blockEndDate != null) {
       // derive name/id locally for this early-return path
@@ -222,7 +226,7 @@ class ProgressionEngine {
     final seed = _seedHintsByKey[seedKey];
 
 
-    if (seed != null) {
+    if (seed != null && (seed['completed'] == true || seed['e1rmFormulaKey'] == formulaKey)) {
       final exName = _selectedExercisesWithCircuits[exerciseIndex]['name']?.toString() ?? '';
       final exId = PeriodizationModelUtils.nameToId[exName] ?? exName;
       final isBw = PeriodizationModelUtils.isBodyweightExercise(
@@ -260,7 +264,7 @@ class ProgressionEngine {
           'rir=${(seed['s1_rir'] as num?)?.toString()}');
 
 
-      _cachedProgressedValues[_rowCacheKey(exerciseIndex)] = seeded;
+      _cachedProgressedValues[key] = seeded;
       return seeded;
     }
     if (cached != null && blockStartDate != null && blockEndDate != null) {
@@ -576,7 +580,7 @@ class ProgressionEngine {
           final approx = PeriodizationModelUtils.calculateE1RM(
             w,
             repTarget.toDouble(),
-            rir,
+            rir, formula: formula,
           );
           print('🧪 [ENGINE/e1RM≈] $exerciseName → approx=${approx.toStringAsFixed(2)} '
               '(repTarget=${repTarget.toInt()}, RIR=${rir.toStringAsFixed(2)})');
@@ -589,6 +593,10 @@ class ProgressionEngine {
       final DateTime _asOfDate = _selectedDate ?? DateTime.now();
 
       final target = (progressed['weight'] as num).toDouble();
+    // No suggestion (the formula cannot score this history or this plan). Stop
+    // before the bodyweight conversion, which would turn 0 kg into bodyweight
+    // plus nothing and present it as a real suggestion.
+    if (target <= 0) return <String, dynamic>{};
     // Baseline e1RM from the pre-override plan calc (keep this constant for reps/RIR overrides)
     final double _baselineE1rm =
     (progressed['__debug_e1rm'] is num)
@@ -596,7 +604,7 @@ class ProgressionEngine {
         : PeriodizationModelUtils.calculateE1RM(
       target,
       repTarget.toDouble(),
-      rir,
+      rir, formula: formula,
     );
 
 
@@ -780,19 +788,8 @@ class ProgressionEngine {
             ? (overrides['rir'] as num).toDouble()
             : (progressed['rir'] as num).toDouble();
 
-        // Invert calculateE1RM by a tiny bisection (monotonic in weight)
-        double _low = 0.0;
-        double _high = ((progressed['weight'] as num?)?.toDouble() ?? 20.0) * 3.0;
-        for (int it = 0; it < 24; it++) {
-          final mid = (_low + _high) / 2.0;
-          final e = PeriodizationModelUtils.calculateE1RM(mid, _repsFor, _rirFor);
-          if (e < _baselineE1rm) {
-            _low = mid;
-          } else {
-            _high = mid;
-          }
-        }
-        double _solvedAbs = (_low + _high) / 2.0;
+        final _solvedAbs = formula.weightFor(_baselineE1rm, _repsFor, _rirFor);
+        if (_solvedAbs == null) return <String, dynamic>{};
 
         // Snap exactly like the base path
         if (_isBwEx) {
@@ -827,7 +824,7 @@ class ProgressionEngine {
           final eCheck = PeriodizationModelUtils.calculateE1RM(
             (progressed['weight'] as num).toDouble(),
             _repsFor,
-            _rirFor,
+            _rirFor, formula: formula,
           );
           print('🧪 [ENGINE/hold-e1RM] target=${_baselineE1rm.toStringAsFixed(1)} '
               '→ newW=${(progressed['weight'] as num).toStringAsFixed(1)} '
@@ -851,7 +848,8 @@ class ProgressionEngine {
         double bestGap = double.infinity;
 
         for (int r = 1; r <= 30; r++) {
-          final e = PeriodizationModelUtils.calculateE1RM(_wAbs, r.toDouble(), _rirHold);
+          final e = PeriodizationModelUtils.calculateE1RM(_wAbs, r.toDouble(), _rirHold, formula: formula);
+          if (e <= 0) continue;
           final gap = (e - _baselineE1rm).abs();
           if (gap < bestGap) {
             bestGap = gap;
@@ -859,6 +857,7 @@ class ProgressionEngine {
           }
         }
 
+        if (!bestGap.isFinite) return <String, dynamic>{};
         progressed['reps'] = bestReps.toDouble();
         progressed['weight'] = _wAbs; // honor the user-specified weight
 
@@ -895,7 +894,7 @@ class ProgressionEngine {
           final eCheck = PeriodizationModelUtils.calculateE1RM(
             _wAbs,
             bestReps.toDouble(),
-            _rirHold,
+            _rirHold, formula: formula,
           );
           print('🧪 [ENGINE/hold-e1RM←weight] base≈${_baselineE1rm.toStringAsFixed(1)} '
               '→ weight=${_wAbs.toStringAsFixed(1)} reps=$bestReps (rir=${_rirHold.toStringAsFixed(2)}) '
@@ -908,7 +907,7 @@ class ProgressionEngine {
     }
 
     if (canCache) {
-      _cachedProgressedValues[_rowCacheKey(exerciseIndex)] = progressed;
+      _cachedProgressedValues[key] = progressed;
     }
     // Print final resolved values
     print(

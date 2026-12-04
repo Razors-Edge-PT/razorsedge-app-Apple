@@ -3742,7 +3742,8 @@ class _BestEffortRow extends StatelessWidget {
     final w = double.tryParse(wTxt.trim());
     final r = double.tryParse(rTxt.trim());
     if (w == null || r == null) return null;
-    final val = PeriodizationModelUtils.calculateE1RM(w, r, null);
+    final val = PeriodizationModelUtils.calculateE1RM(w, r, null,
+        formula: PeriodizationModelUtils.formulaFor(null, selected));
     return double.parse(val.toStringAsFixed(1));
   }
 

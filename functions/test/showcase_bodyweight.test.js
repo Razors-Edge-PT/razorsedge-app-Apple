@@ -225,8 +225,8 @@ test('the query bound covers every weigh-in dated on or before the lift day', ()
 // ── Publishing ──────────────────────────────────────────────────────────────
 
 const HISTORY = {
-  // Best E1RM: 120 × 8 (legacy total) at 85 kg → E1RM 149.0, +64.0.
-  '2026-06-01': workout(CHIN, [{ weight: 120, reps: 8 }]),
+  // Best E1RM: 120 × 9 (legacy total) at 85 kg → E1RM 149.0, +64.0.
+  '2026-06-01': workout(CHIN, [{ weight: 120, reps: 9 }]),
   // Heaviest: 142 × 2 at 83.4 kg → +58.6 (E1RM 146.1, +62.7).
   '2026-06-15': workout(CHIN, [{ weight: 142, reps: 2 }]),
   '2026-06-16': workout(BENCH, [{ weight: 120, reps: 3 }]),

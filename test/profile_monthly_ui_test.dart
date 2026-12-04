@@ -407,7 +407,7 @@ void main() {
           .toList();
       expect(texts, <String>[
         '27 Nov · Bench Press, Barbell',
-        '120 kg', '6', '139.4 kg', '90 kg', '86.52',
+        '120 kg', '6', '138.9 kg', '90 kg', '86.22',
       ]);
       final Finder cells = inside(row, find.byType(Expanded));
       expect(cells, findsNWidgets(5));
@@ -421,7 +421,7 @@ void main() {
       // and a lower E1RM can win the day.
       expect(inside('monthly-score-2026-11-03', find.text('85 kg')),
           findsOneWidget);
-      expect(inside('monthly-score-2026-11-03', find.text('89.22')),
+      expect(inside('monthly-score-2026-11-03', find.text('88.92')),
           findsOneWidget);
       expect(inside('monthly-score-2026-11-10', find.text('60 kg')),
           findsNWidgets(2));
@@ -461,7 +461,7 @@ void main() {
       const String bench = 'monthly-score-2026-11-27';
       expect(inside(bench, find.text('264.6 lb')), findsOneWidget);
       expect(inside(bench, find.textContaining(' kg')), findsNothing);
-      expect(inside(bench, find.text('86.52')), findsOneWidget);
+      expect(inside(bench, find.text('86.22')), findsOneWidget);
       expect(
           inside('monthly-score-2026-11-10', find.text('60 kg')), findsWidgets);
     });
@@ -482,7 +482,7 @@ void main() {
       expect(inside('monthly-score-2026-11-27', find.text('—')),
           findsNWidgets(2));
       expect(find.textContaining('Points are complete'), findsOneWidget);
-      expect(inside('monthly-score-2026-11-27', find.text('86.52')),
+      expect(inside('monthly-score-2026-11-27', find.text('86.22')),
           findsOneWidget);
     });
 
@@ -501,7 +501,7 @@ void main() {
       );
       await toggle(tester, 'horizontalPress');
       for (final String label in <String>[
-        'Weight 120 kg', 'Reps 6', 'E1RM 139.4 kg', 'BW 90 kg', 'Points 86.52',
+        'Weight 120 kg', 'Reps 6', 'E1RM 138.9 kg', 'BW 90 kg', 'Points 86.22',
       ]) {
         expect(find.bySemanticsLabel(label), findsWidgets, reason: label);
       }

@@ -188,6 +188,14 @@ function entryWriteAffectsMedals(before, after, snapshot, formulaVersion) {
   return false;
 }
 
+/** True when a leaderboardMedals snapshot awards [uid] in any category. */
+function medalSnapshotNames(snapshot, uid) {
+  const categories = snapshot && snapshot.categories;
+  if (!categories || typeof categories !== 'object') return false;
+  return Object.values(categories).some((winners) =>
+    Array.isArray(winners) && winners.some((w) => w && w.uid === uid));
+}
+
 module.exports = {
   CATEGORY_KEYS,
   PLACES,
@@ -204,4 +212,6 @@ module.exports = {
   awardsFingerprint,
   medalSnapshot,
   entryWriteAffectsMedals,
+  medalSnapshotNames,
+  holders,
 };

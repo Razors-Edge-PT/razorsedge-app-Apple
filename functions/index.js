@@ -88,8 +88,9 @@ function num(v) {
 // -------------------------
 // Fires only on users/{uid}/re_daily, which current app builds no longer write
 // (older installed builds may). Kept because it still produces the re_daily
-// Home feed posts and users_public.rePoints, which the buddy list in
-// approve_requests_screen.dart reads. The RE Points leaderboard does NOT use
+// Home feed posts and users_public.rePoints, which the buddy list in older app
+// versions reads. Current versions use the official All Time leaderboard
+// (lib/social/buddy_scores.dart). The RE Points leaderboard does NOT use
 // anything here — see leaderboard/.
 exports.repointsMonthlyAggregator = onDocumentWritten(RE_DAILY_PATH, async (event) => {
   const uid = event.params?.uid;
@@ -870,6 +871,10 @@ exports.leaderboardReconcileDaily = leaderboard.leaderboardReconcileDaily;
 // write refreshes its board's public snapshot leaderboardMedals/{periodKey}
 // when it can change the podium. See leaderboard/medals_firestore.js.
 exports.leaderboardMedalsOnEntryWrite = require('./leaderboard/medals_firestore').leaderboardMedalsOnEntryWrite;
+// The closer: every five minutes on the 1st (New Zealand time) it captures the
+// month that has just ended as it was committed before midnight (visibility)
+// and before noon (training), then finalises it once. See leaderboard/closer.js.
+exports.leaderboardMonthCloser = require('./leaderboard/closer').leaderboardMonthCloser;
 
 // Optional age-adjusted leaderboard view, the raw-board silver set and the
 // public website feed (goodliftapp.com/leaderboard). Derived, server-written:

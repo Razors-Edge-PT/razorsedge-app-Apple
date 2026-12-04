@@ -15,17 +15,38 @@
 'use strict';
 
 /**
+ * Whether [stateData] belongs to NEWER coach analytics than [versions]
+ * (CR04.c): it was completed by, or its running bootstrap was claimed by,
+ * code with a higher analytics or E1RM formula version. Older code still
+ * reachable during a deployment must never claim, apply to, complete or
+ * report from such a state: it would put its own older formula and baseline
+ * back. Version numbers are never reused, so a higher one is always newer.
+ */
+function isNewerState(stateData, versions) {
+  if (!stateData || !versions) return false;
+  const { formulaVersion, analyticsVersion } = versions;
+  const higher = (v, mine) => typeof v === 'number' && v > mine;
+  return higher(stateData.analyticsVersion, analyticsVersion) ||
+    higher(stateData.e1rmFormulaVersion, formulaVersion) ||
+    higher(stateData.bootstrapAnalyticsVersion, analyticsVersion) ||
+    higher(stateData.bootstrapFormulaVersion, formulaVersion);
+}
+
+/**
  * What the workout-write trigger should do for a given analytics state.
  *   'skip'  – nobody has reporting enabled → no maintenance work at all
  *   'defer' – a bootstrap is running → record the dateKey in dirtyDates and
  *             let the owning run's reconciliation loop process it
  *   'apply' – maintain incrementally
+ *   'newer' – newer code owns these analytics ([versions] given): do nothing,
+ *             and fail, so the event is retried until it reaches that code
  * The caller evaluates this INSIDE a transaction on the state doc, so the
  * decision is atomic with respect to the bootstrap's claim/completion
  * transactions.
  */
-function workoutTriggerDecision(stateData) {
+function workoutTriggerDecision(stateData, versions) {
   if (!stateData) return 'skip';
+  if (isNewerState(stateData, versions)) return 'newer';
   const enabledBy = stateData.enabledBy || {};
   if (Object.keys(enabledBy).length === 0) return 'skip';
   if (stateData.bootstrapStatus === 'running') return 'defer';
@@ -87,11 +108,14 @@ function bootstrapIsFreshlyRunning(stateData, nowMs) {
 
 /**
  * Atomic claim decision, evaluated INSIDE a transaction on the state doc.
+ *   'skip-newer' – newer code owns these analytics, or claimed their rebuild:
+ *                  never take them over, even from a crashed run (CR04.c)
  *   'skip-fresh' – another live run owns the bootstrap
  *   'skip-ready' – analytics already ready and no forced rebuild required
  *   'claim'      – caller should claim ownership with a new runId
  */
 function claimDecision(stateData, nowMs, versions, maintenanceWasOff) {
+  if (isNewerState(stateData, versions)) return 'skip-newer';
   if (bootstrapIsFreshlyRunning(stateData, nowMs)) return 'skip-fresh';
   if (!needsBootstrap(stateData, versions, maintenanceWasOff)) return 'skip-ready';
   return 'claim';
@@ -115,6 +139,19 @@ function isFormulaRebaseline(stateData, formulaVersion) {
     && stateData.e1rmFormulaVersion !== formulaVersion);
 }
 
+/**
+ * The date of a formula change to save when (re)building [stateData]'s
+ * analytics, or nothing when the formula is unchanged. Every rebuild must save
+ * it, and what had been recorded by then (provenance.js), BEFORE or WITH the
+ * new e1rmFormulaVersion. Once that version is saved, the change can no longer
+ * be detected, and a PB created only by the new formula could be praised.
+ */
+function rebaselineFields(stateData, formulaVersion, todayKey) {
+  return isFormulaRebaseline(stateData, formulaVersion)
+    ? { e1rmRebaselinedAtKey: todayKey }
+    : {};
+}
+
 /** enabledBy after removing one coach; used to decide CASE 1 vs CASE 2. */
 function remainingEnabledBy(enabledBy, removedCoachUid) {
   const out = { ...(enabledBy || {}) };
@@ -123,6 +160,7 @@ function remainingEnabledBy(enabledBy, removedCoachUid) {
 }
 
 module.exports = {
+  isNewerState,
   workoutTriggerDecision,
   settingsTransition,
   analyticsReady,
@@ -131,6 +169,7 @@ module.exports = {
   claimDecision,
   ownsRun,
   isFormulaRebaseline,
+  rebaselineFields,
   remainingEnabledBy,
   BOOTSTRAP_FRESH_MS,
 };

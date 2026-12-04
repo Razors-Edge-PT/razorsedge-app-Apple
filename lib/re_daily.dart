@@ -1,3 +1,4 @@
+import 'e1rm.dart';
 // lib/core/re_daily.dart
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
@@ -349,7 +350,7 @@ class DailyReCalculator {
         if (w <= 0 || r <= 0) continue;
 
         // e1RM **without RIR** per your spec:
-        final e1 = PeriodizationModelUtils.calculateE1RM(w, r.toDouble(), 0.0);
+        final e1 = officialE1rm(w, r);
 
         if (e1 > (bestE1rm[target] ?? 0)) {
           bestE1rm[target] = e1;

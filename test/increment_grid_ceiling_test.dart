@@ -1,8 +1,11 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:localtest222/e1rm.dart';
 import 'package:localtest222/increment_grid.dart';
 import 'package:localtest222/periodization_model_utils.dart';
+
+import 'support/fixed_formula.dart';
 
 /// FIX 1 — the increment grid is a mathematical lattice, not a 100-entry list.
 ///
@@ -62,7 +65,10 @@ void main() {
   // ───────────────────────────────────────────────────────────────────────────
   // THE regression: Lat Pull Down, Supinated at 270 kg.
   // ───────────────────────────────────────────────────────────────────────────
+  // The reported numbers, with the curve they were reported on. GoodLift, the
+  // default, is in the group after it.
   group('Lat Pull Down ceiling regression', () {
+    useFormulaForTests(E1rmFormula.brzycki);
     const String exercise = 'Lat Pull Down, Supinated';
     final List<double> cappedGrid = _legacyGrid(2.5); // ends at 247.5
 
@@ -71,6 +77,7 @@ void main() {
         targetE1RM: 299.0,
         reps: 3,
         rir: 1.5,
+        formula: E1rmFormula.brzycki,
       );
       expect(implied, closeTo(269.93, 0.01));
 
@@ -107,7 +114,8 @@ void main() {
       expect(w, 270.0);
       expect(r, 3);
 
-      final e1rm = PeriodizationModelUtils.calculateE1RM(w, r.toDouble(), 1.5);
+      final e1rm = PeriodizationModelUtils.calculateE1RM(w, r.toDouble(), 1.5,
+          formula: E1rmFormula.brzycki);
       expect(e1rm, closeTo(299.08, 0.01));
       expect(e1rm, greaterThanOrEqualTo(299.0));
     });
@@ -178,6 +186,39 @@ void main() {
   // ───────────────────────────────────────────────────────────────────────────
   // Snapping at magnitudes the old list could never reach.
   // ───────────────────────────────────────────────────────────────────────────
+  // From a separate 60-digit reference that also gives Brzycki's 270.0.
+  group('Lat Pull Down ceiling with GoodLift', () {
+    useFormulaForTests(E1rmFormula.goodlift);
+
+    for (final (double? secondary, double weight, double e1rm)
+        in const <(double?, double, double)>[
+      (null, 272.5, 301.506291),
+      (1.25, 271.25, 300.123234),
+    ]) {
+      test('Smart Progression picks $weight × 3 (secondary: $secondary)', () {
+        // 270 × 3 @ 1.5 scores 298.74, just short of the 299 baseline.
+        final result = PeriodizationModelUtils.smartProgressionModel(
+          exerciseName: 'Lat Pull Down, Supinated',
+          repTarget: 3,
+          defaultWeight: 245.0,
+          rirValue: 1.5,
+          increments: _legacyGrid(2.5, secondary),
+          grid: IncrementGrid(primary: 2.5, secondary: secondary),
+          topSetHistory: _historyWithBaseE1RM(299.0),
+          weekIndex: 1,
+          exerciseId: 'latPullDownSupinatedTestId',
+          asOfDate: _asOf,
+        );
+        expect((result['weight'] as num).toDouble(), weight);
+        expect((result['reps'] as num).toInt(), 3);
+        expect(PeriodizationModelUtils.calculateE1RM(weight, 3, 1.5),
+            closeTo(e1rm, 1e-6));
+        expect(PeriodizationModelUtils.calculateE1RM(270, 3, 1.5),
+            lessThan(299));
+      });
+    }
+  });
+
   group('snapping has no upper bound', () {
     test('primary 2.5 around 270 kg', () {
       final g = IncrementGrid(primary: 2.5);
@@ -430,6 +471,7 @@ void main() {
   // The other progression models progress above the old ceiling.
   // ───────────────────────────────────────────────────────────────────────────
   group('models progress above the old ceiling', () {
+    useFormulaForTests(E1rmFormula.brzycki);
     final List<double> cappedGrid = _legacyGrid(2.5);
 
     test('Linear promotes 270.0 → 272.5 instead of stalling at the ceiling',

@@ -6,16 +6,21 @@
 // a Set 1 of 20x20@0 (target 41.35) the best the window could reach was
 // 20x15 = 36.0.
 //
-// The literal targets below are derived by hand from the unchanged formulas
-// (t = reps + RIR; Brzycki w*36/(37-t) for t <= 25, else Epley w*(1+0.0333t)),
-// with the group C drop of 1.0 gated to 0.8 when the previous RIR is 2.0.
+// The literal targets below are derived by hand from Brzycki (t = reps + RIR;
+// w*36/(37-t)), the curve in use up to 25 total reps before GoodLift, with the
+// group C drop of 1.0 gated to 0.8 when the previous RIR is 2.0. They choose
+// Brzycki, so none of them has changed. GoodLift has its own group.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:localtest222/WES2_hint_service.dart';
 import 'package:localtest222/WES2_models.dart';
+import 'package:localtest222/e1rm.dart';
 import 'package:localtest222/increment_grid.dart';
 import 'package:localtest222/periodization_model_utils.dart';
 import 'package:localtest222/wes2_setn_solver.dart';
 
+import 'support/fixed_formula.dart';
+
+const E1rmFormula _brzycki = E1rmFormula.brzycki;
 const _exId = 'ex_press';
 const _exName = 'Seated Shoulder Dumbbell Press';
 const _uid = 'u1';
@@ -77,10 +82,12 @@ Wes2ExerciseRow _resolve(List<Wes2SetState> sets) => Wes2HintServiceImpl(
       date: _day,
     );
 
-double _e1rm(double w, num r, double rir) =>
-    PeriodizationModelUtils.calculateE1RM(w, r.toDouble(), rir);
+double _e1rm(double w, num r, double rir, [E1rmFormula f = _brzycki]) =>
+    PeriodizationModelUtils.calculateE1RM(w, r.toDouble(), rir, formula: f);
 
 void main() {
+  useFormulaForTests(_brzycki);
+
   setUp(() {
     PeriodizationModelUtils.savedWorkoutsList = <Map<String, dynamic>>[];
     PeriodizationModelUtils.topSetsByExercise.clear();
@@ -140,9 +147,37 @@ void main() {
     });
   });
 
+  // From a separate 60-digit reference that also reproduces the group above.
+  group('H-CENTRE-GOODLIFT — the same sets with the default formula', () {
+    useFormulaForTests(E1rmFormula.goodlift);
+
+    test('40x10@2 -> target 54.584 -> Set 2 is 37.5x12@2', () {
+      expect(_e1rm(40, 10, 2, E1rmFormula.goodlift), closeTo(55.384004, 1e-6));
+      final out = _resolve([_set(0, w: 40, r: 10, rir: 2), _set(1), _set(2)]);
+      expect(out.sets[1].weight.hintValue, 37.5);
+      expect(out.sets[1].reps.hintValue, 12);
+    });
+
+    test('20x20@0 -> target 33.118 -> Set 2 is 20x17@2', () {
+      final out = _resolve([_set(0, w: 20, r: 20, rir: 0), _set(1), _set(2)]);
+      expect(out.sets[1].weight.hintValue, 20.0);
+      expect(out.sets[1].reps.hintValue, 17);
+    });
+
+    test('40x7@2 with an entered Set 2 weight of 20 -> 48 reps @2', () {
+      // 2.49 times the weight needs far more reps on GoodLift. The centre
+      // stops at 45 and its window reaches 50, as before.
+      final out =
+          _resolve([_set(0, w: 40, r: 7, rir: 2), _set(1, w: 20), _set(2)]);
+      expect(out.sets[1].weight.actualValue, 20);
+      expect(out.sets[1].reps.hintValue, 48);
+    });
+  });
+
   group('H-CENTRE-SOURCES — provenance and fallbacks', () {
     test('a reps constraint is the centre', () {
       final c = Wes2SetNSolver.centre(
+          formula: _brzycki,
           constrainedReps: 12,
           targetE1rm: 50,
           absoluteWeight: 40,
@@ -153,6 +188,7 @@ void main() {
 
     test('otherwise the inverse at the anchor weight', () {
       final c = Wes2SetNSolver.centre(
+          formula: _brzycki,
           targetE1rm: 56.8, absoluteWeight: 40, thisRir: 2, fallbackReps: 7);
       expect(c.source, Wes2CentreSource.inverse);
       expect(c.rep, 10);
@@ -163,12 +199,14 @@ void main() {
       // so a NaN target used to look like a legitimate 45-rep centre.
       for (final double bad in <double>[double.nan, double.infinity, 0, -5]) {
         final c = Wes2SetNSolver.centre(
+          formula: _brzycki,
             targetE1rm: bad, absoluteWeight: 40, thisRir: 2, fallbackReps: 9);
         expect(c.source, Wes2CentreSource.fallback, reason: 'target $bad');
         expect(c.rep, 9);
       }
       for (final double? bad in <double?>[null, double.nan, 0, -2]) {
         final c = Wes2SetNSolver.centre(
+          formula: _brzycki,
             targetE1rm: 50, absoluteWeight: bad, thisRir: 2, fallbackReps: 9);
         expect(c.source, Wes2CentreSource.fallback, reason: 'weight $bad');
       }
@@ -176,6 +214,7 @@ void main() {
 
     test('with no usable previous reps the fallback is 8', () {
       final c = Wes2SetNSolver.centre(
+          formula: _brzycki,
           targetE1rm: double.nan, absoluteWeight: 40, thisRir: 2);
       expect(c.rep, 8);
       expect(c.source, Wes2CentreSource.fallback);
@@ -185,6 +224,7 @@ void main() {
       // A target far below what one rep at this weight produces drives the
       // inverse to its lower bound.
       final c = Wes2SetNSolver.centre(
+          formula: _brzycki,
           targetE1rm: 1.0, absoluteWeight: 200, thisRir: 0, fallbackReps: 5);
       expect(c.source, Wes2CentreSource.clamp);
       expect(c.rep, 1);
@@ -193,10 +233,11 @@ void main() {
 
   group('H-CENTRE-BOUNDS — the bounded search keeps its documented limits', () {
     test('the window stays +/-5 around the centre (no global optimum)', () {
-      // target 31 at 15 kg, RIR 2: the inverse centre is 18 (E1RM 31.76),
-      // while 30 reps would give 30.98. The bounded window excludes it, by
-      // design: this is a documented limitation, not a regression.
+      // target 31 at 15 kg, RIR 2: the inverse centre is 18 (E1RM 31.76). The
+      // old curve came back down after 25 total reps, so 30 reps (30.98) was
+      // closer but outside the window. No curve comes back down now.
       final c = Wes2SetNSolver.centre(
+          formula: _brzycki,
           targetE1rm: 31, absoluteWeight: 15, thisRir: 2, fallbackReps: 8);
       expect(c.rep, 18);
       final List<int> reps = Wes2SetNSolver.repCandidates(preferredRep: c.rep);
@@ -204,7 +245,37 @@ void main() {
       expect(reps.last, 23);
       expect(reps, isNot(contains(30)));
       expect((_e1rm(15, 18, 2) - 31).abs(), closeTo(0.7647, 1e-4));
-      expect((_e1rm(15, 30, 2) - 31).abs(), closeTo(0.016, 1e-3));
+    });
+
+    test('no rep outside the window can be closer, whatever the formula', () {
+      for (final E1rmFormula f in E1rmFormula.values) {
+        for (final double rir in const <double>[0, 2]) {
+          for (double target = 16; target < 30; target += 0.37) {
+            final Wes2SetNCentre c = Wes2SetNSolver.centre(
+              formula: f,
+              targetE1rm: target,
+              absoluteWeight: 15,
+              thisRir: rir,
+            );
+            // Past the 45-rep limit the window is cut short by design.
+            if (c.source == Wes2CentreSource.clamp) continue;
+            final List<int> window =
+                Wes2SetNSolver.repCandidates(preferredRep: c.rep);
+            double miss(int r) => (_e1rm(15, r, rir, f) - target).abs();
+            final Iterable<int> all = <int>[for (int r = 1; r <= 100; r++) r]
+                .where((int r) => f.supports(r, rir));
+            final double inside = window
+                .where((int r) => f.supports(r, rir))
+                .map(miss)
+                .reduce((double a, double b) => a < b ? a : b);
+            for (final int r in all) {
+              if (window.contains(r)) continue;
+              expect(miss(r), greaterThanOrEqualTo(inside),
+                  reason: '${f.name} target=$target @ $rir, $r reps');
+            }
+          }
+        }
+      }
     });
 
     test('weight candidates still respect the entered-RIR permission', () {

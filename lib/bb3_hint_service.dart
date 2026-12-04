@@ -1,7 +1,9 @@
+import 'e1rm.dart';
 import 'exercise_type.dart';
 import 'periodization_model_utils.dart';
 import 'progression_engine.dart';
 import 'bb3_planned_exercise_service.dart';
+import 'set_load.dart';
 
 // ─── BB3HintService ──────────────────────────────────────────────────────────
 //
@@ -23,9 +25,10 @@ class BB3SetHint {
   /// artefacts such as 239.995 lb.
   final double? weightKg;
 
-  /// The RIR hint as a NUMBER, or null when no RIR is hinted. [rirDisplay]
-  /// is rounded to one decimal (1.25 → "1.3"); BB3 surfaces and BB3-prescribed
-  /// WES2 sets read this exact value instead.
+  /// The RIR hint as a NUMBER, or null when no RIR is hinted. Zero is a real
+  /// plan, not a missing one, and so is a negative RIR. [rirDisplay] is rounded
+  /// to one decimal (1.25 → "1.3"); BB3 surfaces and BB3-prescribed WES2 sets
+  /// read this exact value instead.
   final double? rirValue;
 
   const BB3SetHint({
@@ -77,6 +80,10 @@ class BB3HintService {
     // Optional BB3 controller overrides for this set.
     // Non-null = the user has typed a value; the hint for that field is
     // suppressed and sibling-field hints recompute around it.
+    //
+    // [userWeight] is the TOTAL load. On a bodyweight exercise the athlete
+    // types only the added load, so the caller converts it first
+    // (PeriodizationModelUtils.toAbsoluteWeight, as of [selectedDate]).
     double? userWeight,
     int? userReps,
     double? userRir,
@@ -90,6 +97,7 @@ class BB3HintService {
     /// given, the engine selects the DUP, By Exposure rep target from it.
     int? exposurePosition,
   }) {
+    final formula = PeriodizationModelUtils.formulaFor(exerciseId, exerciseName, uid: uid);
     final int rirIdx = rirSessionIndex ?? sessionIndex;
     // Settings for this specific exercise
     final exSettings = fullExerciseSettings[exerciseId] as Map<String, dynamic>?;
@@ -160,15 +168,32 @@ class BB3HintService {
     final baseReps = (engineResult['reps'] as num?)?.toDouble() ?? 0.0;
     final baseRir = (engineResult['rir'] as num?)?.toDouble() ?? 1.0;
 
-    if (baseWeight <= 0 || baseReps <= 0) return const BB3SetHint();
+    // getRirFromPlan already gives 1 when nothing is planned, so 0 always
+    // means a planned 0. It is hinted like any other value.
+    final double setRirValue = setRir;
+    final rirDisplay = setRir == setRir.truncate()
+        ? setRir.toInt().toString()
+        : setRir.toStringAsFixed(1);
 
-    final targetE1rm = PeriodizationModelUtils.calculateE1RM(
-      baseWeight,
-      baseReps,
-      baseRir,
-    );
+    final targetE1rm = baseWeight > 0 && baseReps > 0
+        ? PeriodizationModelUtils.calculateE1RM(
+            baseWeight,
+            baseReps,
+            baseRir, formula: formula,
+          )
+        : 0.0;
 
-    if (targetE1rm <= 0) return const BB3SetHint();
+    // No target to solve for: the athlete's formula cannot score this history
+    // or this plan. The plan itself still stands, so its reps and RIR are
+    // hinted; only the solved values are left out.
+    if (targetE1rm <= 0) {
+      final int planned = dupSigRep ?? repTarget;
+      return BB3SetHint(
+        repsDisplay: userReps == null && planned > 0 ? planned.toString() : '',
+        rirDisplay: userRir == null ? rirDisplay : '',
+        rirValue: userRir == null ? setRirValue : null,
+      );
+    }
 
     final isBw = PeriodizationModelUtils.isBodyweightExercise(
         id: exerciseId, name: exerciseName, type: exerciseType);
@@ -188,12 +213,15 @@ class BB3HintService {
     double _snapToGrid(double target) => _localGrid.snap(target);
 
     // ── Shared helper: the snapped weight hint (kg, display-added for BW) ──
-    double wKgHint(int reps, double rir) {
+    // Null when the athlete's formula does not cover these reps. The planned
+    // reps and RIR are still hinted; only the weight cannot be worked out.
+    double? wKgHint(int reps, double rir) {
       final double abs = PeriodizationModelUtils.reverseCalculateWeight(
         targetE1RM: targetE1rm,
         reps: reps,
-        rir: rir,
+        rir: rir, formula: formula,
       );
+      if (abs <= 0) return null;
       if (isBw) {
         // For BW exercises the increment grid is defined for the display-added
         // load (weight above bodyweight), not the absolute load.  Convert to
@@ -232,13 +260,6 @@ class BB3HintService {
                 ? repTarget
                 : (baseRepsRounded > 0 ? baseRepsRounded : 8)));
 
-    final double? setRirValue = setRir > 0 ? setRir : null;
-    final rirDisplay = setRir > 0
-        ? (setRir == setRir.truncate()
-            ? setRir.toInt().toString()
-            : setRir.toStringAsFixed(1))
-        : '';
-
     // ── Override-aware hint recomputation ──────────────────────────────────
     // When the user has typed a value in one field, suppress that field's hint
     // and recompute the sibling fields around the override so they stay aligned
@@ -262,11 +283,11 @@ class BB3HintService {
           targetE1RM: targetE1rm,
           weight: userWeight,
           baseWeight: userWeight,
-          rir: effectiveRir,
-        ).round().clamp(1, 45);
+          rir: effectiveRir, formula: formula,
+        ).round();
         return BB3SetHint(
           weightDisplay: '',
-          repsDisplay: impliedReps.toString(),
+          repsDisplay: impliedReps > 0 ? impliedReps.toString() : '',
           rirDisplay: rirHintStr,
           rirValue: userRir != null ? null : setRirValue,
         );
@@ -274,9 +295,9 @@ class BB3HintService {
 
       if (userReps != null) {
         // Reps override: recompute weight hint to stay at targetE1rm.
-        final double w = wKgHint(userReps, effectiveRir);
+        final double? w = wKgHint(userReps, effectiveRir);
         return BB3SetHint(
-          weightDisplay: _formatWeight(w),
+          weightDisplay: w == null ? '' : _formatWeight(w),
           weightKg: w,
           repsDisplay: '',
           rirDisplay: rirHintStr,
@@ -289,9 +310,9 @@ class BB3HintService {
           (repTarget > 0
               ? repTarget
               : (baseReps > 0 && baseReps <= 45 ? baseReps.round() : 8));
-      final double w = wKgHint(effectiveRepsRirOnly, userRir!);
+      final double? w = wKgHint(effectiveRepsRirOnly, userRir!);
       return BB3SetHint(
-        weightDisplay: _formatWeight(w),
+        weightDisplay: w == null ? '' : _formatWeight(w),
         weightKg: w,
         repsDisplay:
             effectiveRepsRirOnly > 0 ? effectiveRepsRirOnly.toString() : '',
@@ -300,9 +321,9 @@ class BB3HintService {
     }
 
     // ── Baseline hints (no overrides) ──────────────────────────────────────
-    final double w = wKgHint(effectiveReps, setRir);
+    final double? w = wKgHint(effectiveReps, setRir);
     return BB3SetHint(
-      weightDisplay: _formatWeight(w),
+      weightDisplay: w == null ? '' : _formatWeight(w),
       weightKg: w,
       repsDisplay: effectiveReps > 0 ? effectiveReps.toString() : '',
       rirDisplay: rirDisplay,
@@ -310,49 +331,132 @@ class BB3HintService {
     );
   }
 
-  // ── getTopSet ─────────────────────────────────────────────────────────────
-  //
-  // Finds the set with the highest E1RM among completed sets for an exercise
-  // on a given day.  Used for the collapsed view of a completed/in-progress row.
-  //
-  // completedExercisesForDay: the exercises[] list from users/{uid}/workouts/{date}
-  // Returns null when no completed sets are found for that exerciseId.
+  // ── Completed sets ────────────────────────────────────────────────────────
 
-  static Map<String, dynamic>? getTopSet({
+  /// The index of the best completed set in [sets], or null when none can be
+  /// compared. The collapsed BB3 row shows that set.
+  ///
+  /// It follows the same rules as the training history that WES2 and BB3 hints
+  /// use (PeriodizationModelUtils.applyHistorySnapshot), so they all pick the
+  /// same set:
+  ///   * A stored 0 counts on a bodyweight exercise, where it means 0 kg added.
+  ///   * A bodyweight set is compared by its TOTAL load, at the bodyweight
+  ///     recorded on or before [date]. The set itself says whether it stores
+  ///     the added load (WES2) or the total (the old screen).
+  ///   * These are never guessed, and are left out: a WES2 set with no weigh-in
+  ///     on or before that day, and one the athlete's formula cannot score.
+  static int? topSetIndex({
+    required String? uid,
     required String exerciseId,
-    required List<Map<String, dynamic>> completedExercisesForDay,
+    String? exerciseName,
+    String? exerciseType,
+    required DateTime date,
+    required List<Map<dynamic, dynamic>?> sets,
   }) {
-    Map<String, dynamic>? topSet;
-    double topE1rm = -1;
-
-    for (final ex in completedExercisesForDay) {
-      final exId = (ex['exerciseId'] ?? ex['id'] ?? '').toString().trim();
-      if (exId != exerciseId) continue;
-
-      final sets = ex['sets'];
-      if (sets is! List) continue;
-
-      for (final s in sets) {
-        if (s is! Map) continue;
-        final w = (s['weight'] as num?)?.toDouble();
-        final r = (s['reps'] as num?)?.toDouble();
-        if (w == null || r == null || w <= 0 || r <= 0) continue;
-
-        final rir = (s['rir'] as num?)?.toDouble() ?? 0.0;
-        final e1rm = PeriodizationModelUtils.calculateE1RM(w, r, rir);
-        if (e1rm > topE1rm) {
-          topE1rm = e1rm;
-          topSet = {
-            'weight': w,
-            'reps': r.toInt(),
-            'rir': rir,
-            'e1rm': e1rm,
-          };
-        }
+    final E1rmFormula formula =
+        PeriodizationModelUtils.formulaFor(exerciseId, exerciseName, uid: uid);
+    final bool isBw = PeriodizationModelUtils.isBodyweightExercise(
+        id: exerciseId, name: exerciseName, type: exerciseType);
+    final double? bodyweight = isBw && uid != null
+        ? PeriodizationModelUtils.recordedBodyweightKgOnOrBefore(
+            uid: uid, asOf: date)
+        : null;
+    int? top;
+    double topWeight = 0, topReps = 0, topRir = 0;
+    for (int i = 0; i < sets.length; i++) {
+      final Map<dynamic, dynamic>? s = sets[i];
+      if (s == null) continue;
+      final num? stored = s['weight'] is num ? s['weight'] as num : null;
+      final num? r = s['reps'] is num ? s['reps'] as num : null;
+      if (!isRawSetPerformed(weightKg: stored, reps: r, isBodyweight: isBw)) {
+        continue;
+      }
+      final double reps = r!.toDouble();
+      final double rir = s['rir'] is num ? (s['rir'] as num).toDouble() : 0.0;
+      if (!formula.supports(reps, rir)) continue;
+      final double? weight = comparedLoadKg(s, stored!.toDouble(),
+          isBodyweight: isBw, bodyweightKg: bodyweight);
+      if (weight == null) continue;
+      if (top == null ||
+          PeriodizationModelUtils.beatsTopSet(
+            formula: formula,
+            candidateWeight: weight,
+            candidateReps: reps,
+            candidateRir: rir,
+            incumbentWeight: topWeight,
+            incumbentReps: topReps,
+            incumbentRir: topRir,
+          )) {
+        top = i;
+        topWeight = weight;
+        topReps = reps;
+        topRir = rir;
       }
     }
+    return top;
+  }
 
-    return topSet;
+  /// One set's E1RM in kg, from the same load that [topSetIndex] compares. On a
+  /// bodyweight exercise, that is the E1RM of the TOTAL load.
+  ///
+  /// 0 means there is nothing to score. Null means that it needs a bodyweight,
+  /// and none was recorded on or before [date].
+  static double? setE1rmKg({
+    required String? uid,
+    required String exerciseId,
+    String? exerciseName,
+    String? exerciseType,
+    required DateTime date,
+    required Map<dynamic, dynamic> set,
+  }) {
+    final bool isBw = PeriodizationModelUtils.isBodyweightExercise(
+        id: exerciseId, name: exerciseName, type: exerciseType);
+    final num? stored = set['weight'] is num ? set['weight'] as num : null;
+    final num? reps = set['reps'] is num ? set['reps'] as num : null;
+    if (!isRawSetPerformed(weightKg: stored, reps: reps, isBodyweight: isBw)) {
+      return 0;
+    }
+    final double? load = comparedLoadKg(set, stored!.toDouble(),
+        isBodyweight: isBw,
+        bodyweightKg: isBw && uid != null
+            ? PeriodizationModelUtils.recordedBodyweightKgOnOrBefore(
+                uid: uid, asOf: date)
+            : null);
+    if (load == null) return null;
+    return PeriodizationModelUtils.calculateE1RM(load, reps!.toDouble(),
+        set['rir'] is num ? (set['rir'] as num).toDouble() : 0.0,
+        formula: PeriodizationModelUtils.formulaFor(exerciseId, exerciseName,
+            uid: uid));
+  }
+
+  /// The best completed set of an exercise on [date] as it was stored, or null
+  /// when none can be compared. See [topSetIndex].
+  ///
+  /// completedExercisesForDay: the exercises[] list from users/{uid}/workouts/{date}
+  static Map<String, dynamic>? getTopSet({
+    String? uid,
+    required String exerciseId,
+    required DateTime date,
+    required List<Map<String, dynamic>> completedExercisesForDay,
+  }) {
+    final List<Map<dynamic, dynamic>> sets = <Map<dynamic, dynamic>>[];
+    String? name, type;
+    for (final ex in completedExercisesForDay) {
+      final exId = (ex['exerciseId'] ?? ex['id'] ?? '').toString().trim();
+      if (exId != exerciseId || ex['sets'] is! List) continue;
+      name ??= ex['name']?.toString();
+      type ??= ex['type']?.toString();
+      sets.addAll((ex['sets'] as List).whereType<Map<dynamic, dynamic>>());
+    }
+    final int? i = topSetIndex(
+      uid: uid,
+      exerciseId: exerciseId,
+      exerciseName: name,
+      exerciseType: type,
+      date: date,
+      sets: sets,
+    );
+    return i == null ? null : Map<String, dynamic>.from(sets[i]);
   }
 
   // ── isExerciseLocked ──────────────────────────────────────────────────────

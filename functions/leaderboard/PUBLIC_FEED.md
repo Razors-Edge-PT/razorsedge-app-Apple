@@ -44,6 +44,26 @@ for both periods and views returns 200 with JSON/nosniff, matches the app's
 corresponding server ranking and exposes only the fields above. Check the same
 four queries through `https://goodliftapp.com/api/leaderboard`.
 
+## How a board is published
+
+A board's ten snapshots (six for the website, four for the app) and its two age
+counts are read at one moment and written together in one short transaction
+(`publishBoard` in `age_firestore.js`). It writes nothing if a newer read has
+already been published. If the board's formula, medals or silver changed after
+the read, or someone it would show has opted out, it reads everything again. A
+slow publisher can therefore never put back an older ranking, an old formula or
+someone who has left. `leaderboardPublication/{periodKey}` (server only)
+records the last read.
+
+`checkPublished` compares the stored snapshots and counts with the board. The
+cut-over's `--verify` uses it. It cannot see copies held by a running function,
+Cloudflare, a browser or a phone, so check those separately using the times
+below.
+
+When someone opts out of leaderboards or deletes their account, the leftover
+snapshots of the completed months they were in are deleted too. Nothing reads
+those once the month is over.
+
 ## Checks
 
 Use Node 22 for `node --test` in `functions`. Run the affected Firestore emulator

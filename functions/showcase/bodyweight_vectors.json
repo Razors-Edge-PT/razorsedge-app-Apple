@@ -13,12 +13,12 @@
       "expect": {
         "addedKg": 53.5,
         "totalKg": 138.5,
-        "totalE1rm": 146.64705882352942,
-        "addedE1rm": 61.64705882352942
+        "totalE1rm": 146.61726755955144,
+        "addedE1rm": 61.617267559551436
       },
       "e1rmRank": {
         "tier": 2,
-        "value": 61.64705882352942,
+        "value": 61.617267559551436,
         "tie": 53.5
       },
       "heaviestRank": {
@@ -38,12 +38,12 @@
       "expect": {
         "addedKg": 55,
         "totalKg": 140,
-        "totalE1rm": 148.23529411764707,
-        "addedE1rm": 63.23529411764707
+        "totalE1rm": 148.20518020460074,
+        "addedE1rm": 63.20518020460074
       },
       "e1rmRank": {
         "tier": 2,
-        "value": 63.23529411764707,
+        "value": 63.20518020460074,
         "tie": 55
       },
       "heaviestRank": {
@@ -63,12 +63,12 @@
       "expect": {
         "addedKg": 55,
         "totalKg": 135,
-        "totalE1rm": 142.94117647058823,
+        "totalE1rm": 142.91213805443644,
         "addedE1rm": null
       },
       "e1rmRank": {
         "tier": 1,
-        "value": 58.23529411764706,
+        "value": 58.223463651807435,
         "tie": 55
       },
       "heaviestRank": {
@@ -88,12 +88,12 @@
       "expect": {
         "addedKg": 50,
         "totalKg": 140,
-        "totalE1rm": 148.23529411764707,
-        "addedE1rm": 58.23529411764707
+        "totalE1rm": 148.20518020460074,
+        "addedE1rm": 58.20518020460074
       },
       "e1rmRank": {
         "tier": 2,
-        "value": 58.23529411764707,
+        "value": 58.20518020460074,
         "tie": 50
       },
       "heaviestRank": {
@@ -113,12 +113,12 @@
       "expect": {
         "addedKg": null,
         "totalKg": 150,
-        "totalE1rm": 158.8235294117647,
+        "totalE1rm": 158.79126450492936,
         "addedE1rm": null
       },
       "e1rmRank": {
         "tier": 0,
-        "value": 158.8235294117647,
+        "value": 158.79126450492936,
         "tie": 150
       },
       "heaviestRank": {
@@ -138,12 +138,12 @@
       "expect": {
         "addedKg": 0,
         "totalKg": 85,
-        "totalE1rm": 113.33333333333333,
-        "addedE1rm": 28.33333333333333
+        "totalE1rm": 110.97798024208667,
+        "addedE1rm": 25.977980242086673
       },
       "e1rmRank": {
         "tier": 2,
-        "value": 28.33333333333333,
+        "value": 25.977980242086673,
         "tie": 0
       },
       "heaviestRank": {
@@ -163,12 +163,12 @@
       "expect": {
         "addedKg": -5,
         "totalKg": 80,
-        "totalE1rm": 84.70588235294117,
-        "addedE1rm": -0.29411764705882604
+        "totalE1rm": 84.68867440262899,
+        "addedE1rm": -0.3113255973710096
       },
       "e1rmRank": {
         "tier": 2,
-        "value": -0.29411764705882604,
+        "value": -0.3113255973710096,
         "tie": -5
       },
       "heaviestRank": {
@@ -188,12 +188,12 @@
       "expect": {
         "addedKg": 60,
         "totalKg": 145,
-        "totalE1rm": 153.52941176470588,
-        "addedE1rm": 68.52941176470588
+        "totalE1rm": 153.49822235476506,
+        "addedE1rm": 68.49822235476506
       },
       "e1rmRank": {
         "tier": 2,
-        "value": 68.52941176470588,
+        "value": 68.49822235476506,
         "tie": 60
       },
       "heaviestRank": {
@@ -213,12 +213,12 @@
       "expect": {
         "addedKg": 60,
         "totalKg": 145,
-        "totalE1rm": 153.52941176470588,
-        "addedE1rm": 68.52941176470588
+        "totalE1rm": 153.49822235476506,
+        "addedE1rm": 68.49822235476506
       },
       "e1rmRank": {
         "tier": 2,
-        "value": 68.52941176470588,
+        "value": 68.49822235476506,
         "tie": 60
       },
       "heaviestRank": {
@@ -243,7 +243,7 @@
       },
       "e1rmRank": {
         "tier": 1,
-        "value": 95.29411764705883,
+        "value": 95.27475870295761,
         "tie": 90
       },
       "heaviestRank": {
@@ -277,7 +277,7 @@
       }
     },
     {
-      "name": "WES2 high reps (Epley) at 80",
+      "name": "WES2 high reps (GoodLift) at 80",
       "input": {
         "basis": "added",
         "storedKg": 10,
@@ -288,12 +288,12 @@
       "expect": {
         "addedKg": 10,
         "totalKg": 90,
-        "totalE1rm": 179.91,
-        "addedE1rm": 99.91
+        "totalE1rm": 185.03145453596656,
+        "addedE1rm": 105.03145453596656
       },
       "e1rmRank": {
         "tier": 2,
-        "value": 99.91,
+        "value": 105.03145453596656,
         "tie": 10
       },
       "heaviestRank": {
@@ -318,7 +318,7 @@
       },
       "e1rmRank": {
         "tier": 1,
-        "value": 22.5,
+        "value": 22.46179788339145,
         "tie": 20
       },
       "heaviestRank": {
@@ -338,12 +338,12 @@
       "expect": {
         "addedKg": 55,
         "totalKg": 140,
-        "totalE1rm": 148.23529411764707,
-        "addedE1rm": 63.23529411764707
+        "totalE1rm": 148.20518020460074,
+        "addedE1rm": 63.20518020460074
       },
       "e1rmRank": {
         "tier": 2,
-        "value": 63.23529411764707,
+        "value": 63.20518020460074,
         "tie": 55
       },
       "heaviestRank": {
@@ -610,14 +610,14 @@
           "setKey": "s0",
           "weight": 60,
           "reps": 3,
-          "e1rm": 153.52941176470588,
-          "formulaVersion": 1,
+          "e1rm": 153.49822235476506,
+          "formulaVersion": 2,
           "fingerprint": "9aab3264e05a2d979a688fdbc4d827df",
           "loadBasis": "added",
           "addedKg": 60,
           "totalKg": 145,
-          "totalE1rm": 153.52941176470588,
-          "addedE1rm": 68.52941176470588,
+          "totalE1rm": 153.49822235476506,
+          "addedE1rm": 68.49822235476506,
           "bodyweightKg": 85,
           "bodyweightDateKey": "2026-08-09"
         },
@@ -628,14 +628,14 @@
           "setKey": "s0",
           "weight": 60,
           "reps": 3,
-          "e1rm": 153.52941176470588,
-          "formulaVersion": 1,
+          "e1rm": 153.49822235476506,
+          "formulaVersion": 2,
           "fingerprint": "9aab3264e05a2d979a688fdbc4d827df",
           "loadBasis": "added",
           "addedKg": 60,
           "totalKg": 145,
-          "totalE1rm": 153.52941176470588,
-          "addedE1rm": 68.52941176470588,
+          "totalE1rm": 153.49822235476506,
+          "addedE1rm": 68.49822235476506,
           "bodyweightKg": 85,
           "bodyweightDateKey": "2026-08-09"
         }
@@ -695,14 +695,14 @@
           "setKey": "s0",
           "weight": 138.5,
           "reps": 3,
-          "e1rm": 146.64705882352942,
-          "formulaVersion": 1,
+          "e1rm": 146.61726755955144,
+          "formulaVersion": 2,
           "fingerprint": "7e3936f1f024f4ecfe070ba3e425e522",
           "loadBasis": "absolute",
           "addedKg": 53.5,
           "totalKg": 138.5,
-          "totalE1rm": 146.64705882352942,
-          "addedE1rm": 61.64705882352942,
+          "totalE1rm": 146.61726755955144,
+          "addedE1rm": 61.617267559551436,
           "bodyweightKg": 85,
           "bodyweightDateKey": "2026-04-30"
         },
@@ -713,14 +713,14 @@
           "setKey": "s0",
           "weight": 138.5,
           "reps": 3,
-          "e1rm": 146.64705882352942,
-          "formulaVersion": 1,
+          "e1rm": 146.61726755955144,
+          "formulaVersion": 2,
           "fingerprint": "7e3936f1f024f4ecfe070ba3e425e522",
           "loadBasis": "absolute",
           "addedKg": 53.5,
           "totalKg": 138.5,
-          "totalE1rm": 146.64705882352942,
-          "addedE1rm": 61.64705882352942,
+          "totalE1rm": 146.61726755955144,
+          "addedE1rm": 61.617267559551436,
           "bodyweightKg": 85,
           "bodyweightDateKey": "2026-04-30"
         }
@@ -780,14 +780,14 @@
           "setKey": "s0",
           "weight": 52,
           "reps": 3,
-          "e1rm": 139.76470588235296,
-          "formulaVersion": 1,
+          "e1rm": 139.73631276433784,
+          "formulaVersion": 2,
           "fingerprint": "88fe53257aac901de0626b12a5443db5",
           "loadBasis": "added",
           "addedKg": 52,
           "totalKg": 132,
-          "totalE1rm": 139.76470588235296,
-          "addedE1rm": 59.764705882352956,
+          "totalE1rm": 139.73631276433784,
+          "addedE1rm": 59.73631276433784,
           "bodyweightKg": 80,
           "bodyweightDateKey": "2026-08-01"
         },
@@ -798,14 +798,14 @@
           "setKey": "s0",
           "weight": 52,
           "reps": 3,
-          "e1rm": 139.76470588235296,
-          "formulaVersion": 1,
+          "e1rm": 139.73631276433784,
+          "formulaVersion": 2,
           "fingerprint": "88fe53257aac901de0626b12a5443db5",
           "loadBasis": "added",
           "addedKg": 52,
           "totalKg": 132,
-          "totalE1rm": 139.76470588235296,
-          "addedE1rm": 59.764705882352956,
+          "totalE1rm": 139.73631276433784,
+          "addedE1rm": 59.73631276433784,
           "bodyweightKg": 80,
           "bodyweightDateKey": "2026-08-01"
         }
@@ -875,14 +875,14 @@
           "setKey": "s2",
           "weight": 40,
           "reps": 8,
-          "e1rm": 155.17241379310346,
-          "formulaVersion": 1,
+          "e1rm": 153.68852459016395,
+          "formulaVersion": 2,
           "fingerprint": "78874538e2bf8f29bafac946253dcbf5",
           "loadBasis": "added",
           "addedKg": 40,
           "totalKg": 125,
-          "totalE1rm": 155.17241379310346,
-          "addedE1rm": 70.17241379310346,
+          "totalE1rm": 153.68852459016395,
+          "addedE1rm": 68.68852459016395,
           "bodyweightKg": 85,
           "bodyweightDateKey": "2026-08-09"
         },
@@ -893,14 +893,14 @@
           "setKey": "s0",
           "weight": 145,
           "reps": 2,
-          "e1rm": 149.14285714285714,
-          "formulaVersion": 1,
+          "e1rm": 149.1391630641873,
+          "formulaVersion": 2,
           "fingerprint": "c25679c86fc1c62798b62034d1fcfbb7",
           "loadBasis": "absolute",
           "addedKg": 60,
           "totalKg": 145,
-          "totalE1rm": 149.14285714285714,
-          "addedE1rm": 64.14285714285714,
+          "totalE1rm": 149.1391630641873,
+          "addedE1rm": 64.1391630641873,
           "bodyweightKg": 85,
           "bodyweightDateKey": "2026-04-30"
         }
@@ -970,14 +970,14 @@
           "setKey": "s0",
           "weight": 138.5,
           "reps": 3,
-          "e1rm": 146.64705882352942,
-          "formulaVersion": 1,
+          "e1rm": 146.61726755955144,
+          "formulaVersion": 2,
           "fingerprint": "7e3936f1f024f4ecfe070ba3e425e522",
           "loadBasis": "absolute",
           "addedKg": 53.5,
           "totalKg": 138.5,
-          "totalE1rm": 146.64705882352942,
-          "addedE1rm": 61.64705882352942,
+          "totalE1rm": 146.61726755955144,
+          "addedE1rm": 61.617267559551436,
           "bodyweightKg": 85,
           "bodyweightDateKey": "2026-04-30"
         },
@@ -988,8 +988,8 @@
           "setKey": "s0",
           "weight": 90,
           "reps": 3,
-          "e1rm": 95.29411764705883,
-          "formulaVersion": 1,
+          "e1rm": 95.27475870295761,
+          "formulaVersion": 2,
           "fingerprint": "d809d8359f5c8df1abf9797f8e3de510",
           "loadBasis": "added",
           "addedKg": 90
@@ -1049,7 +1049,7 @@
           "weight": 25,
           "reps": 1,
           "e1rm": 25,
-          "formulaVersion": 1,
+          "formulaVersion": 2,
           "fingerprint": "f3baad9098f873ecb9e583b3287e0aef",
           "loadBasis": "added",
           "addedKg": 25
@@ -1062,7 +1062,7 @@
           "weight": 25,
           "reps": 1,
           "e1rm": 25,
-          "formulaVersion": 1,
+          "formulaVersion": 2,
           "fingerprint": "f3baad9098f873ecb9e583b3287e0aef",
           "loadBasis": "added",
           "addedKg": 25
@@ -1123,14 +1123,14 @@
           "setKey": "s0",
           "weight": 55,
           "reps": 3,
-          "e1rm": 148.23529411764707,
-          "formulaVersion": 1,
+          "e1rm": 148.20518020460074,
+          "formulaVersion": 2,
           "fingerprint": "633231af8ab39899e4a8901bb28e1519",
           "loadBasis": "added",
           "addedKg": 55,
           "totalKg": 140,
-          "totalE1rm": 148.23529411764707,
-          "addedE1rm": 63.23529411764707,
+          "totalE1rm": 148.20518020460074,
+          "addedE1rm": 63.20518020460074,
           "bodyweightKg": 85,
           "bodyweightDateKey": "2026-08-09"
         },
@@ -1141,14 +1141,14 @@
           "setKey": "s0",
           "weight": 55,
           "reps": 3,
-          "e1rm": 148.23529411764707,
-          "formulaVersion": 1,
+          "e1rm": 148.20518020460074,
+          "formulaVersion": 2,
           "fingerprint": "633231af8ab39899e4a8901bb28e1519",
           "loadBasis": "added",
           "addedKg": 55,
           "totalKg": 140,
-          "totalE1rm": 148.23529411764707,
-          "addedE1rm": 63.23529411764707,
+          "totalE1rm": 148.20518020460074,
+          "addedE1rm": 63.20518020460074,
           "bodyweightKg": 85,
           "bodyweightDateKey": "2026-08-09"
         }

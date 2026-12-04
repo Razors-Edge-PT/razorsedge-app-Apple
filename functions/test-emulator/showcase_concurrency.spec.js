@@ -28,13 +28,15 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
 
+const { activateScoring } = require('./helpers/activation');
+
 const BENCH = 'AmfUWbF1DH3I7qPAdh5k';
 const SQUAT = 'heeBViVINHO6tUScSd6y';
 const DEADLIFT = 'MsGl7e9yanDeEnYX0e4X';
 
 let store;
 
-test.before(() => {
+test.before(async () => {
   assert.ok(
     process.env.FIRESTORE_EMULATOR_HOST,
     'FIRESTORE_EMULATOR_HOST must be set — run through `npm run test:emulator`',
@@ -46,7 +48,20 @@ test.before(() => {
   // but requiring it earlier would still be fine — this only keeps the order
   // obvious to a reader.
   store = require('../showcase/firestore_store');
+  await activateScoring();
 });
+
+/**
+ * What the app does, then the trigger it fires: the workout is saved (or
+ * deleted) first, and the transaction derives from the saved workout, never
+ * from a delivered copy (CR04.a).
+ */
+async function saveAndApply(uid, dateKey, data) {
+  const ref = admin.firestore().doc(`users/${uid}/workouts/${dateKey}`);
+  if (data) await ref.set(data);
+  else await ref.delete();
+  return store.applyWorkoutDayTransactionally(uid, dateKey, data);
+}
 
 function workout(exerciseId, sets) {
   return { exercises: [{ exerciseId, name: 'x', sets }] };
@@ -81,10 +96,10 @@ test('separate trigger instances appending different days and lifts both survive
     // Started together, with no ordering between them: exactly the shape of
     // two Cloud Functions instances woken by two workout writes.
     const [a, b] = await Promise.all([
-      store.applyWorkoutDayTransactionally(
+      saveAndApply(
         uid, '2026-01-05', workout(SQUAT, [{ weight: 200, reps: 3 }]),
       ),
-      store.applyWorkoutDayTransactionally(
+      saveAndApply(
         uid, '2026-01-06', workout(BENCH, [{ weight: 140, reps: 2 }]),
       ),
     ]);
@@ -112,13 +127,13 @@ test('three simultaneous lifts on three days all survive', async () => {
   const uid = freshUid();
   try {
     await Promise.all([
-      store.applyWorkoutDayTransactionally(
+      saveAndApply(
         uid, '2026-02-01', workout(SQUAT, [{ weight: 210, reps: 1 }]),
       ),
-      store.applyWorkoutDayTransactionally(
+      saveAndApply(
         uid, '2026-02-02', workout(BENCH, [{ weight: 150, reps: 1 }]),
       ),
-      store.applyWorkoutDayTransactionally(
+      saveAndApply(
         uid, '2026-02-03', workout(DEADLIFT, [{ weight: 260, reps: 1 }]),
       ),
     ]);
@@ -141,10 +156,10 @@ test('two simultaneous days of the SAME lift keep the better result', async () =
   const uid = freshUid();
   try {
     await Promise.all([
-      store.applyWorkoutDayTransactionally(
+      saveAndApply(
         uid, '2026-03-01', workout(BENCH, [{ weight: 120, reps: 5 }]),
       ),
-      store.applyWorkoutDayTransactionally(
+      saveAndApply(
         uid, '2026-03-02', workout(BENCH, [{ weight: 145, reps: 1 }]),
       ),
     ]);
@@ -166,17 +181,17 @@ test('duplicate retries of the same day converge on one identical result', async
   const uid = freshUid();
   try {
     const day = workout(BENCH, [{ weight: 130, reps: 3 }]);
-    await store.applyWorkoutDayTransactionally(uid, '2026-04-01', day);
+    await saveAndApply(uid, '2026-04-01', day);
     const first = await readSnapshot(uid);
 
     // At-least-once delivery: the same event arrives four more times, two of
     // them simultaneously.
-    await store.applyWorkoutDayTransactionally(uid, '2026-04-01', day);
+    await saveAndApply(uid, '2026-04-01', day);
     const [r1, r2] = await Promise.all([
-      store.applyWorkoutDayTransactionally(uid, '2026-04-01', day),
-      store.applyWorkoutDayTransactionally(uid, '2026-04-01', day),
+      saveAndApply(uid, '2026-04-01', day),
+      saveAndApply(uid, '2026-04-01', day),
     ]);
-    await store.applyWorkoutDayTransactionally(uid, '2026-04-01', day);
+    await saveAndApply(uid, '2026-04-01', day);
 
     // A duplicate must be recognised as a no-op, not re-folded.
     assert.equal(r1.changed, false);
@@ -194,13 +209,13 @@ test('a retry racing a NEW day loses neither', async () => {
   const uid = freshUid();
   try {
     const benchDay = workout(BENCH, [{ weight: 125, reps: 4 }]);
-    await store.applyWorkoutDayTransactionally(uid, '2026-05-01', benchDay);
+    await saveAndApply(uid, '2026-05-01', benchDay);
 
     // The original delivery is retried at the same moment a genuinely new day
     // lands. The retry must not roll the new day back out of the snapshot.
     await Promise.all([
-      store.applyWorkoutDayTransactionally(uid, '2026-05-01', benchDay),
-      store.applyWorkoutDayTransactionally(
+      saveAndApply(uid, '2026-05-01', benchDay),
+      saveAndApply(
         uid, '2026-05-02', workout(SQUAT, [{ weight: 190, reps: 5 }]),
       ),
     ]);
@@ -223,16 +238,16 @@ test('an edit rebuilds the slot from the edited day, not the stored one', async 
   // the athlete has just corrected away.
   const uid = freshUid();
   try {
-    await store.applyWorkoutDayTransactionally(
+    await saveAndApply(
       uid, '2026-06-01', workout(BENCH, [{ weight: 100, reps: 5 }]),
     );
-    await store.applyWorkoutDayTransactionally(
+    await saveAndApply(
       uid, '2026-06-02', workout(BENCH, [{ weight: 180, reps: 1 }]),
     );
     assert.equal((await readSnapshot(uid)).lifts.bench.heaviest.weight, 180);
 
     // 180 was a typo; it was really 118.
-    const edit = await store.applyWorkoutDayTransactionally(
+    const edit = await saveAndApply(
       uid, '2026-06-02', workout(BENCH, [{ weight: 118, reps: 1 }]),
     );
     assert.equal(edit.path, 'rebuild');
@@ -248,14 +263,14 @@ test('an edit rebuilds the slot from the edited day, not the stored one', async 
 test('deleting a day removes its contribution from the snapshot', async () => {
   const uid = freshUid();
   try {
-    await store.applyWorkoutDayTransactionally(
+    await saveAndApply(
       uid, '2026-07-01', workout(BENCH, [{ weight: 100, reps: 5 }]),
     );
-    await store.applyWorkoutDayTransactionally(
+    await saveAndApply(
       uid, '2026-07-02', workout(BENCH, [{ weight: 160, reps: 1 }]),
     );
     // null workoutData is what the trigger passes for a deleted document.
-    await store.applyWorkoutDayTransactionally(uid, '2026-07-02', null);
+    await saveAndApply(uid, '2026-07-02', null);
 
     assert.deepEqual(await readDayIds(uid), ['bench__2026-07-01']);
     const snap = await readSnapshot(uid);
@@ -271,15 +286,15 @@ test('removing the last day for a lift takes the achievement DOWN', async () => 
   // public profile after the workout it came from was deleted.
   const uid = freshUid();
   try {
-    await store.applyWorkoutDayTransactionally(
+    await saveAndApply(
       uid, '2026-09-01', workout(BENCH, [{ weight: 100, reps: 5 }]),
     );
-    await store.applyWorkoutDayTransactionally(
+    await saveAndApply(
       uid, '2026-09-02', workout(SQUAT, [{ weight: 180, reps: 5 }]),
     );
     assert.ok((await readSnapshot(uid)).lifts.bench, 'bench was published');
 
-    await store.applyWorkoutDayTransactionally(uid, '2026-09-01', null);
+    await saveAndApply(uid, '2026-09-01', null);
 
     const snap = await readSnapshot(uid);
     assert.equal(snap.lifts.bench, undefined, 'bench is gone from the snapshot');
@@ -302,10 +317,10 @@ test('publishing the snapshot leaves the rest of users_public alone', async () =
     });
 
     await Promise.all([
-      store.applyWorkoutDayTransactionally(
+      saveAndApply(
         uid, '2026-08-01', workout(BENCH, [{ weight: 100, reps: 5 }]),
       ),
-      store.applyWorkoutDayTransactionally(
+      saveAndApply(
         uid, '2026-08-02', workout(SQUAT, [{ weight: 180, reps: 5 }]),
       ),
     ]);

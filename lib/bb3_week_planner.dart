@@ -1,3 +1,4 @@
+import 'exercise_formula_preferences.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
@@ -87,9 +88,17 @@ class _BB3WeekPlannerState extends State<BB3WeekPlanner> {
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
 
+  void _formulaChanged() {
+    if (mounted) {
+      setState(() => _dupSigRepCache.clear());
+      _refreshDupSigRepCacheOnly(_weekStart);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    ExerciseFormulaPreferences.shared.addListener(_formulaChanged);
     _weekStart = _mondayOf(DateTime.now());
     _pageController = PageController(initialPage: _weekToPage(_weekStart));
     _boot();
@@ -97,6 +106,7 @@ class _BB3WeekPlannerState extends State<BB3WeekPlanner> {
 
   @override
   void dispose() {
+    ExerciseFormulaPreferences.shared.removeListener(_formulaChanged);
     _pageController.dispose();
     super.dispose();
   }

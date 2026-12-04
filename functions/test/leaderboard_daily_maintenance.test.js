@@ -130,6 +130,27 @@ test('no circular import: the age module does not load the raw daily module', ()
   assert.ok(!/require\(['"]\.\/firestore_store['"]\)/.test(src));
 });
 
+test('the hourly publisher is connected to the unfinished withdrawals, once deployed', async () => {
+  assert.strictEqual(typeof ageFs.hourly.finishWithdrawals, 'function');
+  const { finishPendingWithdrawals } = lbFs;
+  const calls = [];
+  lbFs.finishPendingWithdrawals = async (...args) => { calls.push(args); };
+  try {
+    await ageFs.hourly.finishWithdrawals();
+  } finally {
+    lbFs.finishPendingWithdrawals = finishPendingWithdrawals;
+  }
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0][0], 5, 'bounded, because the job has only 15 seconds');
+  // Every deployed function loads index.js, so it must load both modules.
+  const index = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
+  for (const name of ['firestore_store', 'age_firestore']) {
+    const loaded = index.split('\n').filter((line) =>
+      line.startsWith('const ') && line.includes(`= require('./leaderboard/${name}');`));
+    assert.strictEqual(loaded.length, 1, `${name}, at the top level`);
+  }
+});
+
 // ── Age maintenance through the combined run: rollover, birthdays, leap days ─
 
 /** An in-memory age board world driven by the real age rules. */

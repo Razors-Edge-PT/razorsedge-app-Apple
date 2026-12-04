@@ -7,6 +7,8 @@
 //      stamps the period document; its entries are kept as the historical
 //      snapshot. The visible month never depends on this having run: clients
 //      select the period by its key, so a late scheduler changes nothing.
+//      Then it opens the current and next month if they are approved, empty
+//      and not open yet (board_formula.js). Scoring never waits for this.
 //   2. enqueues athletes whose visible entries (current month, all time) were
 //      written under another formula version — bounded by staleScanLimit.
 //   3. nudges stalled profile rebuild jobs and re-queues failed ones (bounded)
@@ -65,9 +67,18 @@ async function runReconciliation(deps, limits) {
 
   const current = deps.currentPeriodKey();
   for (const p of await deps.listOpenPeriods()) {
-    if (isMonthPeriod(p) && p < current) {
+    const closed = deps.isClosed ? deps.isClosed(p) : p < current;
+    if (isMonthPeriod(p) && closed) {
       await deps.closePeriod(p);
       counts.periodsClosed += 1;
+    }
+  }
+
+  if (typeof deps.openLiveBoards === 'function') {
+    try {
+      counts.boardsOpened = await deps.openLiveBoards();
+    } catch (err) {
+      failures.push({ step: 'open-boards', error: String(err && err.message) });
     }
   }
 
@@ -144,8 +155,9 @@ async function runReconciliation(deps, limits) {
         if (failures.length < 20) failures.push({ periodKey: item.periodKey, error: String(err && err.message) });
       }
     }
-    for (const p of [current, deps.allTimePeriodKey || 'all_time']) {
-      if (done.has(p)) continue;
+    const settling = deps.settlingMonth ? deps.settlingMonth() : null;
+    for (const p of [settling, current, deps.allTimePeriodKey || 'all_time']) {
+      if (!p || done.has(p)) continue;
       try {
         await refresh(p);
       } catch (err) {

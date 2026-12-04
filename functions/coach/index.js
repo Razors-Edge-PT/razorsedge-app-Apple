@@ -23,6 +23,7 @@ const adh = require('./adherence');
 const bwx = require('./bodyweight');
 const { COMPOSITION_VERSION, buildDraftText } = require('./draft');
 const enrollment = require('./enrollment');
+const provenance = require('./provenance');
 const authz = require('./authz');
 const {
   dayDocId, applyWorkoutDay, bulkRebuild,
@@ -38,6 +39,12 @@ const {
 
 try { admin.initializeApp(); } catch (_) {}
 const db = admin.firestore();
+const { reportReads } = require('./report_reads');
+const liveReads = {
+  get: (target) => target.get(),
+  getAll: (...refs) => db.getAll(...refs),
+  collection: (name) => db.collection(name),
+};
 
 // v2: bounded exerciseDays storage shape
 // v3: dominance-aware lifetime rep-target PBs (a higher-rep set establishes
@@ -82,6 +89,8 @@ const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 // ── Small helpers ───────────────────────────────────────────────────────────
 
 const analyticsRef = (uid) => db.collection('coachAnalytics').doc(uid);
+/** What had been recorded when the E1RM formula last changed (provenance.js). */
+const e1rmBaselineRef = (uid) => analyticsRef(uid).collection('baselines').doc('e1rm');
 const coachRef = (coachUid) => db.collection('coachCheckIns').doc(coachUid);
 const athleteSettingsRef = (coachUid, athleteUid) =>
   coachRef(coachUid).collection('athletes').doc(athleteUid);
@@ -104,8 +113,8 @@ async function coachTimezone(coachUid) {
 }
 
 /** Resolve gender/first-name from users/{uid} (never inferred from a name). */
-async function resolveAthleteIdentity(athleteUid) {
-  const snap = await db.collection('users').doc(athleteUid).get();
+async function resolveAthleteIdentity(athleteUid, reader = liveReads) {
+  const snap = await reader.get(db.collection('users').doc(athleteUid));
   const data = snap.exists ? snap.data() : {};
   let gender = null;
   const sex = typeof data.sex === 'string' ? data.sex.toUpperCase() : null;
@@ -133,14 +142,13 @@ function firstNonEmpty(values) {
  *  deterministically to the latest timestamp (matches BodyWeightTracker).
  *  Weigh-ins are stamped at device-local noon; the coach timezone recovers
  *  the intended calendar day. */
-async function loadWeightEntries(athleteUid, sinceKey, tz) {
+async function loadWeightEntries(athleteUid, sinceKey, tz, reader = liveReads) {
   const [y, m, d] = sinceKey.split('-').map(Number);
   const cutoff = admin.firestore.Timestamp.fromDate(new Date(Date.UTC(y, m - 1, d - 1)));
-  const snap = await db.collection('users').doc(athleteUid)
+  const snap = await reader.get(db.collection('users').doc(athleteUid)
     .collection('weights')
     .where('timestamp', '>=', cutoff)
-    .orderBy('timestamp', 'asc')
-    .get();
+    .orderBy('timestamp', 'asc'));
   const entries = [];
   for (const doc of snap.docs) {
     const w = doc.data();
@@ -167,12 +175,11 @@ async function loadWeightEntries(athleteUid, sinceKey, tz) {
  * displayed detail both come from this one result. Read failures THROW — a
  * load error is never reported as "no weigh-ins".
  */
-async function latestWeighIn(athleteUid, tz) {
-  const snap = await db.collection('users').doc(athleteUid)
+async function latestWeighIn(athleteUid, tz, reader = liveReads) {
+  const snap = await reader.get(db.collection('users').doc(athleteUid)
     .collection('weights')
     .orderBy('timestamp', 'desc')
-    .limit(bwx.LATEST_WEIGH_IN_SCAN)
-    .get();
+    .limit(bwx.LATEST_WEIGH_IN_SCAN));
   return bwx.pickLatestWeighIn(snap.docs.map(weightEntryOfDoc), safeTz(tz));
 }
 
@@ -261,42 +268,119 @@ function txStore(tx, base) {
  * rule (showcase/bodyweight.js pickBodyweightAsOf) — as a Map. One read of the
  * athlete's weigh-ins before the latest cutoff. Read-only.
  */
-async function recordedBodyweights(athleteUid, dateKeys) {
+async function recordedBodyweights(athleteUid, dateKeys, source) {
   const out = new Map();
   if (dateKeys.length === 0) return out;
   const latest = dateKeys.reduce((a, b) => (a > b ? a : b));
-  const snap = await db.collection('users').doc(athleteUid).collection('weights')
-    .where('timestamp', '<', admin.firestore.Timestamp.fromMillis(bodyweightCutoffMillis(latest)))
-    .get();
+  const query = db.collection('users').doc(athleteUid).collection('weights')
+    .where('timestamp', '<', admin.firestore.Timestamp.fromMillis(bodyweightCutoffMillis(latest)));
+  const snap = await query.get();
+  // Every weigh-in this answer depends on, for the commit checks (CR04.a).
+  if (source) {
+    source.weights = { query, digest: revisionsOf(snap) };
+    if (workoutHooks.afterWeights) await workoutHooks.afterWeights(athleteUid, source);
+  }
   const entries = snap.docs.map(weightEntryOfDoc);
   for (const d of dateKeys) out.set(d, pickBodyweightAsOf(entries, d));
   return out;
 }
 
+// ── The sources a write was worked out from (CR04.a/coach-workout) ──────────
+//
+// Analytics ownership (allowed) orders two RELEASES. It does not order two
+// writers of the same release: A reads a workout, B reads and commits a newer
+// version, then A commits last. So every write also proves, in its own
+// transaction, that what it was worked out from is still what is stored:
+//   * the workout: the same update time, or still absent once deleted;
+//   * on a day scored at a bodyweight: the same weigh-ins, by the exact query
+//     it read (every weigh-in before the cutoff, not a bounded sample).
+// Otherwise it throws StaleSource, writes nothing, and applyOrDefer works it
+// out again from a fresh read. The later change has its own trigger too.
+
+/** Test hooks only: never set in production. */
+const workoutHooks = { afterRead: null, afterWeights: null };
+
+/** Thrown when a workout or its weigh-ins changed since they were read. */
+class StaleSource extends Error {
+  constructor() {
+    super('the workout or its weigh-ins changed while it was being applied');
+    this.staleSource = true;
+  }
+}
+
+/** "id@seconds.nanos" of every document [snap] holds, in order (pure). */
+function revisionsOf(snap) {
+  return snap.docs.map((d) => `${d.id}@${d.updateTime.seconds}.${d.updateTime.nanoseconds}`).join('|');
+}
+
+/** The workout of [dateKey] as stored now, with its revision. */
+async function readSource(uid, dateKey) {
+  const ref = db.collection('users').doc(uid).collection('workouts').doc(dateKey);
+  const snap = await ref.get();
+  return { ref, data: snap.exists ? snap.data() : null, updateTime: snap.exists ? snap.updateTime : null, weights: null };
+}
+
+/** Throws StaleSource unless [source] is still what is stored (read through [tx]). */
+async function assertSourceCurrent(tx, source) {
+  if (!source) return;
+  const snap = await tx.get(source.ref);
+  const same = snap.exists
+    ? !!source.updateTime && snap.updateTime.isEqual(source.updateTime)
+    : !source.updateTime;
+  if (!same) throw new StaleSource();
+  if (source.weights && revisionsOf(await tx.get(source.weights.query)) !== source.weights.digest) {
+    throw new StaleSource();
+  }
+}
+
+/** Thrown when a write is no longer allowed. Nothing in that write happened. */
+class NotAllowed extends Error {}
+
+/** Throws unless [allowed] accepts the analytics state, read through [tx]. */
+async function assertAllowed(tx, athleteUid, allowed) {
+  const snap = await tx.get(analyticsRef(athleteUid));
+  if (!allowed(snap.exists ? snap.data() : null)) throw new NotAllowed('analytics state has moved on');
+}
+
 /**
- * Buffered-write store over coachAnalytics/{athleteUid}. Writes queue into a
- * batch (flushed at 400 ops and before every read). withExerciseLock runs
+ * Applies [ops] (each called with the transaction) only while [allowed]
+ * accepts the analytics state, all in one transaction.
+ */
+async function commitAllowed(athleteUid, allowed, ops, source) {
+  await db.runTransaction(async (tx) => {
+    await assertAllowed(tx, athleteUid, allowed);
+    await assertSourceCurrent(tx, source);
+    for (const op of ops) op(tx);
+  });
+}
+
+/**
+ * Buffered-write store over coachAnalytics/{athleteUid}. Writes are queued
+ * (and flushed at 400 ops and before every read). withExerciseLock runs
  * its body inside a Firestore transaction, serialising concurrent
  * reconciliation per exercise (concurrent triggers retry and converge).
+ *
+ * EVERY write checks the analytics state with [allowed] in its own
+ * transaction, and throws NotAllowed if it no longer applies. Checking once at
+ * the start is not enough. A rebuild that another run has replaced, or a
+ * trigger that checked just before a rebuild began, could still overwrite the
+ * new run's analytics.
  */
-function firestoreStore(athleteUid) {
+function firestoreStore(athleteUid, allowed = () => true, source = null) {
   const base = analyticsRef(athleteUid);
   const typeResolver = makeExerciseTypeResolver(db, athleteUid);
-  let batch = db.batch();
-  let ops = 0;
+  let pending = [];
 
   async function flush() {
-    if (ops > 0) {
-      const b = batch;
-      batch = db.batch();
-      ops = 0;
-      await b.commit();
+    if (pending.length > 0) {
+      const ops = pending;
+      pending = [];
+      await commitAllowed(athleteUid, allowed, ops, source);
     }
   }
   async function queue(fn) {
-    fn(batch);
-    ops += 1;
-    if (ops >= 400) await flush();
+    pending.push(fn);
+    if (pending.length >= 400) await flush();
   }
 
   return {
@@ -354,9 +438,14 @@ function firestoreStore(athleteUid) {
     },
     async withExerciseLock(exerciseId, fn) {
       await flush(); // buffered writes must land before the txn reads
-      await db.runTransaction(async (tx) => fn(txStore(tx, base)));
+      await db.runTransaction(async (tx) => {
+        await assertAllowed(tx, athleteUid, allowed);
+        // The workout and weigh-ins this was worked out from (CR04.a).
+        await assertSourceCurrent(tx, source);
+        await fn(txStore(tx, base));
+      });
     },
-    getBodyweightAsOfMany: (dateKeys) => recordedBodyweights(athleteUid, dateKeys),
+    getBodyweightAsOfMany: (dateKeys) => recordedBodyweights(athleteUid, dateKeys, source),
     // THE bounded exercise-type boundary. The resolver caches per exercise id
     // for this store's lifetime, so a whole-history bulk rebuild reads each
     // exercise document at most once, and a row that carries its own `type`
@@ -369,10 +458,55 @@ function firestoreStore(athleteUid) {
 // ── Incremental analytics trigger ───────────────────────────────────────────
 
 /**
+ * Incremental updates are allowed only while no rebuild is running, and never
+ * on analytics that newer code owns (CR04.c).
+ */
+const mayApply = (state) => enrollment.workoutTriggerDecision(state, VERSIONS) === 'apply';
+
+/** Thrown when newer code owns an athlete's analytics. The event is retried. */
+class OwnedByNewerRelease extends Error {
+  constructor(athleteUid) {
+    super(`coach analytics for ${athleteUid} belong to a newer release`);
+    this.ownedByNewer = true;
+  }
+}
+
+/**
+ * Runs [work] while incremental updates are allowed, or leaves [dateKeys] for
+ * the rebuild that is running. The decision is a transaction on the analytics
+ * state, so it serialises against that rebuild's claim and completion. If a
+ * rebuild starts part-way through [work], its remaining writes are refused and
+ * the decision is made again.
+ */
+async function applyOrDefer(uid, dateKeys, work) {
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    const decision = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(analyticsRef(uid));
+      const dec = enrollment.workoutTriggerDecision(snap.exists ? snap.data() : null, VERSIONS);
+      if (dec === 'defer') {
+        tx.update(analyticsRef(uid), {
+          dirtyDates: admin.firestore.FieldValue.arrayUnion(...dateKeys),
+        });
+      }
+      return dec;
+    });
+    // Fail, so the event is retried until the newer release handles it.
+    if (decision === 'newer') throw new OwnedByNewerRelease(uid);
+    if (decision !== 'apply') return decision;
+    try {
+      await work();
+      return decision;
+    } catch (err) {
+      // Decided again, and worked out again from a fresh read.
+      if (!(err instanceof NotAllowed) && !(err instanceof StaleSource)) throw err;
+    }
+  }
+  throw new Error('analytics rebuilds kept starting, or the workout kept changing');
+}
+
+/**
  * Trigger: keeps coach analytics in sync with workout writes (create, edit,
- * delete). The decision (skip / defer-to-bootstrap / apply) is taken inside
- * a transaction on the analytics state doc, so it serialises against the
- * bootstrap's claim and completion transactions.
+ * delete): skip, defer to the running bootstrap, or apply (applyOrDefer).
  * Runs alongside (never replaces) the existing repointsMonthlyAggregator.
  */
 const coachAnalyticsOnWorkoutWrite = onDocumentWritten(
@@ -386,23 +520,17 @@ const coachAnalyticsOnWorkoutWrite = onDocumentWritten(
     if (!DATE_KEY_RE.test(workoutId)) return; // only date-keyed workout docs
 
     try {
-      const decision = await db.runTransaction(async (tx) => {
-        const snap = await tx.get(analyticsRef(uid));
-        const state = snap.exists ? snap.data() : null;
-        const dec = enrollment.workoutTriggerDecision(state);
-        if (dec === 'defer') {
-          tx.update(analyticsRef(uid), {
-            dirtyDates: admin.firestore.FieldValue.arrayUnion(workoutId),
-          });
-        }
-        return dec;
+      await applyOrDefer(uid, [workoutId], async () => {
+        // The workout as it is stored now, never the event's copy: a late or
+        // repeated delivery must not put back older or deleted training
+        // (the same rule as the profile showcase, CR04.a). Every write checks
+        // that it is still what is stored.
+        const source = await readSource(uid, workoutId);
+        if (workoutHooks.afterRead) await workoutHooks.afterRead(uid, workoutId, source);
+        const store = firestoreStore(uid, mayApply, source);
+        await applyWorkoutDay(store, workoutId, source.data);
+        await store.flush();
       });
-      if (decision !== 'apply') return;
-
-      const store = firestoreStore(uid);
-      const afterData = event.data.after.exists ? event.data.after.data() : null;
-      await applyWorkoutDay(store, workoutId, afterData);
-      await store.flush();
     } catch (err) {
       logger.error('coachAnalyticsOnWorkoutWrite failed', { uid, workoutId, error: err });
       throw err;
@@ -427,7 +555,9 @@ const coachAnalyticsOnWeightWrite = onDocumentWritten(
     const uid = event.params.uid;
     try {
       const pre = await analyticsRef(uid).get();
-      if (enrollment.workoutTriggerDecision(pre.exists ? pre.data() : null) === 'skip') return;
+      const gate = enrollment.workoutTriggerDecision(pre.exists ? pre.data() : null, VERSIONS);
+      if (gate === 'skip') return;
+      if (gate === 'newer') throw new OwnedByNewerRelease(uid);
 
       const since = weighInSinceDateKey(event);
       let q = db.collection('users').doc(uid).collection('workouts')
@@ -449,23 +579,16 @@ const coachAnalyticsOnWeightWrite = onDocumentWritten(
       }
       if (days.length === 0) return;
 
-      const decision = await db.runTransaction(async (tx) => {
-        const s = await tx.get(analyticsRef(uid));
-        const dec = enrollment.workoutTriggerDecision(s.exists ? s.data() : null);
-        if (dec === 'defer') {
-          tx.update(analyticsRef(uid), {
-            dirtyDates: admin.firestore.FieldValue.arrayUnion(...days.map((d) => d.id)),
-          });
+      const decision = await applyOrDefer(uid, days.map((d) => d.id), async () => {
+        for (const d of days) {
+          // Each day as stored now, checked again by every write (CR04.a).
+          const source = await readSource(uid, d.id);
+          const store = firestoreStore(uid, mayApply, source);
+          await applyWorkoutDay(store, d.id, source.data);
+          await store.flush();
         }
-        return dec;
       });
       if (decision !== 'apply') return;
-
-      for (const d of days) {
-        const store = firestoreStore(uid);
-        await applyWorkoutDay(store, d.id, d.data());
-        await store.flush();
-      }
       logger.info('coach analytics re-applied after a weigh-in', { uid, days: days.length });
     } catch (err) {
       logger.error('coachAnalyticsOnWeightWrite failed', {
@@ -479,30 +602,69 @@ const coachAnalyticsOnWeightWrite = onDocumentWritten(
 // ── Historical bootstrap (atomic ownership) ─────────────────────────────────
 
 /**
+ * The workouts from [fromKey] on, read through [tx], as
+ * { dateKey: { exerciseId: [set] } }. See provenance.js.
+ */
+async function recordedSince(tx, athleteUid, fromKey) {
+  const id = admin.firestore.FieldPath.documentId();
+  const q = await tx.get(db.collection('users').doc(athleteUid).collection('workouts')
+    .where(id, '>=', fromKey)
+    .where(id, '<=', '9999-99-99')
+    .orderBy(id));
+  const days = {};
+  for (const d of q.docs) {
+    if (DATE_KEY_RE.test(d.id)) days[d.id] = provenance.recordedSets(d.data());
+  }
+  return days;
+}
+
+/**
  * Atomically claims bootstrap ownership. Returns the new runId when this
  * caller owns a fresh run, or null when a live run exists / analytics are
- * already ready. A formula-version change additionally stamps
- * e1rmRebaselinedAtKey (E1RM praise floor — see draft.js).
+ * already ready. The manual script forces a rebuild of ready analytics by
+ * passing maintenanceWasOff. It still never replaces a live run.
+ *
+ * When the E1RM formula has changed, the same transaction also saves the date
+ * (e1rmRebaselinedAtKey) and every set recorded by then (provenance.js). If
+ * this run fails, the next claim keeps that first record.
  */
 async function claimBootstrap(athleteUid, { maintenanceWasOff }) {
   const stateRef = analyticsRef(athleteUid);
   return db.runTransaction(async (tx) => {
-    const snap = await tx.get(stateRef);
+    const [snap, baselineSnap] = await tx.getAll(stateRef, e1rmBaselineRef(athleteUid));
     const state = snap.exists ? snap.data() : null;
     const decision = enrollment.claimDecision(state, Date.now(), VERSIONS, maintenanceWasOff);
     if (decision !== 'claim') return null;
+
+    const recorded = baselineSnap.exists
+      && baselineSnap.get('formulaVersion') === E1RM_FORMULA_VERSION;
+    const rebaseline = recorded
+      ? {}
+      : enrollment.rebaselineFields(state, E1RM_FORMULA_VERSION, todayKeyIn(DEFAULT_TZ));
+    if (rebaseline.e1rmRebaselinedAtKey) {
+      const fromKey = cov.addDaysKey(rebaseline.e1rmRebaselinedAtKey, -provenance.BASELINE_DAYS);
+      tx.set(e1rmBaselineRef(athleteUid), {
+        formulaVersion: E1RM_FORMULA_VERSION,
+        previousVersion: state.e1rmFormulaVersion,
+        atKey: rebaseline.e1rmRebaselinedAtKey,
+        fromKey,
+        days: await recordedSince(tx, athleteUid, fromKey),
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+    }
 
     const runId = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
     const claim = {
       bootstrapStatus: 'running',
       bootstrapRunId: runId,
+      // Who claimed it: older code never takes over a newer run (CR04.c).
+      bootstrapFormulaVersion: E1RM_FORMULA_VERSION,
+      bootstrapAnalyticsVersion: ANALYTICS_VERSION,
       bootstrapAt: admin.firestore.FieldValue.serverTimestamp(),
       bootstrapAtMs: Date.now(),
       dirtyDates: [],
+      ...rebaseline,
     };
-    if (enrollment.isFormulaRebaseline(state, E1RM_FORMULA_VERSION)) {
-      claim.e1rmRebaselinedAtKey = todayKeyIn(DEFAULT_TZ);
-    }
     tx.set(stateRef, claim, { merge: true });
     return runId;
   });
@@ -517,10 +679,17 @@ async function claimBootstrap(athleteUid, { maintenanceWasOff }) {
  * replaying each day from its CURRENT workout doc; the completion
  * transaction flips to 'complete' only when dirtyDates is empty AND this
  * run still owns the state. A superseded run (stale owner replaced by a
- * newer claim) aborts silently without touching the newer run's state.
+ * newer claim) aborts silently without touching the newer run's state or
+ * analytics: every write checks that this run still owns them.
+ *
+ * `onStep` lets a test change something between steps.
  */
-async function runBootstrap(athleteUid, runId) {
+async function runBootstrap(athleteUid, runId, { onStep } = {}) {
   const stateRef = analyticsRef(athleteUid);
+  const owns = (state) => enrollment.ownsRun(state, runId);
+  const step = async (name) => {
+    if (onStep) await onStep(name);
+  };
   try {
     // 1) Chronological scan (doc ids are YYYY-MM-DD), paged.
     const entries = []; // [dateKey, data]
@@ -540,14 +709,21 @@ async function runBootstrap(athleteUid, runId) {
       if (page.size < PAGE) break;
     }
 
+    await step('scanned');
+
     // 2) Deterministic wholesale rebuild (only the owner may destroy).
-    if (!(await stillOwns(stateRef, runId))) return;
-    await deleteCollection(stateRef.collection('exerciseDays'));
-    await deleteCollection(stateRef.collection('exercises'));
-    await deleteCollection(stateRef.collection('events'));
-    const store = firestoreStore(athleteUid);
-    const exerciseCount = await bulkRebuild(store, entries);
+    for (const name of ['exerciseDays', 'exercises', 'events']) {
+      await deleteCollection(stateRef.collection(name), athleteUid, owns);
+    }
+    await step('deleted');
+    const store = firestoreStore(athleteUid, owns);
+    let optionsFor = null;
+    const exerciseCount = await bulkRebuild(store, entries, {
+      onOptions: (f) => { optionsFor = f; },
+    });
     await store.flush();
+    await finishE1rmBaseline(athleteUid, owns, entries, optionsFor);
+    await step('built');
 
     // 3) Drain writes that raced the scan, then complete atomically.
     const MAX_ROUNDS = 20;
@@ -572,17 +748,15 @@ async function runBootstrap(athleteUid, runId) {
         tx.set(stateRef, { dirtyDates: [] }, { merge: true });
         return { dirty: dd };
       });
-      if (outcome.superseded) {
-        logger.warn('bootstrap superseded by a newer run', { athleteUid, runId });
-        return;
-      }
+      if (outcome.superseded) throw new NotAllowed('superseded');
       if (outcome.complete) break;
+      await step('draining');
 
       for (const dateKey of [...new Set(outcome.dirty)]) {
         if (!DATE_KEY_RE.test(dateKey)) continue;
         const snap = await db.collection('users').doc(athleteUid)
           .collection('workouts').doc(dateKey).get();
-        const s = firestoreStore(athleteUid);
+        const s = firestoreStore(athleteUid, owns);
         await applyWorkoutDay(s, dateKey, snap.exists ? snap.data() : null);
         await s.flush();
       }
@@ -590,6 +764,10 @@ async function runBootstrap(athleteUid, runId) {
 
     logger.info('coach bootstrap complete', { athleteUid, runId, exercises: exerciseCount });
   } catch (err) {
+    if (err instanceof NotAllowed) {
+      logger.warn('bootstrap superseded by a newer run', { athleteUid, runId });
+      return;
+    }
     logger.error('coach bootstrap failed', { athleteUid, runId, error: err });
     // Record the error only if this run still owns the state.
     await db.runTransaction(async (tx) => {
@@ -605,18 +783,27 @@ async function runBootstrap(athleteUid, runId) {
   }
 }
 
-async function stillOwns(stateRef, runId) {
-  const snap = await stateRef.get();
-  return enrollment.ownsRun(snap.exists ? snap.data() : null, runId);
+/**
+ * Adds the sets that were E1RM PBs under the previous formula to the record of
+ * a formula change, which makes it usable (provenance.js). They are worked out
+ * from exactly the workouts, weigh-ins and types this rebuild used. Only once:
+ * a later rebuild must not change them.
+ */
+async function finishE1rmBaseline(athleteUid, owns, entries, optionsFor) {
+  const ref = e1rmBaselineRef(athleteUid);
+  const snap = await ref.get();
+  const baseline = snap.exists ? snap.data() : null;
+  if (!baseline || baseline.formulaVersion !== E1RM_FORMULA_VERSION || baseline.previousPbs) return;
+  const previousPbs = provenance.previousPbs(
+    entries, optionsFor, baseline.previousVersion, baseline.fromKey);
+  await commitAllowed(athleteUid, owns, [(tx) => tx.update(ref, { previousPbs })]);
 }
 
-async function deleteCollection(colRef) {
+async function deleteCollection(colRef, athleteUid, allowed) {
   for (;;) {
     const page = await colRef.limit(400).get();
     if (page.empty) return;
-    const batch = db.batch();
-    page.docs.forEach((d) => batch.delete(d.ref));
-    await batch.commit();
+    await commitAllowed(athleteUid, allowed, page.docs.map((d) => (tx) => tx.delete(d.ref)));
     if (page.size < 400) return;
   }
 }
@@ -768,16 +955,16 @@ const { hasCompletedSets } = adh;
  *
  * Bounded direct gets — one per date key.
  */
-async function workoutDayStats(athleteUid, dateKeys) {
+async function workoutDayStats(athleteUid, dateKeys, reader = liveReads) {
   const stats = {};
   if (dateKeys.length === 0) return stats;
   const refs = dateKeys.map((k) =>
     db.collection('users').doc(athleteUid).collection('workouts').doc(k));
-  const snaps = await db.getAll(...refs);
+  const snaps = await reader.getAll(...refs);
   // One cached type resolver for this bounded set of days: historical rows
   // that carry no `type` snapshot get their catalogue type here, ONCE per
   // distinct exercise id, and the pure rules below are handed plain data.
-  const typeResolver = makeExerciseTypeResolver(db, athleteUid);
+  const typeResolver = makeExerciseTypeResolver(reader, athleteUid);
   for (let i = 0; i < snaps.length; i++) {
     const snap = snaps[i];
     if (!snap.exists) continue;
@@ -794,8 +981,8 @@ async function workoutDayStats(athleteUid, dateKeys) {
 }
 
 /** Which of the dateKeys have a completed workout doc. */
-async function completedWorkoutDays(athleteUid, dateKeys) {
-  const stats = await workoutDayStats(athleteUid, dateKeys);
+async function completedWorkoutDays(athleteUid, dateKeys, reader = liveReads) {
+  const stats = await workoutDayStats(athleteUid, dateKeys, reader);
   return dateKeys.filter((k) => stats[k] && stats[k].trained);
 }
 
@@ -803,12 +990,11 @@ async function completedWorkoutDays(athleteUid, dateKeys) {
  *  A missing/unparseable startDate no longer discards the block: the weekly
  *  target comes from the block's TEMPLATES, not from its start date, so only
  *  the block-start-derived fields go null. */
-async function activeBlock(athleteUid, tz) {
-  const q = await db.collection('users').doc(athleteUid)
+async function activeBlock(athleteUid, tz, reader = liveReads) {
+  const q = await reader.get(db.collection('users').doc(athleteUid)
     .collection('planned_blocks')
     .where('isActive', '==', true)
-    .limit(1)
-    .get();
+    .limit(1));
   if (q.empty) return null;
   const doc = q.docs[0];
   const d = doc.data() || {};
@@ -825,9 +1011,9 @@ async function activeBlock(athleteUid, tz) {
 /** Every planned block's dates ({blockId, name, startKey, endKey}). Bounded
  *  by the athlete's block count; read only when the active block started
  *  after the attendance week began. */
-async function plannedBlocks(athleteUid, tz) {
-  const snap = await db.collection('users').doc(athleteUid)
-    .collection('planned_blocks').get();
+async function plannedBlocks(athleteUid, tz, reader = liveReads) {
+  const snap = await reader.get(db.collection('users').doc(athleteUid)
+    .collection('planned_blocks'));
   return snap.docs.map((doc) => {
     const d = doc.data() || {};
     const start = d.startDate && typeof d.startDate.toDate === 'function' ? d.startDate.toDate() : null;
@@ -841,9 +1027,9 @@ async function plannedBlocks(athleteUid, tz) {
   });
 }
 
-async function templateAssignments(athleteUid) {
-  const snap = await db.collection('users').doc(athleteUid)
-    .collection('templates').get();
+async function templateAssignments(athleteUid, reader = liveReads) {
+  const snap = await reader.get(db.collection('users').doc(athleteUid)
+    .collection('templates'));
   return snap.docs.map((doc) => {
     const t = doc.data() || {};
     return { id: doc.id, blockId: t.blockId, blockAssignment: t.blockAssignment };
@@ -863,13 +1049,14 @@ async function templateAssignments(athleteUid) {
  *
  * @returns {{planned: Object, block: Object|null}}
  */
-async function plannedTargetForWeek(athleteUid, tz, period) {
-  const active = await activeBlock(athleteUid, tz);
+async function plannedTargetForWeek(athleteUid, tz, period, reader = liveReads) {
+  const active = await activeBlock(athleteUid, tz, reader);
   let blocks = [];
   if (active && active.startKey && active.startKey > period.weekStart) {
     try {
-      blocks = await plannedBlocks(athleteUid, tz);
+      blocks = await plannedBlocks(athleteUid, tz, reader);
     } catch (err) {
+      if (reader.strict) throw err;
       logger.error('planned block read failed; weekly target left unknown', { athleteUid, error: err });
       return { planned: adh.plannedTarget(null, adh.PLANNED_SOURCE.unavailable), block: null };
     }
@@ -881,9 +1068,10 @@ async function plannedTargetForWeek(athleteUid, tz, period) {
     return { planned: adh.plannedForWeek(resolution, []), block: null };
   }
   try {
-    const templates = await templateAssignments(athleteUid);
+    const templates = await templateAssignments(athleteUid, reader);
     return { planned: adh.plannedForWeek(resolution, templates), block: resolution.block };
   } catch (err) {
+    if (reader.strict) throw err;
     logger.error('template read failed; weekly target left unknown', {
       athleteUid, blockId: resolution.block.blockId, error: err,
     });
@@ -911,11 +1099,11 @@ function rangeKeys(startKey, endKeyExclusive) {
  * @returns {{week: Object, block: Object|null}} week = the
  *          currentWeekAdherence payload.
  */
-async function attendanceFor(athleteUid, checkpointKey, tz) {
+async function attendanceFor(athleteUid, checkpointKey, tz, reader = liveReads) {
   const period = adh.attendancePeriod(checkpointKey);
   const [{ planned, block }, dayStats] = await Promise.all([
-    plannedTargetForWeek(athleteUid, tz, period),
-    workoutDayStats(athleteUid, adh.countedDateKeys(period.weekStart, period.cutoffKey)),
+    plannedTargetForWeek(athleteUid, tz, period, reader),
+    workoutDayStats(athleteUid, adh.countedDateKeys(period.weekStart, period.cutoffKey), reader),
   ]);
   const week = adh.buildWeekAdherence({
     weekStart: period.weekStart,
@@ -933,47 +1121,27 @@ async function attendanceFor(athleteUid, checkpointKey, tz) {
  *  Derived from the bounded exerciseDays analytics (dateKey desc, limit 1) —
  *  reports only generate on ready analytics, so this is authoritative and
  *  avoids scanning raw workout history. */
-async function lastTrainedWeek(athleteUid, beforeKey) {
-  const q = await analyticsRef(athleteUid).collection('exerciseDays')
+async function lastTrainedWeek(athleteUid, beforeKey, reader = liveReads) {
+  const q = await reader.get(analyticsRef(athleteUid).collection('exerciseDays')
     .where('dateKey', '<', beforeKey)
     .orderBy('dateKey', 'desc')
-    .limit(1)
-    .get();
+    .limit(1));
   if (q.empty) return null;
   const lastKey = q.docs[0].data().dateKey;
   const wk = adh.calendarWeekOf(lastKey);
   const days = await completedWorkoutDays(
-    athleteUid, rangeKeys(wk.weekStart, wk.weekEnd));
+    athleteUid, rangeKeys(wk.weekStart, wk.weekEnd), reader);
   if (days.length > 0) {
     return { weekStart: wk.weekStart, weekEnd: wk.weekEnd, workoutDates: days };
   }
   return { weekStart: lastKey, weekEnd: cov.addDaysKey(lastKey, 1), workoutDates: [lastKey] };
 }
 
-/**
- * Generates one athlete's checkpoint report document. Idempotent (create-
- * only). THROWS when analytics are not verifiably ready — a report is never
- * fabricated from missing, failed, mid-bootstrap or wrong-generation
- * analytics; the scheduler leaves the slot empty and retries.
- */
-async function generateReport(coachUid, athleteUid, checkpointKey, tz) {
-  const ref = reportRef(coachUid, athleteUid, checkpointKey);
-  if ((await ref.get()).exists) return false;
+/** The report document for one checkpoint, composed from what is stored now. */
+async function composeReport(coachUid, athleteUid, checkpointKey, tz, state, reader = liveReads) {
+  const baselineSnap = await reader.get(e1rmBaselineRef(athleteUid));
 
-  // Readiness gate (may self-heal an errored/never-run bootstrap).
-  let stateSnap = await analyticsRef(athleteUid).get();
-  let state = stateSnap.exists ? stateSnap.data() : null;
-  if (!enrollment.analyticsReady(state, VERSIONS)) {
-    const ready = await bootstrapIfNeeded(athleteUid, { maintenanceWasOff: false });
-    if (!ready) {
-      throw new Error(`analytics not ready for ${athleteUid} (status=${state && state.bootstrapStatus})`);
-    }
-    stateSnap = await analyticsRef(athleteUid).get();
-    state = stateSnap.data();
-  }
-  const e1rmPraiseFloorKey = (state && state.e1rmRebaselinedAtKey) || null;
-
-  const settingsSnap = await athleteSettingsRef(coachUid, athleteUid).get();
+  const settingsSnap = await reader.get(athleteSettingsRef(coachUid, athleteUid));
   const settings = settingsSnap.exists ? settingsSnap.data() : {};
   const goal = bwx.GOALS.includes(settings.goal) ? settings.goal : 'maintain';
 
@@ -981,34 +1149,40 @@ async function generateReport(coachUid, athleteUid, checkpointKey, tz) {
   const maxStartKey = cov.previousSameWeekdayKey(checkpointKey);
 
   // PB events inside the widest possible window [maxStart, checkpoint).
-  const eventsSnap = await analyticsRef(athleteUid).collection('events')
+  const eventsSnap = await reader.get(analyticsRef(athleteUid).collection('events')
     .where('dateKey', '>=', maxStartKey)
-    .where('dateKey', '<', checkpointKey)
-    .get();
-  const events = eventsSnap.docs.map((d) => d.data());
+    .where('dateKey', '<', checkpointKey));
+  // Saved on the report with its marks, so every later draft treats an E1RM PB
+  // that only the formula change created in the same way.
+  const { events, e1rmPraiseFloorKey } = provenance.eventsForReport(
+    eventsSnap.docs.map((d) => d.data()),
+    state,
+    baselineSnap.exists ? baselineSnap.data() : null,
+    E1RM_FORMULA_VERSION,
+  );
 
   const workoutDates = await completedWorkoutDays(
-    athleteUid, rangeKeys(maxStartKey, checkpointKey));
+    athleteUid, rangeKeys(maxStartKey, checkpointKey), reader);
 
-  const { week: weekAdherence, block } = await attendanceFor(athleteUid, checkpointKey, tz);
+  const { week: weekAdherence, block } = await attendanceFor(athleteUid, checkpointKey, tz, reader);
   // Kept for readers of the legacy field; it no longer drives any message.
   const completion = block ? adh.completionFromWeek(weekAdherence) : null;
   const fallbackWeek = workoutDates.length === 0
-    ? await lastTrainedWeek(athleteUid, checkpointKey)
+    ? await lastTrainedWeek(athleteUid, checkpointKey, reader)
     : null;
 
   // Bodyweight state at the checkpoint. Milestone suppression is per-coach
   // and per-goal-phase (settings.praisedMilestones / goalSetAt).
-  const weightEntries = await loadWeightEntries(athleteUid, cov.addDaysKey(checkpointKey, -21), tz);
+  const weightEntries = await loadWeightEntries(athleteUid, cov.addDaysKey(checkpointKey, -21), tz, reader);
   const rolling = bwx.rollingComparison(weightEntries, checkpointKey);
   const trend = bwx.classifyTrend(goal, rolling.currentAvg, rolling.previousAvg);
   const awarded = bwx.awardedForPhase(settings.praisedMilestones, settings.goalSetAt);
   const newMilestoneId = bwx.detectMilestone(goal, rolling.previousAvg, rolling.currentAvg, awarded);
-  const lastWeighIn = await latestWeighIn(athleteUid, tz);
+  const lastWeighIn = await latestWeighIn(athleteUid, tz, reader);
   const lastWeighKey = lastWeighIn ? lastWeighIn.dateKey : null;
   const weighInStatus = bwx.weighInStatus(lastWeighKey, todayKeyIn(tz));
 
-  const identity = await resolveAthleteIdentity(athleteUid);
+  const identity = await resolveAthleteIdentity(athleteUid, reader);
   const variantSeed = seedFrom(`${athleteUid}|${checkpointKey}`);
 
   const bodyweight = {
@@ -1030,7 +1204,7 @@ async function generateReport(coachUid, athleteUid, checkpointKey, tz) {
     e1rmPraiseFloorKey,
   });
 
-  await ref.create({
+  return {
     athleteUid,
     checkpointKey,
     weekday: cov.weekdayOfKey(checkpointKey),
@@ -1055,8 +1229,64 @@ async function generateReport(coachUid, athleteUid, checkpointKey, tz) {
     compositionVersion: COMPOSITION_VERSION,
     analyticsVersion: ANALYTICS_VERSION,
     e1rmFormulaVersion: E1RM_FORMULA_VERSION,
-  });
-  return true;
+  };
+}
+
+const REPORT_ATTEMPTS = 3;
+/** Test hooks only: never set in production. */
+const reportHooks = { afterCompose: null };
+
+/**
+ * Generates one athlete's checkpoint report document. Idempotent (create-
+ * only). THROWS when analytics are not verifiably ready — a report is never
+ * fabricated from missing, failed, mid-bootstrap or wrong-generation
+ * analytics; the scheduler leaves the slot empty and retries. It throws
+ * OwnedByNewerRelease when newer code owns the analytics, also if that
+ * happens while the draft is being composed (CR04.c).
+ */
+async function generateReport(coachUid, athleteUid, checkpointKey, tz) {
+  const ref = reportRef(coachUid, athleteUid, checkpointKey);
+  if ((await ref.get()).exists) return false;
+
+  // Readiness gate (may self-heal an errored/never-run bootstrap).
+  let stateSnap = await analyticsRef(athleteUid).get();
+  let state = stateSnap.exists ? stateSnap.data() : null;
+  // A report from older code would praise PBs on its own formula (CR04.c).
+  if (enrollment.isNewerState(state, VERSIONS)) throw new OwnedByNewerRelease(athleteUid);
+  if (!enrollment.analyticsReady(state, VERSIONS)) {
+    const ready = await bootstrapIfNeeded(athleteUid, { maintenanceWasOff: false });
+    if (!ready) {
+      throw new Error(`analytics not ready for ${athleteUid} (status=${state && state.bootstrapStatus})`);
+    }
+  }
+  for (let attempt = 1; attempt <= REPORT_ATTEMPTS; attempt += 1) {
+    const reader = reportReads(db);
+    stateSnap = await reader.get(analyticsRef(athleteUid));
+    state = stateSnap.exists ? stateSnap.data() : null;
+    // The scheduler selects the checkpoint from the coach's timezone. If it
+    // moved since scheduling, let the next sweep choose the right slot.
+    const coach = await reader.get(coachRef(coachUid));
+    if (coach.exists && safeTz(coach.get('timezone')) !== tz) {
+      throw new Error('coach timezone changed during scheduling');
+    }
+    const doc = await composeReport(coachUid, athleteUid, checkpointKey, tz, state, reader);
+    if (reportHooks.afterCompose) await reportHooks.afterCompose(attempt);
+    const outcome = await db.runTransaction(async (tx) => {
+      if ((await tx.get(ref)).exists) return 'exists';
+      const now = await tx.get(analyticsRef(athleteUid));
+      const current = now.exists ? now.data() : null;
+      if (enrollment.isNewerState(current, VERSIONS)) return 'newer';
+      if (!enrollment.analyticsReady(current, VERSIONS)) return 'not-ready';
+      if (!(await reader.current(tx))) return 'stale';
+      tx.create(ref, doc);
+      return 'created';
+    });
+    if (outcome === 'created') return true;
+    if (outcome === 'exists') return false;
+    if (outcome === 'newer') throw new OwnedByNewerRelease(athleteUid);
+    if (outcome === 'not-ready') throw new Error(`analytics not ready for ${athleteUid}`);
+  }
+  throw new Error(`the report inputs for ${athleteUid} kept changing`);
 }
 
 /**
@@ -1385,10 +1615,17 @@ module.exports = {
     ANALYTICS_VERSION,
     VERSIONS,
     firestoreStore,
+    applyOrDefer,
+    mayApply,
+    e1rmBaselineRef,
     claimBootstrap,
     runBootstrap,
     bootstrapIfNeeded,
     generateReport,
+    reportHooks,
+    workoutHooks,
+    readSource,
+    StaleSource,
     refreshDraftReport,
     reviewContextForAthlete,
     attendanceFor,

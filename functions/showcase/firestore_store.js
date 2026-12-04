@@ -39,7 +39,13 @@ const { parseWeightUnit, WEIGHT_UNIT_FIELD } = require('./weight_unit');
 const logger = require('firebase-functions/logger');
 const admin = require('firebase-admin');
 
-const { applyWorkoutDay, rebuildAll, refreshBodyweight, dayDocId } = require('./store');
+const {
+  applyWorkoutDay,
+  rebuildPage,
+  publishRebuilt,
+  refreshBodyweight,
+  dayDocId,
+} = require('./store');
 const {
   applyWorkoutDayV2,
   refreshV2,
@@ -67,7 +73,7 @@ const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
  * Up to [limit] DATE-KEYED workouts with id >= [fromDateKey], in id order, as
- * [[dateKey, data]].
+ * [[dateKey, data, savedMs]] (savedMs: when that version was committed).
  *
  * Workout ids are mostly date keys, but legacy auto-ids ("0RmEOT…", "4b40…")
  * share the collection and sort INSIDE any documentId range starting with a
@@ -91,7 +97,8 @@ async function dateKeyedWorkouts(reader, uid, fromDateKey, limit) {
     const snap = await reader.query(q);
     for (const d of snap.docs) {
       if (!DATE_KEY_RE.test(d.id)) continue;
-      out.push([d.id, d.data()]);
+      // [dateKey, data, the commit time of this version]
+      out.push([d.id, d.data(), require('../leaderboard/board_formula').clock.commitMs(d.updateTime)]);
       if (out.length >= limit) return out;
     }
     if (snap.size < RAW_PAGE) return out;
@@ -411,6 +418,17 @@ function bufferedStore(uid, reader, layout) {
       jobCache = next;
       queueSet(jobRef(uid), next, {});
     },
+    /**
+     * Starts the whole rebuild again as a new job, even if one is running. An
+     * ordinary request would be merged into that job, which may already have
+     * read past a workout that has just changed.
+     */
+    async restartRebuild(reason) {
+      const { newJob } = require('./rebuild_job');
+      const next = newJob(await this.getRebuildJob(), { mode: 'full', reason }, Date.now());
+      jobCache = next;
+      queueSet(jobRef(uid), next, {});
+    },
     async noteRebuildTouch(touch) {
       const { noteTouch } = require('./rebuild_job');
       const next = noteTouch(await this.getRebuildJob(), touch, Date.now());
@@ -500,11 +518,6 @@ function transactionReader(tx) {
   };
 }
 
-/** The batched, non-transactional store. Used by the offline backfill. */
-function firestoreStore(uid) {
-  return bufferedStore(uid, plainReader());
-}
-
 /** The transactional store. Used by the always-on trigger. */
 function transactionalStore(uid, tx) {
   return bufferedStore(uid, transactionReader(tx));
@@ -520,27 +533,104 @@ function transactionalStoreV2(uid, tx) {
   return bufferedStore(uid, transactionReader(tx), LAYOUT_V2);
 }
 
+// ── A release that has been replaced ────────────────────────────────────────
+// Once another release is approved (leaderboard/board_formula.js), this one
+// must not write private scoring data: it would put back an old formula that
+// the current release has already moved on from. Every transaction that writes
+// any of it calls assertMayWritePrivate() first.
+//
+// The training that started the trigger must still be scored, so the trigger:
+//   1. starts a full rebuild, which the current release's worker picks up;
+//   2. fails. Its event is then retried, and reaches the current release once
+//      this function has been updated. That also updates V1.
+//
+// With no positive authority (missing, damaged or disagreeing), nothing is
+// written and nothing is handed over: the trigger fails and its event is
+// retried. The workout itself is untouched, so nothing is lost.
+
 /**
- * Runs [fn] against a transactional V2 store, then hands its buffered writes
- * to the transaction — every read happens first, exactly as for V1.
+ * Throws if this release may not write private scoring data: it has been
+ * replaced (`superseded`), or the authority is not positive (`indeterminate`).
+ * Call it before any other read.
  */
-async function runV2Transactionally(uid, fn) {
-  return db().runTransaction(async (tx) => {
+function assertMayWritePrivate(reader) {
+  return require('../leaderboard/board_formula').assertMayWritePrivate(reader);
+}
+
+/**
+ * Step 1 above, when [failure] says this release has been replaced. The
+ * restart is a job mutation, so it proves the role again in its own
+ * transaction (CR01.a): only a release that is still superseded under a
+ * positive history hands over. If the history has meanwhile become
+ * indeterminate, or this release is no longer superseded, the job is left
+ * exactly as it is and this throws, so the event is retried.
+ */
+async function handOverIfSuperseded(uid, failure) {
+  if (!failure || !failure.superseded) return;
+  await db().runTransaction(async (tx) => {
+    const reader = transactionReader(tx);
+    const scoring = await guard().readScoring(reader);
+    if (scoring.role !== guard().Role.SUPERSEDED) {
+      throw Object.assign(new Error(`no hand-over: ${guard().whyNotScoring(scoring) || 'this release scores'}`),
+        { indeterminate: scoring.role === guard().Role.UNKNOWN });
+    }
     const store = transactionalStoreV2(uid, tx);
-    const result = await fn(store);
+    await store.restartRebuild('superseded');
+    await store.flush();
+  });
+  logger.error('a replaced release handed an athlete over', { uid, error: failure.message });
+}
+
+/**
+ * The workout of [dateKey] as it is NOW, read through [reader] (CR04.a): the
+ * latest committed version, or null once it is deleted. Every workout
+ * transaction derives from this, never from the event that started it. A
+ * duplicate, delayed or reordered delivery then converges on the latest
+ * training, and a deleted workout can never come back.
+ */
+async function currentWorkout(reader, uid, dateKey) {
+  const stored = await storedWorkout(reader, uid, dateKey);
+  return stored ? stored.data : null;
+}
+
+/** { data, savedMs } of the workout as stored now, or null once deleted. */
+async function storedWorkout(reader, uid, dateKey) {
+  const snap = await reader.get(userRef(uid).collection('workouts').doc(dateKey));
+  return snap.exists ? { data: snap.data(), savedMs: guard().clock.commitMs(snap.updateTime) } : null;
+}
+
+function guard() {
+  return require('../leaderboard/board_formula');
+}
+
+/**
+ * V2 counterpart of applyWorkoutDayTransactionally (its own transaction).
+ * [_delivered] is the event's copy. It is never scored: the current workout
+ * is (currentWorkout). A closed month is never changed by this: its closer
+ * reads the workouts as they were at its deadline (leaderboard/closer.js).
+ */
+async function applyWorkoutDayV2Transactionally(uid, dateKey, _delivered) {
+  return db().runTransaction(async (tx) => {
+    const reader = transactionReader(tx);
+    await assertMayWritePrivate(reader);
+    const stored = await storedWorkout(reader, uid, dateKey);
+    const store = transactionalStoreV2(uid, tx);
+    const result = await applyWorkoutDayV2(store, dateKey, stored ? stored.data : null,
+      { sourceMs: stored ? stored.savedMs : null });
     await store.flush();
     return result;
   });
 }
 
-/** V2 counterpart of applyWorkoutDayTransactionally (its own transaction). */
-async function applyWorkoutDayV2Transactionally(uid, dateKey, workoutData) {
-  return runV2Transactionally(uid, (store) => applyWorkoutDayV2(store, dateKey, workoutData));
-}
-
 /** Runs store_v2.refreshV2 for one athlete inside a transaction. */
 async function refreshV2Transactionally(uid, options) {
-  return runV2Transactionally(uid, (store) => refreshV2(store, options));
+  return db().runTransaction(async (tx) => {
+    await assertMayWritePrivate(transactionReader(tx));
+    const store = transactionalStoreV2(uid, tx);
+    const result = await refreshV2(store, Object.assign({}, options));
+    await store.flush();
+    return result;
+  });
 }
 
 /**
@@ -567,9 +657,21 @@ async function refreshV2Transactionally(uid, options) {
  * are deterministic and every value is derived only from the surviving workout
  * days, so a duplicate delivery converges on the identical result rather than
  * double-counting.
+ *
+ * ── Why the current workout, not the event's copy ───────────────────────────
+ * An event carries the workout as it was when it was saved. A delayed or
+ * retried delivery of an older save, arriving after a newer one, would put the
+ * older training back; one arriving after a deletion would bring the workout
+ * back. Reading the workout inside this transaction makes every delivery, in
+ * any order and any number of times, write the latest committed training
+ * (CR04.a). [_delivered] is ignored for that reason.
  */
-async function applyWorkoutDayTransactionally(uid, dateKey, workoutData) {
+async function applyWorkoutDayTransactionally(uid, dateKey, _delivered) {
   return db().runTransaction(async (tx) => {
+    const reader = transactionReader(tx);
+    await assertMayWritePrivate(reader);
+    // The current workout, never the delivered copy (currentWorkout).
+    const workoutData = await currentWorkout(reader, uid, dateKey);
     const store = transactionalStore(uid, tx);
     const result = await applyWorkoutDay(store, dateKey, workoutData);
     // Hands the buffered writes to the transaction. Nothing was written to it
@@ -644,6 +746,7 @@ const showcaseOnWorkoutWrite = onDocumentWritten(
         failure = failure || err;
       }
     }
+    await handOverIfSuperseded(uid, failure);
     if (failure) throw failure;
   },
 );
@@ -668,6 +771,7 @@ const showcaseOnWorkoutWrite = onDocumentWritten(
  */
 async function refreshBodyweightTransactionally(uid, options) {
   return db().runTransaction(async (tx) => {
+    await assertMayWritePrivate(transactionReader(tx));
     const store = transactionalStore(uid, tx);
     const result = await refreshBodyweight(store, options);
     // Every read above happened before this hands the writes to the tx.
@@ -733,6 +837,7 @@ const showcaseOnWeightWrite = onDocumentWritten(
         failure = failure || err;
       }
     }
+    await handOverIfSuperseded(uid, failure);
     if (failure) throw failure;
   },
 );
@@ -772,13 +877,16 @@ const showcaseOnSexChange = onDocumentUpdated(
         logger.info('showcase re-score requested for sex change', { uid, reason: result.reason });
       } catch (err) {
         logger.error('showcaseOnSexChange failed', { uid, error: err });
+        await handOverIfSuperseded(uid, err);
         throw err;
       }
     }
     if (dobChanged) {
       try {
         // The birth date itself is never copied: only derived age entries
-        // and the silver set of the two live boards are recomputed.
+        // and the silver set of the boards that are not closed are
+        // recomputed. A closed month keeps the birth date it closed with
+        // (leaderboard/closer.js).
         await require('../leaderboard/age_firestore').refreshAthleteAge(uid, 'dob-change');
       } catch (err) {
         logger.error('showcaseOnSexChange age refresh failed', { uid, error: err });
@@ -804,39 +912,60 @@ function bodyweightResolver(uid) {
   };
 }
 
-/**
- * Deterministic full rebuild for ONE athlete. Reads every date-keyed workout
- * document (paged) and never mutates or deletes one.
- *
- * `apply: false` computes the snapshot without writing anything, which is what
- * the migration's dry-run and verify modes use.
- */
-async function rebuildAthlete(uid, { apply = true, store } = {}) {
-  const entries = [];
-  const PAGE = 300;
-  let last = null;
-  for (;;) {
-    let q = userRef(uid)
-      .collection('workouts')
-      .orderBy(admin.firestore.FieldPath.documentId())
-      .limit(PAGE);
-    if (last) q = q.startAfter(last);
-    const page = await q.get();
-    if (page.empty) break;
-    for (const doc of page.docs) {
-      if (DATE_KEY_RE.test(doc.id)) entries.push([doc.id, doc.data()]);
-    }
-    last = page.docs[page.docs.length - 1];
-    if (page.size < PAGE) break;
-  }
+/** Dates per V1 rebuild transaction. At most five contributions each. */
+const V1_PAGE_DATES = 40;
+const V1_MAX_PASSES = 6;
 
-  const target = store ||
-    (apply
-      ? firestoreStore(uid)
-      : require('./store').memoryStore({ bodyweightAsOf: bodyweightResolver(uid) }));
-  const snapshot = await rebuildAll(target, entries);
-  if (target.flush) await target.flush();
-  return { snapshot, workoutDays: entries.length };
+/**
+ * Rebuilds ONE athlete's V1 projection from their workouts, while they train.
+ * Never writes a workout, a weigh-in or any media.
+ *
+ * Each page, and the publish, is one transaction (store.rebuildPage and
+ * store.publishRebuilt). Nothing is decided from an earlier read, so a live
+ * update made at any point is kept. Stopping part-way is safe: run it again.
+ *
+ * It repeats until a whole pass changes nothing. One pass is not enough. Until
+ * the first publish, the profile is on the previous formula, and the weigh-in
+ * trigger skips such a profile. A weigh-in for a page already done would be
+ * missed. The second pass starts after that publish, so it sees that weigh-in,
+ * and the trigger handles any later one.
+ *
+ * The clean last pass also proves that the stored contributions equal a fresh
+ * replay. `onStep` lets a test change something between transactions.
+ */
+async function rebuildV1(uid, options) {
+  const opts = Object.assign({ pageSize: V1_PAGE_DATES, maxPasses: V1_MAX_PASSES }, options);
+  const step = async (name, pass) => {
+    if (typeof opts.onStep === 'function') await opts.onStep(name, pass);
+  };
+  const run = (fn) => db().runTransaction(async (tx) => {
+    await assertMayWritePrivate(transactionReader(tx));
+    const store = transactionalStore(uid, tx);
+    const result = await fn(store);
+    await store.flush();
+    return result;
+  });
+  let changed = 0;
+  for (let pass = 1; pass <= opts.maxPasses; pass += 1) {
+    let from = '';
+    let latest = '';
+    let workoutDays = 0;
+    let changedNow = 0;
+    while (from !== null) {
+      const start = from;
+      const page = await run((store) => rebuildPage(store, start, opts.pageSize));
+      changedNow += page.changed;
+      workoutDays += page.workoutDays;
+      if (page.latestDateKey > latest) latest = page.latestDateKey;
+      from = page.next;
+      await step('page', pass);
+    }
+    const published = await run((store) => publishRebuilt(store, latest));
+    await step('publish', pass);
+    changed += changedNow;
+    if (pass > 1 && changedNow === 0 && !published) return { passes: pass, changed, workoutDays };
+  }
+  throw new Error(`training was still changing after ${opts.maxPasses} passes`);
 }
 
 /**
@@ -883,9 +1012,11 @@ function rebuildIo(uid) {
       LEADERBOARD_FORMULA_VERSION: R.LEADERBOARD_FORMULA_VERSION,
     },
     async unit(expect, fn) {
-      let periods = [];
-      const committed = await db().runTransaction(async (tx) => {
+      return db().runTransaction(async (tx) => {
         const reader = transactionReader(tx);
+        // The job is left exactly as it is, for the current release, and when
+        // there is no positive authority.
+        await assertMayWritePrivate(reader);
         const snap = await tx.get(jobRef(uid));
         const job = snap.exists ? snap.data() : null;
         if (!isJobActive(job) || job.generation !== expect.generation || job.step !== expect.step) {
@@ -902,11 +1033,8 @@ function rebuildIo(uid) {
         }));
         await v2.flush();
         await lb.flush();
-        periods = lb.periodsNoted();
         return true;
       });
-      if (committed && periods.length) await lbFs.ensurePeriods(periods);
-      return committed;
     },
   };
 }
@@ -1026,20 +1154,8 @@ async function readPublishedSnapshot(uid) {
   return readSnapshotField(plainReader(), uid, SNAPSHOT_FIELD);
 }
 
-/** Removes every stale showcaseDays document for an athlete (rebuild hygiene). */
-async function pruneStaleDays(uid, keepIds) {
-  const q = await daysCol(uid).get();
-  const stale = q.docs.filter((d) => !keepIds.has(d.id));
-  const CHUNK = 400;
-  for (let i = 0; i < stale.length; i += CHUNK) {
-    const batch = db().batch();
-    for (const d of stale.slice(i, i + CHUNK)) batch.delete(d.ref);
-    await batch.commit();
-  }
-  return stale.length;
-}
-
 module.exports = {
+  bodyweightQuery,
   showcaseOnWorkoutWrite,
   showcaseOnWeightWrite,
   showcaseOnSexChange,
@@ -1050,6 +1166,7 @@ module.exports = {
   showcaseRebuildWorker,
   showcaseOnExerciseUnitWrite,
   rebuildIo,
+  handOverIfSuperseded,
   requestRebuildFor,
   runRebuildFor,
   jobRef,
@@ -1069,11 +1186,9 @@ module.exports = {
   refreshBodyweightTransactionally,
   weighInSinceDateKey,
   bodyweightResolver,
-  firestoreStore,
   transactionalStore,
-  rebuildAthlete,
+  rebuildV1,
   readPublishedSnapshot,
-  pruneStaleDays,
   daysCol,
   stateRef,
   publicRef,

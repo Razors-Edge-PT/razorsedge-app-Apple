@@ -23,6 +23,7 @@ import 'dart:async' show unawaited;
 import 'package:collection/collection.dart' show DeepCollectionEquality;
 import 'block_save_guard.dart';
 import 'block_exercise_defaults_repository.dart';
+import 'exercise_formula_preferences.dart';
 
 
 class Block_Planner extends StatefulWidget {
@@ -3238,7 +3239,7 @@ class _ExerciseCardState extends State<_ExerciseCard> {
 
     if (weight != null && reps != null) {
       setState(() {
-        _currentE1RM = PeriodizationModelUtils.calculateE1RM(weight, reps, 0.5);
+        _currentE1RM = PeriodizationModelUtils.calculateE1RM(weight, reps, 0.5, formula: PeriodizationModelUtils.formulaFor(widget.exerciseId, widget.exerciseName, uid: userId));
       });
     }
   }
@@ -5153,12 +5154,13 @@ class _ExerciseCardState extends State<_ExerciseCard> {
               ),
             ),
           ),
-          // E1RM display
-          Builder(builder: (_) {
+          // E1RM display, with the selected athlete's saved formula
+          ListenableBuilder(listenable: ExerciseFormulaPreferences.shared, builder: (_, __) {
+            ExerciseFormulaPreferences.shared.watch(userId);
             final w = double.tryParse(_maxWeightController.text);
             final r = double.tryParse(_maxRepsController.text);
             final display = (w != null && r != null)
-                ? "Avg E1RM: ${PeriodizationModelUtils.calculateE1RM(w, r, 0.5).toStringAsFixed(1)}kg"
+                ? "Avg E1RM: ${PeriodizationModelUtils.calculateE1RM(w, r, 0.5, formula: PeriodizationModelUtils.formulaFor(widget.exerciseId, widget.exerciseName, uid: userId)).toStringAsFixed(1)}kg"
                 : "Avg E1RM: –";
             return Text(display, style: TextStyle(color: Theme.of(context).colorScheme.onSurface.withOpacity(0.7), fontSize: 11));
           }),

@@ -12,7 +12,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:localtest222/WES2_controller.dart';
 import 'package:localtest222/WES2_hint_service.dart';
 import 'package:localtest222/WES2_models.dart';
+import 'package:localtest222/e1rm.dart';
 import 'package:localtest222/periodization_model_utils.dart';
+
+import 'support/fixed_formula.dart';
 
 const _exId = 'ex_press';
 const _exName = 'Seated Shoulder Dumbbell Press';
@@ -185,27 +188,41 @@ void main() {
               'state');
     });
 
-    test('replacing the prescriptions moves the fallback with them', () {
-      final Wes2SessionController c = _controller(
-        settings: _settings(),
-        prescriptions: <String, Wes2Prescriptions>{_exId: weightsOnly()},
-        row: _row(
-          exerciseId: _exId,
-          name: _exName,
-          sets: <Wes2SetState>[_set(0, w: 40, r: 8)],
-        ),
-      );
-      final double? before = c.rows.first.sets[0].rir.hintValue;
+    // 40 x 8 tops out at RIR 10: 75.8 kg with Brzycki, 65.1 kg with GoodLift.
+    // Both of the original prescriptions are past GoodLift's limit, so its
+    // case moves to a lighter one, which is not.
+    for (final (E1rmFormula formula, double weight, String change)
+        in const <(E1rmFormula, double, String)>[
+      (E1rmFormula.brzycki, 80, 'much heavier'),
+      (E1rmFormula.goodlift, 42, 'lighter'),
+    ]) {
+      group(formula.label, () {
+        useFormulaForTests(formula);
 
-      c.setPrescriptions(<String, Wes2Prescriptions>{
-        _exId: const Wes2Prescriptions(
-          sets: <Wes2PrescribedSet>[Wes2PrescribedSet(weight: 80)],
-        )
+        test('replacing the prescriptions moves the fallback with them', () {
+          final Wes2SessionController c = _controller(
+            settings: _settings(),
+            prescriptions: <String, Wes2Prescriptions>{_exId: weightsOnly()},
+            row: _row(
+              exerciseId: _exId,
+              name: _exName,
+              sets: <Wes2SetState>[_set(0, w: 40, r: 8)],
+            ),
+          );
+          final double? before = c.rows.first.sets[0].rir.hintValue;
+
+          c.setPrescriptions(<String, Wes2Prescriptions>{
+            _exId: Wes2Prescriptions(
+              sets: <Wes2PrescribedSet>[Wes2PrescribedSet(weight: weight)],
+            )
+          });
+
+          expect(c.rows.first.sets[0].rir.hintValue, isNotNull);
+          expect(c.rows.first.sets[0].rir.hintValue, isNot(before),
+              reason: 'a $change prescription implies a different RIR');
+        });
       });
-
-      expect(c.rows.first.sets[0].rir.hintValue, isNot(before),
-          reason: 'a much heavier prescription implies a different RIR');
-    });
+    }
   });
 
   // ───────────────────────────────────────────────────────────────────────────

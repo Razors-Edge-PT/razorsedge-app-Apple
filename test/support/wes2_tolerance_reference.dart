@@ -1,10 +1,11 @@
 // The Set 2+ E1RM tolerance rule, written the literal way.
 //
 // Deliberately not a call into the solver's search: it scores with the
-// unchanged formula, walks EVERY lattice member below the bounded candidates
-// down to the bottom, and applies the documented tie ladder itself. It has no
-// early stop and no skipping, so agreeing with it proves the production
-// shortcuts never change a result.
+// athlete's formula (leaving out reps it does not cover), walks EVERY lattice
+// member below the bounded candidates down to the bottom, and applies the
+// documented tie ladder itself. It has no early stop and skips no weights, so
+// agreeing with it proves the production shortcuts never change a result.
+import 'package:localtest222/e1rm.dart';
 import 'package:localtest222/increment_grid.dart';
 import 'package:localtest222/periodization_model_utils.dart';
 
@@ -28,6 +29,7 @@ class ToleranceReference {
 }
 
 ToleranceReference toleranceReference({
+  E1rmFormula formula = E1rmFormula.goodlift,
   required double target,
   required List<double> bounded,
   required List<int> reps,
@@ -44,8 +46,10 @@ ToleranceReference toleranceReference({
     ({double w, int r, double err})? top;
     for (final double w in weights) {
       for (final int r in reps) {
+        if (!formula.supports(r, rir)) continue;
         final double err = (PeriodizationModelUtils.calculateE1RM(
-                    toAbs == null ? w : toAbs(w), r.toDouble(), rir) -
+                    toAbs == null ? w : toAbs(w), r.toDouble(), rir,
+                    formula: formula) -
                 target)
             .abs();
         final ({double w, int r, double err})? t = top;

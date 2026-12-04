@@ -1,3 +1,4 @@
+import 'exercise_formula_preferences.dart';
 import 'dart:async';
 
 import 'package:firebase_auth/firebase_auth.dart';
@@ -335,6 +336,7 @@ class _Wes2ScreenState extends State<Wes2Screen> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    ExerciseFormulaPreferences.shared.addListener(_onFormulaChanged);
     // Each exercise's kg/lb display unit (block setting → published choice);
     // a unit saved from the cog or elsewhere re-renders the rows at once.
     ExerciseUnitRegistry.shared.addListener(_onUnitsChanged);
@@ -426,6 +428,7 @@ class _Wes2ScreenState extends State<Wes2Screen> with WidgetsBindingObserver {
   void dispose() {
     AurelianCommandBus.instance.unregister(_aurelianHandle);
     AurelianActionService.instance.unregisterWorkout(_actionPortHandle);
+    ExerciseFormulaPreferences.shared.removeListener(_onFormulaChanged);
     ExerciseUnitRegistry.shared.removeListener(_onUnitsChanged);
     _timerTicker?.cancel();
     _hintRunner.dispose();
@@ -839,6 +842,18 @@ class _Wes2ScreenState extends State<Wes2Screen> with WidgetsBindingObserver {
     } finally {
       if (mounted) setState(() => _retryInProgress = false);
     }
+  }
+
+  /// A formula was chosen here, in Block Planner 2 or on another device. The
+  /// rows' E1RMs change at once. Dropping the pass in flight means no hint
+  /// worked out with the old formula can land after the new ones. Entered
+  /// values never change.
+  void _onFormulaChanged() {
+    if (!mounted) return;
+    setState(() {});
+    _hintRunner.invalidateSettings();
+    // ignore: discarded_futures
+    _loadAndApplyHints();
   }
 
   /// Runs one hint pass through [Wes2HintLoadRunner].

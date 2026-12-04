@@ -21,7 +21,8 @@ const { buildShowcase } = require('../showcase/reducer');
 const { showcaseE1rm } = require('../showcase/e1rm_spec');
 const { pickBodyweightAsOf } = require('../showcase/bodyweight');
 const { reCoefficient, Sex, RE_POINTS_FORMULA_VERSION } = require('../showcase/re_points');
-const { parseArgs, sameSnapshotV2 } = require('../scripts/backfill_profile_showcase_v2');
+const { parseArgs } = require('../scripts/backfill_profile_showcase_v2');
+const { sameDerived } = require('../showcase/replay_check');
 
 const ID = {
   bench: 'AmfUWbF1DH3I7qPAdh5k',
@@ -549,14 +550,18 @@ test('the public snapshot carries no sex and no bodyweight for ordinary lifts', 
 });
 
 test('golden: the sample snapshot the Dart suite parses is exactly what the server builds', () => {
-  const golden = require('./fixtures/showcase_v2_sample.json');
   const { SAMPLE_HISTORY, SAMPLE_WEIGH_INS } = require('./fixtures/showcase_v2_sample_input');
   const bw = weighIns(SAMPLE_WEIGH_INS);
   const snap = buildShowcaseV2(SAMPLE_HISTORY, {
     bodyweightByDate: bwByDateFor(SAMPLE_HISTORY, bw),
     sex: Sex.MALE,
   });
-  assert.deepStrictEqual(JSON.parse(JSON.stringify(snap)), golden);
+  if (process.env.UPDATE_FIXTURES) {
+    require('node:fs').writeFileSync(require.resolve('./fixtures/showcase_v2_sample.json'),
+      JSON.stringify(snap, null, 2) + '\n');
+  }
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(snap)), JSON.parse(
+    require('node:fs').readFileSync(require.resolve('./fixtures/showcase_v2_sample.json'), 'utf8')));
 });
 
 // ── Backfill helpers ────────────────────────────────────────────────────────
@@ -570,9 +575,12 @@ test('V2 backfill: dry run by default; apply and verify are exclusive', () => {
   assert.strictEqual(parseArgs(['--uid', 'u1', '--apply']).uid, 'u1');
 });
 
-test('V2 backfill: comparison ignores key order and the mirror stamp', () => {
+test('verification ignores key order and write stamps, and nothing else', () => {
   const a = { schema: 'profileShowcaseV2', categories: { x: { a: 1, b: 2 } }, updatedAtMs: 1 };
   const b = { categories: { x: { b: 2, a: 1 } }, schema: 'profileShowcaseV2', updatedAtMs: 2 };
-  assert.ok(sameSnapshotV2(a, b));
-  assert.ok(!sameSnapshotV2(a, { schema: 'profileShowcaseV2', categories: { x: { a: 1, b: 3 } } }));
+  assert.ok(sameDerived(a, b));
+  assert.ok(sameDerived({ units: 1, updatedAt: 'now' }, { units: 1 }));
+  assert.ok(!sameDerived(a, { schema: 'profileShowcaseV2', categories: { x: { a: 1, b: 3 } } }));
+  assert.ok(!sameDerived(a, { schema: 'profileShowcaseV2', categories: { x: { a: 1 } } }));
+  assert.ok(!sameDerived(a, null));
 });

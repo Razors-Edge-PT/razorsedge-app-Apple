@@ -1,3 +1,4 @@
+import 'exercise_formula_preferences.dart';
 import 'units/exercise_unit_registry.dart';
 import 'units/weight_unit.dart';
 import 'package:flutter/material.dart';
@@ -39,6 +40,7 @@ class _WorkoutDetailsScreenState extends State<WorkoutDetailsScreen> {
 
   @override
   void dispose() {
+    ExerciseFormulaPreferences.shared.removeListener(_onUnitsChanged);
     ExerciseUnitRegistry.shared.removeListener(_onUnitsChanged);
     super.dispose();
   }
@@ -51,6 +53,8 @@ class _WorkoutDetailsScreenState extends State<WorkoutDetailsScreen> {
   void initState() {
     super.initState();
     // Loads are shown in each exercise's unit; rebuild when a unit arrives.
+    ExerciseFormulaPreferences.shared.watch(FirebaseAuth.instance.currentUser?.uid);
+    ExerciseFormulaPreferences.shared.addListener(_onUnitsChanged);
     ExerciseUnitRegistry.shared.addListener(_onUnitsChanged);
     _fetchAllWorkouts(); // Fetch all workouts when the screen is initialized
   }
@@ -150,27 +154,18 @@ class _WorkoutDetailsScreenState extends State<WorkoutDetailsScreen> {
                         final int setIndex = entry.key + 1; // Set index starts from 1
                         final set = entry.value;
 
-                        // ✅ Calculate E1RM using the hybrid formula
+                        final formula = PeriodizationModelUtils.formulaFor(exercise.id, exercise.name, uid: FirebaseAuth.instance.currentUser?.uid);
                         double weight = set.weight ?? 0.0;
                         double reps = (set.reps ?? 0).toDouble();  // ✅ Convert safely by defaulting to 0
                         double rir = set.rir ?? 0.0;
-                        double totalReps = reps + rir;
+                        final e1rm = formula.estimate(weight, reps, rir);
 
-                        double e1rm = (totalReps <= 6)
-                            ? (weight * (36 / (37 - totalReps))) // Brzycki for low reps
-                            : (weight * (1 + (0.0333 * totalReps))); // Epley for high reps
-
-// ✅ Find the highest E1RM in this workout using the hybrid formula
                         double highestE1RM = exercise.sets
                             .map((s) {
                           double sWeight = s.weight ?? 0.0;
                           double sReps = (s.reps ?? 0).toDouble();
                           double sRIR = s.rir ?? 0.0;
-                          double sTotalReps = sReps + sRIR;
-
-                          return (sTotalReps <= 6)
-                              ? (sWeight * (36 / (37 - sTotalReps))) // Brzycki for low reps
-                              : (sWeight * (1 + (0.0333 * sTotalReps))); // Epley for high reps
+                          return formula.estimate(sWeight, sReps, sRIR) ?? 0.0;
                         })
                             .reduce((a, b) => a > b ? a : b); // ✅ Find max E1RM safely
 
@@ -189,7 +184,7 @@ class _WorkoutDetailsScreenState extends State<WorkoutDetailsScreen> {
                             title: Text('Set $setIndex'),
                             subtitle: Text(
                               'W:${formatWeightKg(set.weight ?? 0.0, _unitOf(exercise.id), maxDecimals: 3)} X ${set.reps} Reps, RIR: ${set.rir} | '
-                                  'E1RM: ${formatWeightKg(e1rm, _unitOf(exercise.id))}',
+                                  'E1RM: ${e1rm == null ? '—' : formatWeightKg(e1rm, _unitOf(exercise.id))}',
                               style: TextStyle(
                                 fontSize: 14,
                                 fontWeight: e1rm == highestE1RM ? FontWeight.bold : FontWeight.normal, // ✅ Bold for highest E1RM

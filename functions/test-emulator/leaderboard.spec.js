@@ -12,6 +12,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
 
+const { activateScoring, setClock } = require('./helpers/activation');
+
 const BENCH = 'AmfUWbF1DH3I7qPAdh5k';
 const SQUAT = 'heeBViVINHO6tUScSd6y';
 const SUMO = '10pEctikt6PP8eAg9Eip';
@@ -20,7 +22,7 @@ let showcase;
 let lb;
 let reCoefficient;
 
-test.before(() => {
+test.before(async () => {
   assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'run through `npm run test:emulator`');
   if (!admin.apps.length) {
     admin.initializeApp({ projectId: process.env.GCLOUD_PROJECT || 'rules-test' });
@@ -28,6 +30,9 @@ test.before(() => {
   showcase = require('../showcase/firestore_store');
   lb = require('../leaderboard/firestore_store');
   reCoefficient = require('../showcase/re_points').reCoefficient;
+  await activateScoring();
+  // These tests train in September 2026, so that month must still be live.
+  setClock('2026-09-25');
 });
 
 const db = () => admin.firestore();
@@ -50,7 +55,14 @@ async function wipe(uid) {
   await showcase.jobRef(uid).delete().catch(() => {});
 }
 
+/**
+ * Every athlete here has an account (users/{uid}). A missing account is never
+ * shown on a board (CR05.b).
+ */
+const account = (uid) => db().collection('users').doc(uid).set({}, { merge: true });
+
 async function weighIn(uid, dateKey, weight) {
+  await account(uid);
   const [y, m, d] = dateKey.split('-').map(Number);
   return db().collection('users').doc(uid).collection('weights')
     .add({ weight, unit: 'kg', tod: 'am', timestamp: admin.firestore.Timestamp.fromMillis(Date.UTC(y, m - 1, d, 0, 0, 0)) });
@@ -58,6 +70,7 @@ async function weighIn(uid, dateKey, weight) {
 
 /** What showcaseOnWorkoutWrite does for one workout write. */
 async function logWorkout(uid, dateKey, data) {
+  await account(uid);
   const ref = db().collection('users').doc(uid).collection('workouts').doc(dateKey);
   if (data) await ref.set(data);
   else await ref.delete();
@@ -194,10 +207,13 @@ test('ranked query: server ordering, deterministic ties, pagination', async () =
   }
 });
 
-test('identity change updates the current month and all time only; deletion withdraws live entries', async () => {
+test('identity change updates the current month and all time only; losing just the public profile withdraws live entries', async () => {
   const uid = freshUid();
   const current = lb.currentPeriodKey();
   try {
+    // The account still exists. Deleting the whole account also removes
+    // completed months: see leaderboard_formula_cutover.spec.js.
+    await db().collection('users').doc(uid).set({ sex: 'M' });
     await lb.entryRef(current, uid).set({ uid, username: 'old', totalPointsUnits: 10 });
     await lb.entryRef('2026-08', uid).set({ uid, username: 'old', totalPointsUnits: 10 });
     await db().collection('users_public').doc(uid).set({ username: 'new', photoURL: 'https://p/n.jpg' });
@@ -206,7 +222,7 @@ test('identity change updates the current month and all time only; deletion with
     assert.equal((await lb.entryRef('2026-08', uid).get()).data().username, 'old', 'history keeps its snapshot');
 
     await db().collection('users_public').doc(uid).delete();
-    await firePublic(uid, { username: 'new' }, null);
+    assert.equal(await firePublic(uid, { username: 'new' }, null), 'withdrawn');
     assert.equal((await lb.entryRef(current, uid).get()).exists, false);
     assert.equal((await lb.entryRef('all_time', uid).get()).exists, false);
     assert.equal((await lb.entryRef('2026-08', uid).get()).exists, true);

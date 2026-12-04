@@ -39,6 +39,7 @@ const {
   entryWriteAffectsMedals,
 } = require('./medals');
 const { LEADERBOARD_FORMULA_VERSION, ALL_TIME_PERIOD } = require('./reducer');
+const { BoardState, boardStateOf } = require('./board_formula');
 const { RE_POINTS_FORMULA_VERSION } = require('../showcase/re_points');
 
 function db() {
@@ -57,15 +58,49 @@ function serverTime() {
   return admin.firestore.FieldValue.serverTimestamp();
 }
 
-/** The bounded podium query of one category (composite index per category). */
-function podiumQuery(periodKey, category) {
+/**
+ * The bounded podium query of one category (composite index per category),
+ * among entries of [formulaVersion] (default: this code's).
+ */
+function podiumQuery(periodKey, category, formulaVersion = LEADERBOARD_FORMULA_VERSION) {
   return entriesCol(periodKey)
-    .where('formulaVersion', '==', LEADERBOARD_FORMULA_VERSION)
+    .where('formulaVersion', '==', formulaVersion)
     .orderBy(`medalRankKeys.${category}`)
     .limit(PLACES);
 }
 
 const entryOf = (d) => Object.assign({ uid: d.id }, d.data());
+
+/**
+ * The formulas [periodKey]'s medals are awarded under: the ones its entries
+ * use. On a board that is not open to this code's formula (board_formula.js),
+ * that formula would match no entry and erase every medal, for example when
+ * one athlete opts out of a completed month. Null when such a board has
+ * neither medals nor an entry that names its formula.
+ *
+ * A closed month keeps the awards it closed with. Privacy can move others up,
+ * but a month that closed with no awards never gains any.
+ */
+async function medalFormulas(periodKey, tx, prev) {
+  // Medals are worked out only from entries. A closed month's entries change
+  // only for privacy, or when its closer finalises them (closer.js), which
+  // writes its medals with them.
+  const { state } = await boardStateOf(periodKey, tx);
+  if (state === BoardState.OPEN) {
+    return { formulaVersion: LEADERBOARD_FORMULA_VERSION, rePointsFormulaVersion: RE_POINTS_FORMULA_VERSION };
+  }
+  // The published awards name their formula. It is the right one even if an
+  // old entry (such as a deleted account's) was left on an earlier formula.
+  if (prev && typeof prev.formulaVersion === 'string') {
+    return { formulaVersion: prev.formulaVersion, rePointsFormulaVersion: prev.rePointsFormulaVersion || null };
+  }
+  if (state === BoardState.ARCHIVED) return null;
+  const any = await tx.get(entriesCol(periodKey).limit(1));
+  const formulaVersion = any.empty ? null : any.docs[0].get('formulaVersion');
+  if (typeof formulaVersion !== 'string') return null;
+  const re = /-re(\d+)-/.exec(formulaVersion);
+  return { formulaVersion, rePointsFormulaVersion: re ? Number(re[1]) : null };
+}
 
 /**
  * Recomputes [periodKey]'s snapshot in one transaction. With [change]
@@ -79,20 +114,18 @@ async function refreshMedals(periodKey, change) {
     const ref = medalsRef(periodKey);
     const prevSnap = await tx.get(ref);
     const prev = prevSnap.exists ? prevSnap.data() : null;
-    if (change && !entryWriteAffectsMedals(change.before, change.after, prev, LEADERBOARD_FORMULA_VERSION)) {
+    const formulas = await medalFormulas(periodKey, tx, prev);
+    if (!formulas) return { path: 'unchanged', revision: prev && prev.revision };
+    if (change && !entryWriteAffectsMedals(change.before, change.after, prev, formulas.formulaVersion)) {
       return { path: 'unaffected' };
     }
     const candidates = {};
     for (const k of CATEGORY_KEYS) {
-      const q = await tx.get(podiumQuery(periodKey, k));
+      const q = await tx.get(podiumQuery(periodKey, k, formulas.formulaVersion));
       candidates[k] = q.docs.map(entryOf);
     }
     const categories = allocateMedals(candidates, { allTime: periodKey === ALL_TIME_PERIOD });
-    const next = medalSnapshot(periodKey, categories, {
-      formulaVersion: LEADERBOARD_FORMULA_VERSION,
-      rePointsFormulaVersion: RE_POINTS_FORMULA_VERSION,
-      prev,
-    });
+    const next = medalSnapshot(periodKey, categories, { ...formulas, prev });
     if (!next) return { path: 'unchanged', revision: prev && prev.revision };
     tx.set(ref, Object.assign({}, next, { updatedAt: serverTime() }));
     return { path: 'written', revision: next.revision };

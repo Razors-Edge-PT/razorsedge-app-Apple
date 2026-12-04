@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:provider/provider.dart';
@@ -5,6 +7,7 @@ import 'user_context.dart';
 import 'coach_home_screen.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'profile_page.dart';
+import 'social/buddy_scores.dart';
 
 // Local model
 class UserHit {
@@ -615,7 +618,10 @@ class ApproveRequestsScreen extends StatelessWidget {
                 else
                   FutureBuilder<Map<String, Map<String, dynamic>>>(
                     future: _getPublicProfiles(buddyUids),
-                    builder: (context, pubSnap) {
+                    // Names never wait for scores, which need a connection.
+                    builder: (context, pubSnap) => OfficialScoresBuilder(
+                    uids: buddyUids,
+                    builder: (context, officialUnits) {
                       final publicByUid = pubSnap.data ?? const <String, Map<String, dynamic>>{};
 
                       // Build a sortable list combining entries + public profiles
@@ -626,26 +632,22 @@ class ApproveRequestsScreen extends StatelessWidget {
                         final status = (v['status'] ?? 'accepted').toString(); // 👈 default accepted for old data
 
                         final public = publicByUid[uid] ?? const {};
-                        final rp = public['rePoints'];
-                        final rePoints = (rp is num) ? rp.toDouble() : 0.0; // default 0 if missing
 
                         return {
                           'uid': uid,
                           'email': email,
                           'public': public,
-                          'rePoints': rePoints,
+                          'units': officialUnits[uid] ?? 0, // 0 = no official score
                           'status': status, // 👈 carry status forward
                         };
                       }).toList()
-                      // Sort: RE points desc; tie-break by username asc for stability
+                      // Official All Time score desc; tie-break by username asc
                         ..sort((a, b) {
-                          final ar = (a['rePoints'] as double);
-                          final br = (b['rePoints'] as double);
-                          if (br.compareTo(ar) != 0) return br.compareTo(ar);
-
-                          final au = ((a['public'] as Map)['username'] ?? '').toString();
-                          final bu = ((b['public'] as Map)['username'] ?? '').toString();
-                          return au.toLowerCase().compareTo(bu.toLowerCase());
+                          ({int units, String username}) keyOf(Map<String, dynamic> m) => (
+                                units: m['units'] as int,
+                                username: ((m['public'] as Map)['username'] ?? '').toString(),
+                              );
+                          return compareBuddies(keyOf(a), keyOf(b));
                         });
 
 
@@ -658,7 +660,6 @@ class ApproveRequestsScreen extends StatelessWidget {
                           final athleteUid = item['uid'] as String;
                           final email      = (item['email'] ?? '').toString();
                           final public     = item['public'] as Map<String, dynamic>;
-                          final rePoints   = (item['rePoints'] as double);
 
 // Pull public profile (username/fullName) with sensible fallbacks
                           final username = (public['username'] ?? '').toString().trim().isNotEmpty
@@ -666,9 +667,7 @@ class ApproveRequestsScreen extends StatelessWidget {
                               : (email.isNotEmpty ? email : athleteUid);
                           final fullName = (public['fullName'] ?? '').toString().trim();
 
-                          final rePointsStr = (rePoints > 0)
-                              ? 'RE Pts: ${rePoints.toStringAsFixed(0)}'
-                              : 'RE Pts: —';
+                          final rePointsStr = buddyScoreLabel(item['units'] as int);
 
                           final status = (item['status'] as String?) ?? 'accepted';
 
@@ -752,6 +751,7 @@ class ApproveRequestsScreen extends StatelessWidget {
                         },
                       );
                     },
+                    ),
                   ),
 
               ],

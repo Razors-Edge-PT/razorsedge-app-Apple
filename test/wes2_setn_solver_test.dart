@@ -1,4 +1,7 @@
+import 'dart:math' as math;
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:localtest222/e1rm.dart';
 import 'package:localtest222/wes2_setn_solver.dart';
 import 'package:localtest222/increment_grid.dart';
 import 'package:localtest222/periodization_model_utils.dart';
@@ -11,6 +14,12 @@ import 'support/wes2_tolerance_reference.dart';
 /// They pin the candidate BOUNDS (which weights and reps are legal), the
 /// SCORING rule (minimum absolute E1RM error), and the deterministic TIE
 /// ladder — the three things the cascade depends on.
+///
+/// The worked examples were made with Brzycki, the curve in use up to 25 total
+/// reps before GoodLift, and still use it, so every one of their numbers is
+/// unchanged. The last group pins GoodLift, the default, and the sweeps run
+/// every formula.
+E1rmFormula curve = E1rmFormula.brzycki;
 
 /// Brute-force reference implementation, written independently of the solver.
 /// Used to prove the solver's pick really is the global minimum-error pairing.
@@ -29,7 +38,8 @@ import 'support/wes2_tolerance_reference.dart';
     final absW = toAbsolute == null ? w : toAbsolute(w);
     for (final r in reps) {
       final e =
-          PeriodizationModelUtils.calculateE1RM(absW, r.toDouble(), thisRir);
+          PeriodizationModelUtils.calculateE1RM(absW, r.toDouble(), thisRir,
+              formula: curve);
       final err = (e - targetE1rm).abs();
       if (err < bestErr) {
         bestErr = err;
@@ -43,9 +53,12 @@ import 'support/wes2_tolerance_reference.dart';
 }
 
 double _e1rm(double w, int r, double rir) =>
-    PeriodizationModelUtils.calculateE1RM(w, r.toDouble(), rir);
+    PeriodizationModelUtils.calculateE1RM(w, r.toDouble(), rir,
+        formula: curve);
 
 void main() {
+  tearDown(() => curve = E1rmFormula.brzycki);
+
   final grid25 = IncrementGrid(primary: 2.5);
 
   List<double> weightsFor(double prev, double? prevActualRir,
@@ -66,6 +79,7 @@ void main() {
     double Function(double)? toAbsolute,
   }) =>
       Wes2SetNSolver.choose(
+        formula: curve,
         targetE1rm: target,
         weightCandidates: weights,
         repCandidates: reps,
@@ -647,6 +661,7 @@ void main() {
       double Function(double)? toAbsolute,
     }) =>
         Wes2SetNSolver.chooseExpandingDown(
+          formula: curve,
           targetE1rm: target,
           weightCandidates: weights ??
               Wes2SetNSolver.weightCandidates(
@@ -929,35 +944,53 @@ void main() {
       expect(bottom.weight, 0.0);
     });
 
-    test('the formula break at 25 total reps does not end the search early',
-        () {
-      // 25 reps scores 3.0 × load but 26 only 1.866 ×. At the bounded floor of
-      // 60 the LAST rep is already under the target, yet 40 x 25 is exact.
-      final Wes2SetNChoice c = expand(
-        target: 120,
-        prevWeight: 100,
-        reps: const <int>[24, 25, 26],
-        preferredRep: 25,
-        grid: IncrementGrid(primary: 20),
-      )!;
-      expect(_e1rm(60, 26, 0), lessThan(120));
-      expect((c.weight, c.reps), (40.0, 25));
-      expect(c.error, closeTo(0, 1e-9));
+    test('reps Brzycki does not cover never win or end the search early', () {
+      // The old curve dropped from 3.0 x load at 25 reps to 1.866 x at 26. No
+      // curve does now, but Brzycki stops below 37. At 40 kg, 35 reps (18 x)
+      // is exactly 720, with reps on either side that have no estimate.
+      for (final List<int> reps in const <List<int>>[
+        <int>[35, 36, 37, 38],
+        <int>[38, 37, 36, 35],
+      ]) {
+        final Wes2SetNChoice c = expand(
+          target: 720,
+          prevWeight: 100,
+          reps: reps,
+          preferredRep: 35,
+          grid: IncrementGrid(primary: 20),
+        )!;
+        expect((c.weight, c.reps), (40.0, 35));
+        expect(c.error, closeTo(0, 1e-9));
+      }
+      expect(
+          expand(target: 720, prevWeight: 100, reps: const <int>[37, 38]),
+          isNull,
+          reason: 'nothing to suggest, not a made-up pairing');
     });
 
     test('E1RM is proportional to load, which the shortcuts rely on', () {
-      for (final double rir in const <double>[-1, 0, 0.5, 3, 10]) {
-        for (int r = 1; r <= 45; r++) {
-          final double perKg = _e1rm(1, r, rir);
-          expect(perKg, greaterThan(0));
-          for (final double w in const <double>[2.5, 147.5, 9999]) {
-            expect(_e1rm(w, r, rir), closeTo(w * perKg, 1e-6 * w));
+      for (final E1rmFormula f in E1rmFormula.values) {
+        curve = f;
+        for (final double rir in const <double>[-1, 0, 0.5, 3, 10]) {
+          for (int r = 1; r <= 45; r++) {
+            // Only Brzycki runs out in this range, and only from 37.
+            final bool covered =
+                f != E1rmFormula.brzycki || math.max(1, r + rir) < 37;
+            final double perKg = _e1rm(1, r, rir);
+            expect(perKg, covered ? greaterThan(0) : 0,
+                reason: '${f.name} $r @ $rir');
+            for (final double w in const <double>[2.5, 147.5, 9999]) {
+              expect(_e1rm(w, r, rir), closeTo(w * perKg, 1e-6 * w));
+            }
           }
         }
       }
     });
 
-    test('matches a literal weight-by-weight search on every swept case', () {
+    for (final E1rmFormula f in E1rmFormula.values) {
+    test('${f.name}: matches a literal weight-by-weight search on every '
+        'swept case', () {
+      curve = f;
       final Map<ToleranceOutcome, int> seen = <ToleranceOutcome, int>{};
       int mostSteps = 0;
       double bodyweight(double added) => 80.0 + added;
@@ -972,7 +1005,8 @@ void main() {
       ];
       final List<(List<int>, int)> repSets = <(List<int>, int)>[
         for (final int r in const <int>[1, 2, 8, 20]) (<int>[r], r),
-        for (final int p in const <int>[1, 7, 22])
+        // 29-39 runs past where Brzycki stops.
+        for (final int p in const <int>[1, 7, 22, 34])
           (Wes2SetNSolver.repCandidates(preferredRep: p), p),
       ];
 
@@ -998,6 +1032,7 @@ void main() {
                     final double target =
                         (isBw ? bodyweight(prevW) : prevW) * factor;
                     final ToleranceReference ref = toleranceReference(
+                      formula: f,
                       target: target,
                       bounded: bounded,
                       reps: reps,
@@ -1010,6 +1045,7 @@ void main() {
                     );
                     Wes2SetNChoice run(List<double> w, List<int> r) =>
                         Wes2SetNSolver.chooseExpandingDown(
+                          formula: f,
                           targetE1rm: target,
                           weightCandidates: w,
                           repCandidates: r,
@@ -1069,27 +1105,40 @@ void main() {
       }
       expect(mostSteps, greaterThan(50), reason: 'long expansions covered');
     });
+    }
 
     test('a mistyped load stays cheap and still ends on a valid weight', () {
       // Stepping 2.5 kg at a time from 1e9 would take hundreds of millions of
       // steps. Beyond about 1e10 a single step is too small to register.
-      for (final double prev in const <double>[1e6, 1e9, 1e12, 1e15]) {
-        for (final List<int> reps in <List<int>>[
-          const <int>[2],
-          Wes2SetNSolver.repCandidates(preferredRep: 1),
-        ]) {
-          scored.clear();
-          final Wes2SetNChoice c = expand(
-            target: 9999, // the cascade's own upper limit
-            prevWeight: prev,
-            reps: reps,
-            rir: 3,
-            keep: (w) => w > 0,
-          )!;
-          expect(Wes2SetNSolver.isWithinTolerance(c.error), isTrue,
-              reason: '$prev $reps → $c');
-          expect(grid25.contains(c.weight), isTrue, reason: '$c');
-          expect(scored.length, lessThan(20000), reason: '$prev $reps');
+      for (final E1rmFormula f in E1rmFormula.values) {
+        curve = f;
+        for (final double prev in const <double>[1e6, 1e9, 1e12, 1e15]) {
+          for (final List<int> reps in <List<int>>[
+            const <int>[2],
+            Wes2SetNSolver.repCandidates(preferredRep: 1),
+          ]) {
+            scored.clear();
+            final Wes2SetNChoice c = expand(
+              target: 9999, // the cascade's own upper limit
+              prevWeight: prev,
+              reps: reps,
+              rir: 3,
+              keep: (w) => w > 0,
+            )!;
+            final String why = '${f.name} $prev $reps → $c';
+            if (f == E1rmFormula.brzycki) {
+              expect(Wes2SetNSolver.isWithinTolerance(c.error), isTrue,
+                  reason: why);
+            }
+            // The other curves need not land within 1.2 here. Two neighbouring weights are one step apart, so the closest is
+            // never further than half a step's E1RM.
+            final double half = _e1rm(2.5, reps.reduce(math.max), 3) / 2;
+            expect(c.error,
+                lessThanOrEqualTo(math.max(1.2, half) + 1e-9),
+                reason: why);
+            expect(grid25.contains(c.weight), isTrue, reason: why);
+            expect(scored.length, lessThan(20000), reason: why);
+          }
         }
       }
     });
@@ -1118,6 +1167,84 @@ void main() {
               reps: const <int>[],
               preferredRep: 1),
           isNull);
+    });
+
+    // Expected values come from a separate 60-digit reference, which also
+    // reproduces every Brzycki number above.
+    group('with GoodLift, the default', () {
+      setUp(() => curve = E1rmFormula.goodlift);
+
+      test('the solver scores with GoodLift when no formula is given', () {
+        final Wes2SetNChoice c = Wes2SetNSolver.choose(
+          targetE1rm: 166,
+          weightCandidates: const <double>[147.5],
+          repCandidates: const <int>[2],
+          thisRir: 3,
+          preferredRep: 2,
+          previousResolvedDisplayWeight: 170,
+        )!;
+        expect(c.e1rm, closeTo(165.655759, 1e-6));
+      });
+
+      test('bench press: still 147.5, now as the closest valid weight', () {
+        final double target = _e1rm(170, 1, 0.5) - 5.5;
+        expect(target, closeTo(166.893839, 1e-6));
+        final Wes2SetNChoice c = expand(
+          target: target,
+          prevWeight: 170,
+          prevActualRir: 0.5,
+          reps: const <int>[2],
+          rir: 3,
+        )!;
+        expect((c.weight, c.reps), (147.5, 2));
+        expect(c.e1rm, closeTo(165.655759, 1e-6));
+        // Nothing on this grid is within 1.2 kg. The tolerance is a target,
+        // so the closest weight is still suggested.
+        expect(c.error, closeTo(1.238080, 1e-6));
+        expect(Wes2SetNSolver.isWithinTolerance(c.error), isFalse);
+        expect((_e1rm(150, 2, 3) - target).abs(), closeTo(1.569645, 1e-6));
+      });
+
+      test('bench press: a 1.25 kg secondary reaches 148.75, in tolerance',
+          () {
+        final Wes2SetNChoice c = expand(
+          target: _e1rm(170, 1, 0.5) - 5.5,
+          prevWeight: 170,
+          prevActualRir: 0.5,
+          reps: const <int>[2],
+          rir: 3,
+          grid: IncrementGrid(primary: 2.5, secondary: 1.25),
+        )!;
+        expect(c.weight, 148.75);
+        expect(c.error, closeTo(0.165782, 1e-6));
+      });
+
+      test('the R-1 example no longer needs a big weight drop', () {
+        final double target = _e1rm(67.5, 12, 1) - 5.5;
+        expect(target, closeTo(90.673354, 1e-6));
+        final Wes2SetNChoice c = expand(
+          target: target,
+          prevWeight: 67.5,
+          prevActualRir: 1,
+          reps: Wes2SetNSolver.repCandidates(preferredRep: 12),
+          preferredRep: 12,
+        )!;
+        expect((c.weight, c.reps), (67.5, 11));
+        expect(c.error, closeTo(0.102508, 1e-6));
+      });
+
+      test('reps and weight move together', () {
+        final Wes2SetNChoice c = choose(
+          target: _e1rm(37.5, 7, 2) - 0.8,
+          weights: weightsFor(37.5, null),
+          reps: Wes2SetNSolver.repCandidates(preferredRep: 7),
+          rir: 2,
+          preferredRep: 7,
+          prevWeight: 37.5,
+        )!;
+        expect((c.weight, c.reps), (35.0, 9));
+        expect(c.error, closeTo(0.351379, 1e-6));
+      });
     });
   });
 }

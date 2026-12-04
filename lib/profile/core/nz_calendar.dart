@@ -20,6 +20,18 @@ String nzPeriodKey(DateTime now) {
       '${local.month.toString().padLeft(2, '0')}';
 }
 
+/// The `YYYY-MM-DD` day it is in New Zealand at the instant [at], whatever
+/// zone this device is in. The server reads an instant the same way
+/// (`localDateKey(…, 'Pacific/Auckland')`), so a record saved at 13:00 UTC on
+/// 30 November is on 1 December on every device (CR09.c).
+String nzDateKeyOf(DateTime at) {
+  final DateTime utc = at.toUtc();
+  final DateTime local = utc.add(_nzOffset(utc));
+  return '${local.year.toString().padLeft(4, '0')}-'
+      '${local.month.toString().padLeft(2, '0')}-'
+      '${local.day.toString().padLeft(2, '0')}';
+}
+
 /// The instant (UTC) the next New Zealand month begins after [now].
 DateTime nextNzMonthStart(DateTime now) {
   final DateTime utc = now.toUtc();

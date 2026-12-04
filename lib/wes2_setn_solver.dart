@@ -28,6 +28,7 @@ library;
 
 import 'dart:math' as math;
 
+import 'e1rm.dart';
 import 'increment_grid.dart';
 import 'periodization_model_utils.dart';
 
@@ -90,6 +91,7 @@ class Wes2SetNSolver {
   /// [constrainedReps] wins outright; otherwise the inverse at
   /// [absoluteWeight]; otherwise [fallbackReps] (the previous set's reps) or 8.
   static Wes2SetNCentre centre({
+    E1rmFormula formula = E1rmFormula.goodlift,
     int? constrainedReps,
     required double targetE1rm,
     required double? absoluteWeight,
@@ -117,7 +119,7 @@ class Wes2SetNSolver {
       targetE1RM: targetE1rm,
       weight: w,
       baseWeight: w,
-      rir: thisRir,
+      rir: thisRir, formula: formula,
     );
     if (!raw.isFinite || raw <= 0) {
       return Wes2SetNCentre(fallback, Wes2CentreSource.fallback);
@@ -263,8 +265,10 @@ class Wes2SetNSolver {
   /// deterministic. Step 3 keeps the lower rep count, matching the tie-break the
   /// previous WES rep selector used.
   ///
-  /// Returns null when either candidate list is empty.
+  /// Returns null when either candidate list is empty, or when [formula]
+  /// supports none of the reps.
   static Wes2SetNChoice? choose({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required double targetE1rm,
     required List<double> weightCandidates,
     required List<int> repCandidates,
@@ -283,7 +287,8 @@ class Wes2SetNSolver {
       final absW = toAbsolute == null ? w : toAbsolute(w);
       for (final r in repCandidates) {
         final e1rm =
-            PeriodizationModelUtils.calculateE1RM(absW, r.toDouble(), thisRir);
+            PeriodizationModelUtils.calculateE1RM(absW, r.toDouble(), thisRir, formula: formula);
+        if (e1rm <= 0) continue;
         final err = (e1rm - targetE1rm).abs();
         final repDist = (r - preferredRep).abs().toDouble();
         final weightDist = (w - previousResolvedDisplayWeight).abs();
@@ -345,8 +350,8 @@ class Wes2SetNSolver {
   ///
   /// E1RM is load × f(reps + RIR), so for any one rep count a lighter weight
   /// always scores lower, and the same reps score highest and lowest at every
-  /// weight. Those two reps are found by scoring, not from the rep order: f
-  /// drops sharply where the formula changes at 25 total reps.
+  /// weight. Those two reps are found by scoring, not from the rep order, and
+  /// only among reps [formula] supports (Brzycki stops below 37 total reps).
   ///
   ///  * Once the highest-scoring rep is at or below the target, every lighter
   ///    weight is further from it, so the search stops.
@@ -361,6 +366,7 @@ class Wes2SetNSolver {
   /// every lighter one. [toAbsolute] must never turn a lighter weight into a
   /// heavier load.
   static Wes2SetNChoice? chooseExpandingDown({
+    E1rmFormula formula = E1rmFormula.goodlift,
     required double targetE1rm,
     required List<double> weightCandidates,
     required List<int> repCandidates,
@@ -378,7 +384,7 @@ class Wes2SetNSolver {
           thisRir: thisRir,
           preferredRep: preferredRep,
           previousResolvedDisplayWeight: previousResolvedDisplayWeight,
-          toAbsolute: toAbsolute,
+          toAbsolute: toAbsolute, formula: formula,
         );
 
     final Wes2SetNChoice? bounded = search(weightCandidates);
@@ -389,13 +395,16 @@ class Wes2SetNSolver {
     }
 
     double score(double w, int r) => PeriodizationModelUtils.calculateE1RM(
-        toAbsolute == null ? w : toAbsolute(w), r.toDouble(), thisRir);
+        toAbsolute == null ? w : toAbsolute(w), r.toDouble(), thisRir, formula: formula);
     bool keep(double w) => keepCandidate == null || keepCandidate(w);
 
     double cursor = weightCandidates.reduce(math.min);
-    int lowestRep = repCandidates.first;
-    int highestRep = repCandidates.first;
-    for (final r in repCandidates) {
+    // Never empty: the bounded search above found a supported rep.
+    final List<int> supportedReps =
+        repCandidates.where((r) => formula.supports(r, thisRir)).toList();
+    int lowestRep = supportedReps.first;
+    int highestRep = lowestRep;
+    for (final r in supportedReps) {
       if (score(cursor, r) < score(cursor, lowestRep)) lowestRep = r;
       if (score(cursor, r) > score(cursor, highestRep)) highestRep = r;
     }

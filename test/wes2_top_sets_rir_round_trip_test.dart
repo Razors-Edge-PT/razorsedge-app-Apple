@@ -134,14 +134,14 @@ void main() {
     expect(set.reps, 5);
     expect(set.rir, 2.0);
 
-    // Brzycki on reps+RIR: 130 * 36 / (37 - 7).
+    // GoodLift (the default) on reps + RIR: 130 × 1.192877, for 7.
     final double withStoredRir = topSetOf(workout, kExName)!.e1rm;
-    expect(withStoredRir, closeTo(156.0, 0.001));
+    expect(withStoredRir, closeTo(155.073976, 0.001));
 
     // And that is demonstrably NOT the null/0 answer the lost-RIR bug produced.
     final double asIfRirWereMissing =
         PeriodizationModelUtils.calculateE1RM(130, 5, 0);
-    expect(asIfRirWereMissing, closeTo(146.25, 0.001));
+    expect(asIfRirWereMissing, closeTo(146.001686, 0.001));
     expect(withStoredRir, isNot(closeTo(asIfRirWereMissing, 0.001)));
   });
 
@@ -172,13 +172,13 @@ void main() {
 
     expect(top.set.weight, 130.0);
     expect(top.set.rir, 2.0);
-    expect(top.e1rm, closeTo(156.0, 0.001));
+    expect(top.e1rm, closeTo(155.073976, 0.001));
 
-    // The exact regression: with set 0's RIR lost it scores 146.25, the later
-    // 120 x 5 @ RIR 1 scores 139.35, and the wrong session is reported as the
+    // The exact regression: with set 0's RIR lost it scores 146.00, the later
+    // 120 x 5 @ RIR 1 scores 138.88, and the wrong session is reported as the
     // athlete's best. Persisting the RIR is what puts set 0 back on top.
     expect(PeriodizationModelUtils.calculateE1RM(120, 5, 1),
-        closeTo(139.355, 0.01));
+        closeTo(138.884, 0.01));
   });
 
   // ── Null RIR stays null all the way through ───────────────────────────────

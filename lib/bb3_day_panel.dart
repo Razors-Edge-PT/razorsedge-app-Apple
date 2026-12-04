@@ -880,7 +880,9 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
         .toString();
 
     final topSet = BB3HintService.getTopSet(
+      uid: widget.uid,
       exerciseId: exerciseId,
+      date: widget.date,
       completedExercisesForDay: widget.completedExercises,
     );
 
@@ -1048,33 +1050,53 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
     _saveIfDirty();
   }
 
-  // Returns the 0-based index of the completed set with the highest E1RM for
-  // [exId], capped at [maxIdx] so it never exceeds the planned-set count.
-  int _topCompletedSetIndex(String exId, int maxIdx) {
-    if (maxIdx < 0) return 0;
-    final top = BB3HintService.getTopSet(
-      exerciseId: exId,
-      completedExercisesForDay: widget.completedExercises,
-    );
-    if (top == null) return 0;
-    final topW = (top['weight'] as num?)?.toDouble();
-    final topR = (top['reps'] as num?)?.toInt();
-    if (topW == null || topR == null) return 0;
+  /// The completed set shown at [setIndex] for [exId], or null.
+  Map<String, dynamic>? _completedSetAt(String exId, int setIndex) {
+    Map<String, dynamic>? found;
     for (final comp in widget.completedExercises) {
       final cId = (comp['exerciseId'] ?? comp['id'] ?? '').toString();
       if (cId != exId) continue;
       final sets = comp['sets'] as List?;
-      if (sets == null) continue;
-      for (int i = 0; i <= maxIdx && i < sets.length; i++) {
-        final s = sets[i] as Map?;
-        if (s == null) continue;
-        final w = (s['weight'] as num?)?.toDouble();
-        final r = (s['reps'] as num?)?.toInt();
-        if (w == topW && r == topR) return i;
+      if (sets != null && setIndex < sets.length && sets[setIndex] is Map) {
+        found = Map<String, dynamic>.from(sets[setIndex] as Map);
       }
     }
-    return 0;
+    return found;
   }
+
+  /// The exercise's saved catalogue type, if a completed row has one.
+  String? _exerciseTypeOf(String exId) =>
+      _completedExMapForId(exId)?['type']?.toString();
+
+  /// The E1RM beside a set: '' when there is nothing to score, and a dash when
+  /// it needs a bodyweight that was never recorded. What is typed, suggested or
+  /// saved is still shown as it is.
+  String _e1rmText(BB3Exercise ex, Map<dynamic, dynamic> set) {
+    final double? e1rm = BB3HintService.setE1rmKg(
+      uid: widget.uid,
+      exerciseId: ex.exerciseId,
+      exerciseName: ex.name,
+      exerciseType: _exerciseTypeOf(ex.exerciseId),
+      date: widget.date,
+      set: set,
+    );
+    if (e1rm == null) return '—';
+    return e1rm > 0 ? _fmtNum(_unitFor(ex.exerciseId).fromKg(e1rm)) : '';
+  }
+
+  /// The best completed set of [exId] among the rows shown (up to [maxIdx]),
+  /// or null when none can be compared. See [BB3HintService.topSetIndex].
+  int? _topCompletedSetIndex(BB3Exercise ex, int maxIdx) =>
+      BB3HintService.topSetIndex(
+        uid: widget.uid,
+        exerciseId: ex.exerciseId,
+        exerciseName: ex.name,
+        exerciseType: _exerciseTypeOf(ex.exerciseId),
+        date: widget.date,
+        sets: <Map<String, dynamic>?>[
+          for (int i = 0; i <= maxIdx; i++) _completedSetAt(ex.exerciseId, i),
+        ],
+      );
 
   // ── Settings dialog ───────────────────────────────────────────────────────
   //
@@ -1220,6 +1242,55 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
         '${DateFormat('yyyy-MM-dd').format(widget.date)}_$exId';
     final dupSigRep = widget.dupSigRepByExId?[dupSigRepKey];
 
+    // With no weigh-in on or before this day, an added load has no total, and
+    // BB3 can't show which bodyweight it assumed, as WES2 does. So it suggests
+    // no weight, and an entered one doesn't change the reps. The planned reps
+    // and RIR still stand.
+    if (PeriodizationModelUtils.isBodyweightExercise(
+            id: exId, name: ex.name, type: _exerciseTypeOf(exId)) &&
+        PeriodizationModelUtils.recordedBodyweightKgOnOrBefore(
+                uid: widget.uid, asOf: widget.date) ==
+            null) {
+      return List<BB3SetHint>.generate(ex.sets.length, (int i) {
+        final BB3SetHint plan = BB3HintService.getHintsForSet(
+          exerciseId: exId,
+          exerciseName: ex.name,
+          exerciseType: _exerciseTypeOf(exId),
+          fullExerciseSettings: widget.blockSettings!.exerciseSettings,
+          weekIndex: widget.weekIndex,
+          sessionIndex: sessionIndex,
+          setIndex: i,
+          blockStartDate: widget.blockSettings!.startDate!,
+          blockEndDate: widget.blockSettings!.endDate,
+          selectedDate: widget.date,
+          uid: widget.uid,
+          circuitIndex: ex.circuitIndex,
+          userReps: i == 0 ? userR0 : null,
+          userRir: i == 0 ? userRir0 : null,
+          dupSigRep: dupSigRep,
+          rirSessionIndex: active != null ? widget.dayIndex : null,
+          exposurePosition: active?.exposurePosition,
+        );
+        return BB3SetHint(
+          repsDisplay: plan.repsDisplay,
+          rirDisplay: plan.rirDisplay,
+          rirValue: plan.rirValue,
+        );
+      });
+    }
+
+    // The athlete types the added load on a bodyweight exercise, and hints are
+    // solved in total load. The same conversion as WES2.
+    final double? totalW0 = userW0 == null
+        ? null
+        : PeriodizationModelUtils.toAbsoluteWeight(
+            uid: widget.uid,
+            displayAddedKg: userW0,
+            exerciseId: exId,
+            exerciseName: ex.name,
+            asOfDate: widget.date,
+          );
+
     // Set 0: use correct BB3 session index
     final set0 = BB3HintService.getHintsForSet(
       exerciseId: exId,
@@ -1233,7 +1304,7 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
       selectedDate: widget.date,
       uid: widget.uid,
       circuitIndex: ex.circuitIndex,
-      userWeight: userW0,
+      userWeight: totalW0,
       userReps: userR0,
       userRir: userRir0,
       dupSigRep: dupSigRep,
@@ -1352,8 +1423,9 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
         ? Colors.lightBlueAccent
         : (noteViewed ? Colors.grey.shade400 : theme.colorScheme.secondary);
 
-    final visibleSetIndex =
-        locked ? _topCompletedSetIndex(ex.exerciseId, ex.sets.length - 1) : 0;
+    final int? topSetIndex =
+        locked ? _topCompletedSetIndex(ex, ex.sets.length - 1) : null;
+    final int visibleSetIndex = topSetIndex ?? 0;
 
     // Pre-compute all set hints once (Task D cascade). Locked rows don't show hints.
     final hints = locked ? <BB3SetHint>[] : _computeRowHintsViaCascade(ex);
@@ -1404,8 +1476,12 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
                         ),
                       ),
                       const SizedBox(width: 1),
+                      // With nothing to compare, the first set is shown. Its
+                      // E1RM is a dash, because it is not a best set.
                       ..._setFieldWidgets(theme, ex, visibleSetIndex, locked,
-                          expandedMode: false, hint: hintFor(visibleSetIndex)),
+                          expandedMode: false,
+                          hint: hintFor(visibleSetIndex),
+                          notCompared: locked && topSetIndex == null),
                       if (showNoteIcon) ...[
                         const SizedBox(width: 4),
                         GestureDetector(
@@ -1703,6 +1779,7 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
     bool locked, {
     required bool expandedMode,
     required BB3SetHint hint,
+    bool notCompared = false,
   }) {
     final exId = ex.exerciseId;
     final wCtrls = _weightCtrl[exId];
@@ -1710,17 +1787,8 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
     final rirCtrls = _rirCtrl[exId];
     final fns = _focusNodes[exId];
 
-    Map<String, dynamic>? completedSet;
-    if (locked) {
-      for (final comp in widget.completedExercises) {
-        final cId = (comp['exerciseId'] ?? comp['id'] ?? '').toString();
-        if (cId != exId) continue;
-        final sets = comp['sets'] as List?;
-        if (sets != null && setIndex < sets.length && sets[setIndex] is Map) {
-          completedSet = Map<String, dynamic>.from(sets[setIndex] as Map);
-        }
-      }
-    }
+    final Map<String, dynamic>? completedSet =
+        locked ? _completedSetAt(exId, setIndex) : null;
 
     final bool controllersPresent = wCtrls != null &&
         setIndex < wCtrls.length &&
@@ -1731,7 +1799,7 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
       if (locked && completedSet != null) {
         return _buildLockedCompletedSetWidgets(
             theme, ex, setIndex, completedSet,
-            expandedMode: expandedMode);
+            expandedMode: expandedMode, notCompared: notCompared);
       }
       return [const SizedBox.shrink()];
     }
@@ -1765,12 +1833,17 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
             ? (completedSet['rir'] as num?)?.toDouble()
             : (hint.rirValue ?? double.tryParse(hint.rirDisplay))) ??
         0.0;
-    String e1rmLabel = '';
-    if (dispW != null && dispW > 0 && dispRRaw != null && dispRRaw > 0) {
-      final e1rm =
-          PeriodizationModelUtils.calculateE1RM(dispW, dispRRaw, dispRir);
-      if (e1rm > 0) e1rmLabel = _fmtNum(_unitFor(exId).fromKg(e1rm));
-    }
+    // Only a saved set can hold a total load. What is typed or suggested is
+    // the added load, marked the way WES2 saves it (with a setIndex).
+    final String e1rmLabel = notCompared
+        ? '—'
+        : _e1rmText(ex, <dynamic, dynamic>{
+            ...?completedSet,
+            if (completedSet == null) 'setIndex': setIndex,
+            'weight': dispW,
+            'reps': dispRRaw,
+            'rir': dispRir,
+          });
 
     final velCtrls = _velocityCtrl[exId];
     final velFns = _velocityFocusNodes[exId];
@@ -1853,6 +1926,7 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
         width: e1rmWidth,
         child: Text(
           e1rmLabel,
+          key: ValueKey<String>('bb3-e1rm-$exId-$setIndex'),
           textAlign: TextAlign.center,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
@@ -1929,6 +2003,7 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
     int setIndex,
     Map<String, dynamic> completedSet, {
     required bool expandedMode,
+    bool notCompared = false,
   }) {
     final exId = ex.exerciseId;
     final wWidth = expandedMode ? 60.0 : 55.0;
@@ -1937,14 +2012,7 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
     final e1rmWidth = expandedMode ? 48.0 : 41.0;
     final velWidth = expandedMode ? 38.0 : 34.0;
 
-    final double? dispW = (completedSet['weight'] as num?)?.toDouble();
-    final double? dispR = (completedSet['reps'] as num?)?.toDouble();
-    final double dispRir = (completedSet['rir'] as num?)?.toDouble() ?? 0.0;
-    String e1rmLabel = '';
-    if (dispW != null && dispW > 0 && dispR != null && dispR > 0) {
-      final e1rm = PeriodizationModelUtils.calculateE1RM(dispW, dispR, dispRir);
-      if (e1rm > 0) e1rmLabel = _fmtNum(_unitFor(exId).fromKg(e1rm));
-    }
+    final String e1rmLabel = notCompared ? '—' : _e1rmText(ex, completedSet);
     final String velValue =
         _fmtVelocity((completedSet['velocity'] as num?)?.toDouble());
 
@@ -1973,6 +2041,7 @@ class _BB3DayPanelState extends State<BB3DayPanel> {
         width: e1rmWidth,
         child: Text(
           e1rmLabel,
+          key: ValueKey<String>('bb3-e1rm-$exId-$setIndex'),
           textAlign: TextAlign.center,
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(

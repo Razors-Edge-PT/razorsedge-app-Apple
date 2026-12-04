@@ -1,3 +1,4 @@
+import 'e1rm.dart';
 import 'bodyweight_load.dart';
 import 'periodization_model_utils.dart';
 import 'workout_model.dart';
@@ -30,7 +31,7 @@ class TopSetBodyweightMetrics {
 
 TopSetBodyweightMetrics topSetBodyweightMetrics(
   SetDetails set,
-  double? bodyweightKg,
+  double? bodyweightKg, {E1rmFormula formula = E1rmFormula.goodlift}
 ) {
   final NormalizedLoad load = set.bodyweightLoad(bodyweightKg);
   final int reps = set.reps ?? 0;
@@ -43,7 +44,7 @@ TopSetBodyweightMetrics topSetBodyweightMetrics(
 
   if (historicalBodyweight != null && total != null && reps > 0) {
     final double addedE1rm =
-        PeriodizationModelUtils.calculateE1RM(total, reps.toDouble(), rir) -
+        PeriodizationModelUtils.calculateE1RM(total, reps.toDouble(), rir, formula: formula) -
             historicalBodyweight;
     return TopSetBodyweightMetrics(
       load: load,

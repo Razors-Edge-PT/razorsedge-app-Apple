@@ -5,6 +5,7 @@ import '../units/weight_unit.dart';
 import 'package:flutter/material.dart';
 
 import '../exercise_catalog.dart';
+import '../exercise_formula_field.dart';
 import '../exercise_model_registry.dart';
 import 'bp2_controller.dart';
 import 'bp2_models.dart';
@@ -215,6 +216,9 @@ class Bp2ExerciseSettingsPanel extends StatelessWidget {
             ),
           ),
         ),
+        const SizedBox(height: 10),
+        ExerciseFormulaField(
+            uid: controller.uid, exerciseId: id, exerciseName: exercise.name),
       ],
     );
   }

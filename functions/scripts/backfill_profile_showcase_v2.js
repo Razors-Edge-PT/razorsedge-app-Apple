@@ -25,7 +25,8 @@
 // Modes:
 //   (default)  dry-run — in memory, writes nothing
 //   --apply            — run each athlete's rebuild job to completion
-//   --verify           — recompute in memory and compare with what is published
+//   --verify           — replay the workouts and compare EVERY contribution,
+//                        day score, record and month (showcase/replay_check.js)
 //
 // Credentials: GOOGLE_APPLICATION_CREDENTIALS or the ambient account.
 
@@ -51,6 +52,7 @@ function parseArgs(argv) {
     uid: null,
     apply: false,
     verify: false,
+    candidate: false,
     force: false,
     limit: 0,
     concurrency: 3,
@@ -61,6 +63,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--apply') out.apply = true;
     else if (arg === '--verify') out.verify = true;
+    else if (arg === '--candidate') out.candidate = true;
     else if (arg === '--force') out.force = true;
     else if (arg === '--uid') out.uid = argv[++i];
     else if (arg === '--limit') out.limit = Number(argv[++i]) || 0;
@@ -72,32 +75,11 @@ function parseArgs(argv) {
   }
   if (!out.projectId) throw new Error('--project requires a value');
   if (out.apply && out.verify) throw new Error('Choose either --apply or --verify, not both');
+  if (out.candidate && !out.verify) throw new Error('--candidate only works with --verify');
   if (!Number.isInteger(out.concurrency) || out.concurrency < 1 || out.concurrency > 8) {
     throw new Error('--concurrency must be 1..8');
   }
   return out;
-}
-
-function canonical(value) {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (value && typeof value === 'object') {
-    const out = {};
-    for (const key of Object.keys(value).sort()) out[key] = canonical(value[key]);
-    return out;
-  }
-  return value;
-}
-
-/** Value comparison of two V2 snapshots, ignoring the mirror's updatedAtMs. */
-function sameSnapshotV2(a, b) {
-  const strip = (s) => {
-    if (!s) return null;
-    const copy = canonical(JSON.parse(JSON.stringify(s)));
-    delete copy.updatedAtMs;
-    if (copy.categories && Object.keys(copy.categories).length === 0) delete copy.categories;
-    return copy;
-  };
-  return JSON.stringify(strip(a)) === JSON.stringify(strip(b));
 }
 
 async function pool(items, limit, worker) {
@@ -122,10 +104,20 @@ async function main() {
   const db = admin.firestore();
   const fsStore = require('../showcase/firestore_store');
   const { dryRunUser } = require('../showcase/rebuild_dry_run');
+  const { checkAll, checkV2, describeProblem } = require('../showcase/replay_check');
 
   const mode = options.verify ? 'verify' : options.apply ? 'apply' : 'dry-run';
   process.stdout.write(`Profile showcase V2 backfill — mode: ${mode}\nProject: ${options.projectId}\n\n`);
 
+  if (options.verify) {
+    // CR04.b/replay: only the active release's formula is the one to check.
+    const why = require('../showcase/replay_check').verifierRefusal(
+      await require('../leaderboard/board_formula').readScoring(), { candidate: options.candidate });
+    if (why) {
+      process.stdout.write(`REFUSED. Nothing was checked: ${why}.\n`);
+      return 1;
+    }
+  }
   let uids;
   if (options.uid) uids = [options.uid];
   else {
@@ -150,9 +142,9 @@ async function main() {
     jobsNotFinished: 0,
     verifiedOk: 0,
     verifiedMismatch: 0,
-    verifiedMissing: 0,
     errors: 0,
   };
+  const legacy = {};
   const failures = [];
   const samples = [];
 
@@ -176,6 +168,22 @@ async function main() {
     }
   }
 
+  if (options.verify) {
+    const checks = await checkAll(uids, (uid) => checkV2(uid), { concurrency: options.concurrency });
+    for (const check of checks) {
+      counts.processed += 1;
+      counts.workoutDaysRead += check.workoutDays;
+      if (check.workoutDays > 0) counts.withWorkoutHistory += 1;
+      if (check.problems.some((p) => p.what === 'check')) counts.errors += 1;
+      else tally(check.uid, check.snapshot);
+      if (check.problems.length === 0) counts.verifiedOk += 1;
+      else counts.verifiedMismatch += 1;
+      for (const p of check.problems) failures.push({ uid: check.uid, error: describeProblem(p) });
+      for (const [k, n] of Object.entries(check.legacy || {})) legacy[k] = (legacy[k] || 0) + n;
+    }
+    uids = [];
+  }
+
   await pool(uids, options.concurrency, async (uid) => {
     try {
       if (options.apply && !options.force) {
@@ -191,20 +199,6 @@ async function main() {
         counts.workoutDaysRead += res.workoutDays;
         if (res.workoutDays > 0) counts.withWorkoutHistory += 1;
         tally(uid, res.snapshot);
-        if (options.verify) {
-          const published = await fsStore.readPublishedSnapshotV2(uid);
-          const has = res.snapshot && Object.keys(res.snapshot.categories || {}).length > 0;
-          if (!published) {
-            if (has) {
-              counts.verifiedMissing += 1;
-              failures.push({ uid, error: 'missing' });
-            } else counts.verifiedOk += 1;
-          } else if (sameSnapshotV2(published, res.snapshot)) counts.verifiedOk += 1;
-          else {
-            counts.verifiedMismatch += 1;
-            failures.push({ uid, error: 'differs' });
-          }
-        }
         return;
       }
       // Apply: the job (resumed if one is already active) run to completion
@@ -236,7 +230,14 @@ async function main() {
     for (const f of failures.slice(0, 100)) process.stdout.write(`  ${f.uid}: ${f.error}\n`);
   }
   if (options.verify) {
-    const clean = counts.verifiedMismatch === 0 && counts.verifiedMissing === 0 && counts.errors === 0;
+    // For information only: scoring has never used these (replay_check.js).
+    process.stdout.write('\nWORKOUTS NOT SAVED UNDER A DATE (never scored)\n');
+    for (const [k, v] of Object.entries(legacy)) process.stdout.write(`  ${k}: ${v}\n`);
+    if (legacy.total) {
+      process.stdout.write('  Decide what to do with each group before the cut-over. These counts never\n' +
+        '  show that a workout can be changed or deleted, not even an exact one.\n');
+    }
+    const clean = counts.verifiedMismatch === 0 && counts.errors === 0;
     process.stdout.write(`\nVerification: ${clean ? 'CLEAN' : 'NOT CLEAN'}\n`);
     return clean ? 0 : 1;
   }
@@ -244,7 +245,7 @@ async function main() {
   return counts.errors > 0 || counts.jobsNotFinished > 0 ? 1 : 0;
 }
 
-module.exports = { parseArgs, sameSnapshotV2 };
+module.exports = { parseArgs };
 
 if (require.main === module) {
   main()

@@ -1,0 +1,140 @@
+{
+  "schema": 2,
+  "note": "The functions a scoring release (P or G) deploys, and how each is triggered. ROLLOUT.md, its scripts and test/release_functions.test.js read this file.",
+  "functions": [
+    {
+      "name": "showcaseRebuildWorker",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "profileRebuildJobs/{uid}"
+    },
+    {
+      "name": "showcaseOnWorkoutWrite",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users/{uid}/workouts/{workoutId}"
+    },
+    {
+      "name": "showcaseOnWeightWrite",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users/{uid}/weights/{weightId}"
+    },
+    {
+      "name": "showcaseOnSexChange",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.updated",
+      "document": "users/{uid}"
+    },
+    {
+      "name": "showcaseOnExerciseUnitWrite",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users/{uid}/planned_blocks/{blockId}"
+    },
+    {
+      "name": "leaderboardOnPublicProfileWrite",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users_public/{uid}"
+    },
+    {
+      "name": "leaderboardOnShowcaseWrite",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users_showcase/{uid}"
+    },
+    {
+      "name": "leaderboardOnVisibilityWrite",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users/{uid}"
+    },
+    {
+      "name": "leaderboardReconcileDaily",
+      "trigger": "schedule",
+      "schedule": "every day 03:30",
+      "timeZone": "Pacific/Auckland"
+    },
+    {
+      "name": "leaderboardMedalsOnEntryWrite",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "leaderboards/{periodKey}/entries/{uid}"
+    },
+    {
+      "name": "leaderboardAgeOnEntryWrite",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "leaderboards/{periodKey}/entries/{uid}"
+    },
+    {
+      "name": "leaderboardPublicPublisher",
+      "trigger": "schedule",
+      "schedule": "0 * * * *",
+      "timeZone": "Pacific/Auckland"
+    },
+    {
+      "name": "publicLeaderboard",
+      "trigger": "https"
+    },
+    {
+      "name": "leaderboardMonthCloser",
+      "trigger": "schedule",
+      "schedule": "*/5 * 1 * *",
+      "timeZone": "Pacific/Auckland"
+    },
+    {
+      "name": "coachAnalyticsOnWorkoutWrite",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users/{uid}/workouts/{workoutId}"
+    },
+    {
+      "name": "coachAnalyticsOnWeightWrite",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "users/{uid}/weights/{weightId}"
+    },
+    {
+      "name": "coachOnAthleteSettingsWritten",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "coachCheckIns/{coachUid}/athletes/{athleteUid}"
+    },
+    {
+      "name": "coachOnAthleteAssignmentsWritten",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "athleteAssignments/{athleteUid}"
+    },
+    {
+      "name": "coachOnCoachAssignmentsWritten",
+      "trigger": "firestore",
+      "eventType": "google.cloud.firestore.document.v1.written",
+      "document": "coachAssignments/{coachUid}"
+    },
+    {
+      "name": "coachCheckpointScheduler",
+      "trigger": "schedule",
+      "schedule": "every 60 minutes",
+      "timeZone": "UTC"
+    },
+    {
+      "name": "coachReviewContext",
+      "trigger": "callable"
+    },
+    {
+      "name": "coachPrepareCheckInCopy",
+      "trigger": "callable"
+    },
+    {
+      "name": "coachUndoCheckIn",
+      "trigger": "callable"
+    },
+    {
+      "name": "coachSkipCheckIn",
+      "trigger": "callable"
+    }
+  ]
+}

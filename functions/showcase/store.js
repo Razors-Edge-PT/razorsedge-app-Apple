@@ -297,6 +297,88 @@ async function rebuildAll(store, entries) {
   return snapshot;
 }
 
+/**
+ * One bounded page of a rebuild: makes the day contributions of up to
+ * [pageSize] dates from [fromDateKey] match their workouts exactly.
+ *
+ * Run it in ONE transaction. Workouts, weigh-ins and stored days are then read
+ * together with the writes, so a day is only ever deleted because its workout
+ * is gone right now. If training changes meanwhile, one of the two retries.
+ *
+ * Returns { next, changed, latestDateKey, workoutDays }. `next` is the first
+ * date of the following page, or null after the last one.
+ */
+async function rebuildPage(store, fromDateKey, pageSize) {
+  const from = fromDateKey || '';
+  const page = await store.listWorkoutsFrom(from, pageSize + 1);
+  const next = page.length > pageSize ? page[pageSize][0] : null;
+  const rows = page.slice(0, pageSize);
+  const plain = rows.map(([dateKey, data]) => [dateKey, data, summarizeWorkoutDay(dateKey, data)]);
+  const bwByDate = await resolveBodyweights(
+    store,
+    plain.filter(([, , day]) => hasBodyweightSlot(day)).map(([dateKey]) => dateKey),
+  );
+  const existing = new Map(
+    (await store.listDaysInRange(from, next)).map((d) => [dayDocId(d.slot, d.dateKey), d]),
+  );
+  let changed = 0;
+  let latestDateKey = '';
+  for (const [dateKey, data, plainDay] of plain) {
+    const day = bwByDate.has(dateKey)
+      ? summarizeWorkoutDay(dateKey, data, { bodyweight: bwByDate.get(dateKey) })
+      : plainDay;
+    for (const slot of Object.keys(day)) {
+      const id = dayDocId(slot, dateKey);
+      const prev = existing.get(id);
+      existing.delete(id);
+      if (prev && canonicalJson(prev) === canonicalJson(day[slot])) continue;
+      await store.setDay(slot, dateKey, day[slot]);
+      changed += 1;
+    }
+    if (dateKey > latestDateKey) latestDateKey = dateKey;
+  }
+  for (const d of existing.values()) {
+    await store.deleteDay(d.slot, d.dateKey);
+    changed += 1;
+  }
+  return { next, changed, latestDateKey, workoutDays: rows.length };
+}
+
+/**
+ * Publishes the snapshot and state from every stored day contribution, after
+ * the last page. Run it in ONE transaction too. Writes nothing, and returns
+ * false, when both are already right. The high-water mark never moves back.
+ */
+async function publishRebuilt(store, latestDateKey) {
+  const lifts = {};
+  const state = (await store.getState()) || {};
+  let latest = latestDateKey || '';
+  if (typeof state.latestDateKey === 'string' && state.latestDateKey > latest) latest = state.latestDateKey;
+  for (const slot of SLOT_ORDER) {
+    const days = await store.listDaysForSlot(slot);
+    for (const d of days) if (d.dateKey > latest) latest = d.dateKey;
+    lifts[slot] = foldSlot(slot, days);
+  }
+  const snapshot = snapshotFromLifts(lifts);
+  const current = Object.assign({}, await store.getSnapshot());
+  delete current.updatedAtMs;
+  if (
+    canonicalJson(current) === canonicalJson(snapshot) &&
+    state.schema === PROFILE_SHOWCASE_SCHEMA &&
+    state.formulaVersion === SHOWCASE_FORMULA_VERSION &&
+    state.latestDateKey === latest
+  ) {
+    return false;
+  }
+  await store.setSnapshot(snapshot);
+  await store.setState({
+    schema: PROFILE_SHOWCASE_SCHEMA,
+    formulaVersion: SHOWCASE_FORMULA_VERSION,
+    latestDateKey: latest,
+  });
+  return true;
+}
+
 /** Key-order-independent JSON form, for value comparisons. */
 function canonicalJson(value) {
   const canon = (v) => {
@@ -428,6 +510,8 @@ module.exports = {
   dayDocId,
   applyWorkoutDay,
   rebuildAll,
+  rebuildPage,
+  publishRebuilt,
   refreshBodyweight,
   memoryStore,
   betterE1rmRecord,

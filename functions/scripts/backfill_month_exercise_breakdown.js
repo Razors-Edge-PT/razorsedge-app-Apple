@@ -35,6 +35,7 @@ const {
   monthEntryFromDays,
 } = require('../leaderboard/reducer');
 const { isLeaderboardEligibleUid } = require('../leaderboard/eligibility');
+const { BoardState, boardStateOf } = require('../leaderboard/board_formula');
 
 function parseArgs(argv) {
   const out = { projectId: PROJECT_ID, apply: false, verify: false, period: null, help: false };
@@ -198,6 +199,9 @@ async function run(options, out) {
     counts.writesEstimate += 1;
     if (!options.apply) continue;
     const res = await db.runTransaction(async (tx) => {
+      // Never a closed month, or a board that belongs to another release.
+      const { state, reason } = await boardStateOf(periodKey, tx);
+      if (state !== BoardState.OPEN) return `not open (${reason})`;
       const fresh = await tx.get(doc.ref);
       if (!fresh.exists) return 'gone';
       const src = await sources(tx, uid);

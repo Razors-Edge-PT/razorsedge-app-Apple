@@ -240,6 +240,104 @@ test('public website snapshots are closed to every client (served only by the HT
   }
 });
 
+test('only the server can read or write a formula approval', async () => {
+  const path = 'leaderboardActivation/lb2-agg2-re5-e1rm2';
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(path).set({ firstMonth: '2026-12', periods: ['2026-12', 'all_time'] });
+  });
+  for (const db of [as(OWNER), as(SUPER), anon()]) {
+    await assertFails(db.doc(path).get());
+    await assertFails(db.collection('leaderboardActivation').get());
+    await assertFails(db.doc(path).set({ periods: ['2026-08'] }, { merge: true }));
+    await assertFails(db.doc('leaderboardActivation/other').set({ periods: [] }));
+    await assertFails(db.doc(path).delete());
+  }
+});
+
+test('only the server can read or write which release is in charge', async () => {
+  const path = 'leaderboardActivation/authority';
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(path).set({ generation: 1, formulaVersion: 'lb2-agg2-re5-e1rm2' });
+  });
+  for (const db of [as(OWNER), as(SUPER), anon()]) {
+    await assertFails(db.doc(path).get());
+    await assertFails(db.doc(path).set({ generation: 2 }, { merge: true }));
+    await assertFails(db.doc(path).update({ generation: 2 }));
+    await assertFails(db.doc(path).delete());
+  }
+});
+
+test('only the server can read or write an unfinished withdrawal, even its own athlete', async () => {
+  const path = `leaderboardWithdrawals/${OWNER}`;
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(path).set({ uid: OWNER, periods: ['2026-10'], token: 't' });
+  });
+  for (const db of [as(OWNER), as(OTHER), as(SUPER), anon()]) {
+    await assertFails(db.doc(path).get());
+    await assertFails(db.collection('leaderboardWithdrawals').get());
+    await assertFails(db.doc(path).set({ periods: [] }, { merge: true }));
+    await assertFails(db.doc(`leaderboardWithdrawals/${OTHER}`).set({ uid: OTHER, periods: [] }));
+    await assertFails(db.doc(path).delete());
+  }
+});
+
+test('only the server can read or write which snapshots were published', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('leaderboardPublication/2026-12').set({ periodKey: '2026-12' });
+  });
+  for (const db of [as(OWNER), as(SUPER), anon()]) {
+    await assertFails(db.doc('leaderboardPublication/2026-12').get());
+    await assertFails(db.doc('leaderboardPublication/2026-12').set({ readTime: 1 }));
+    await assertFails(db.doc('leaderboardPublication/2026-12').delete());
+  }
+});
+
+test('a withdrawn completed result stays private, and its owner cannot change it', async () => {
+  const path = `users/${OWNER}/showcase/archivedEntries`;
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(path).set({ boards: { '2026-10': { entry: { uid: OWNER } } } });
+  });
+  await assertSucceeds(as(OWNER).doc(path).get());
+  await assertFails(as(OTHER).doc(path).get());
+  await assertFails(anon().doc(path).get());
+  for (const uid of [OWNER, OTHER]) {
+    await assertFails(as(uid).doc(path).set({ boards: {} }));
+    await assertFails(as(uid).doc(path).delete());
+  }
+});
+
+test('the closer progress and manifest are server-only (R2): no client reads or writes them', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('leaderboardClosing/2026-10').set({ status: 'final', generation: 1 });
+    await ctx.firestore().doc('leaderboardClosing/2026-10/pages/close-00001').set({ digests: { [OWNER]: 'x' } });
+  });
+  for (const db of [as(OWNER), as(OTHER), as(SUPER), anon()]) {
+    await assertFails(db.doc('leaderboardClosing/2026-10').get());
+    await assertFails(db.collection('leaderboardClosing').get());
+    await assertFails(db.doc('leaderboardClosing/2026-10/pages/close-00001').get());
+    await assertFails(db.doc('leaderboardClosing/2026-10').set({ status: 'final' }));
+    await assertFails(db.doc('leaderboardClosing/2026-11').set({ status: 'captured' }));
+    await assertFails(db.doc('leaderboardClosing/2026-10/pages/close-00002').set({ digests: {} }));
+  }
+});
+
+test('a closing record and month-end evidence are for the owner to read, and nobody to write (R2)', async () => {
+  for (const id of ['closing-2026-10', 'monthEnd-2026-10']) {
+    const path = `users/${OWNER}/showcase/${id}`;
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().doc(path).set({ periodKey: '2026-10', schema: 2 });
+    });
+    await assertSucceeds(as(OWNER).doc(path).get());
+    await assertFails(as(OTHER).doc(path).get());
+    await assertFails(anon().doc(path).get());
+    for (const uid of [OWNER, OTHER]) {
+      await assertFails(as(uid).doc(path).set({ days: {} }));
+      await assertFails(as(uid).doc(path).delete());
+      await assertFails(as(uid).doc(`users/${uid}/showcase/closing-2026-11`).set({ days: {} }));
+    }
+  }
+});
+
 test('private demographics stay private: another athlete cannot read users/{uid}.dob', async () => {
   await env.withSecurityRulesDisabled(async (ctx) => {
     await ctx.firestore().doc(`users/${OTHER}`).set({ dob: '01-01-1950', sex: 'male' });

@@ -30,18 +30,11 @@ async function readWorkouts(db, uid) {
 }
 
 /**
- * Computes the athlete's rebuilt V2 snapshot, day contributions, rePointDays
- * and leaderboard entries in memory. Returns
- * { snapshot, v2Days, dayScores, entries, workoutDays, steps, job }.
+ * Rebuilds one athlete in memory from what has already been read:
+ *   { workouts: [[dateKey, data]], sex, publicData, bodyweightAsOf }
+ * Returns { snapshot, v2Days, dayScores, entries, steps, job }.
  */
-async function dryRunUser(db, uid, bodyweightResolver) {
-  const workouts = await readWorkouts(db, uid);
-  const userSnap = await db.collection('users').doc(uid).get();
-  const sex = userSnap.exists ? (userSnap.data() || {}).sex : null;
-  const publicSnap = await db.collection('users_public').doc(uid).get();
-  const publicData = publicSnap.exists ? publicSnap.data() : {};
-  const bodyweightAsOf = bodyweightResolver(uid);
-
+async function replay(uid, { workouts, sex, publicData, bodyweightAsOf }) {
   const v2 = memoryStoreV2({ bodyweightAsOf, sex, workouts: () => workouts });
   const entries = new Map();
   const lb = memoryLeaderboardStore(uid, {
@@ -53,15 +46,31 @@ async function dryRunUser(db, uid, bodyweightResolver) {
   });
   await v2.requestRebuild({ mode: 'full', reason: 'dry-run' });
   const run = await runRebuildToCompletion(memoryIo(v2, lb));
+  if (!run.job || run.job.status !== 'done') {
+    throw new Error(`replay did not finish: ${run.job && run.job.lastError}`);
+  }
   return {
     snapshot: await v2.getSnapshot(),
     v2Days: [...v2._days.values()],
     dayScores: [...lb._days.values()],
     entries,
-    workoutDays: workouts.length,
     steps: run.steps,
     job: run.job,
   };
 }
 
-module.exports = { dryRunUser, readWorkouts };
+/** Reads one athlete, then replays them. Adds `workoutDays` to the result. */
+async function dryRunUser(db, uid, bodyweightResolver) {
+  const workouts = await readWorkouts(db, uid);
+  const userSnap = await db.collection('users').doc(uid).get();
+  const publicSnap = await db.collection('users_public').doc(uid).get();
+  const result = await replay(uid, {
+    workouts,
+    sex: userSnap.exists ? (userSnap.data() || {}).sex : null,
+    publicData: publicSnap.exists ? publicSnap.data() : {},
+    bodyweightAsOf: bodyweightResolver(uid),
+  });
+  return Object.assign(result, { workoutDays: workouts.length });
+}
+
+module.exports = { dryRunUser, readWorkouts, replay };

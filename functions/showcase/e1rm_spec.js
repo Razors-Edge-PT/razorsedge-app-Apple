@@ -1,35 +1,44 @@
-// CANONICAL estimated-1RM specification for the profile achievement showcase.
+// The official GoodLift E1RM: the ONE competition curve in the Functions
+// codebase (functions/coach/e1rm.js re-exports it).
 //
-// Pinned mirror of lib/profile/core/e1rm_spec.dart. functions/coach/e1rm.js
-// implements the identical curve for coach analytics; this module re-exports
-// that implementation rather than restating it, so there is exactly ONE
-// arithmetic definition in the Functions codebase and drift is impossible by
-// construction.
+//   x    = completed reps - 1
+//   E1RM = 36 * weight / (36 - x / sqrt(1 + (x / 24)^2))
 //
-//   * reps == 1        → E1RM == weight
-//   * 2 <= reps <= 25  → Brzycki: weight * 36 / (37 - reps)
-//   * reps > 25        → Epley:   weight * (1 + 0.0333 * reps)
+//   * 1 rep is the weight itself. The curve only rises with reps and levels
+//     off towards three times the weight.
+//   * It takes the competition load and COMPLETED reps only. RIR, personal
+//     formula choices and any E1RM or points an app calculated never reach it,
+//     so every athlete is scored the same way, whatever version they have
+//     installed: apps supply raw workout sets.
+//   * 1-100 completed reps are the supported range. Above 100 the same curve
+//     continues, so one more rep never scores less.
 //
-// RIR takes no part: it is never added to reps and never scales the result.
+// lib/e1rm.dart does the same operations in the same order, so both give
+// identical doubles (fixtures/e1rm_parity_vectors.json pins this). Math.sqrt
+// is used on purpose: IEEE 754 fixes its result, but Math.hypot's may differ
+// between JavaScript engines, and a score must not depend on the Node version.
 //
-// SHOWCASE_FORMULA_VERSION is stamped onto every persisted record. It is
-// pinned to the coach engine's E1RM_FORMULA_VERSION for the same reason —
-// one curve, one version.
+// SHOWCASE_FORMULA_VERSION is stamped on every stored record. Change it
+// whenever the curve changes: stored results then read as out of date. The
+// leaderboards switch separately — see docs/e1rm/ROLLOUT.md.
+//   1 — Brzycki up to 25 reps, then Epley (retired)
+//   2 — GoodLift
 
 'use strict';
 
-const { coachE1rm, E1RM_FORMULA_VERSION } = require('../coach/e1rm');
+const SHOWCASE_FORMULA_VERSION = 2;
 
-/** Brzycki applies from 2 reps up to and including this rep count. */
-const BRZYCKI_MAX_REPS = 25;
-
-/** Estimated 1RM from weight and reps alone. Invalid input → 0. */
+/** Official E1RM from competition load and completed reps. Invalid input → 0. */
 function showcaseE1rm(weight, reps) {
-  return coachE1rm(weight, reps);
+  if (!Number.isFinite(weight) || !Number.isFinite(reps) || weight <= 0 || reps < 1) return 0;
+  if (reps === 1) return weight;
+  const x = reps - 1;
+  // The second form is algebraically the same and cannot overflow.
+  const y = x <= 24
+    ? x / Math.sqrt(1 + (x / 24) * (x / 24))
+    : 24 / Math.sqrt(1 + (24 / x) * (24 / x));
+  const estimate = weight * (36 / (36 - y));
+  return Number.isFinite(estimate) ? estimate : 0;
 }
 
-module.exports = {
-  showcaseE1rm,
-  SHOWCASE_FORMULA_VERSION: E1RM_FORMULA_VERSION,
-  BRZYCKI_MAX_REPS,
-};
+module.exports = { showcaseE1rm, SHOWCASE_FORMULA_VERSION };

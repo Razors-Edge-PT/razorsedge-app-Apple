@@ -6,7 +6,6 @@ const assert = require('node:assert');
 const {
   showcaseE1rm,
   SHOWCASE_FORMULA_VERSION,
-  BRZYCKI_MAX_REPS,
 } = require('../showcase/e1rm_spec');
 const { matchBigFive, BIG_FIVE, SLOT_ORDER } = require('../showcase/big_five');
 const {
@@ -33,20 +32,32 @@ test('E1RM at 1 rep equals the weight exactly', () => {
   assert.strictEqual(showcaseE1rm(2.5, 1), 2.5);
 });
 
-test('E1RM uses Brzycki for low reps', () => {
-  assert.ok(Math.abs(showcaseE1rm(180, 2) - (180 * 36) / 35) < 1e-12);
-  assert.ok(Math.abs(showcaseE1rm(100, 5) - (100 * 36) / 32) < 1e-12);
-  assert.ok(Math.abs(showcaseE1rm(60, 10) - (60 * 36) / 27) < 1e-12);
+test('GoodLift matches the shared independent fixture at every rep', () => {
+  const factors = require('./fixtures/goodlift_multipliers.json');
+  assert.strictEqual(factors.length, 100);
+  let previous = 0;
+  for (const [i, factor] of factors.entries()) {
+    const score = showcaseE1rm(100, i + 1);
+    assert.ok(Math.abs(score - 100 * factor) < 1e-10);
+    assert.ok(score > previous && score < 300);
+    previous = score;
+  }
 });
 
-test('E1RM switches formula exactly between 25 and 26 reps', () => {
-  assert.strictEqual(BRZYCKI_MAX_REPS, 25);
-  // 25 reps is still Brzycki.
-  assert.ok(Math.abs(showcaseE1rm(50, 25) - (50 * 36) / 12) < 1e-12);
-  // 26 reps is Epley, which is a very different number — proving the
-  // boundary is real and not an off-by-one.
-  assert.ok(Math.abs(showcaseE1rm(50, 26) - 50 * (1 + 0.0333 * 26)) < 1e-12);
-  assert.ok(showcaseE1rm(50, 25) > showcaseE1rm(50, 26));
+test('GoodLift gives exactly the doubles the app gives', () => {
+  // test/e1rm_formula_test.dart checks the same file. Bit for bit, not close:
+  // a score must not depend on which side calculated it or on the Node version.
+  const { cases } = require('./fixtures/e1rm_parity_vectors.json');
+  assert.strictEqual(cases.length, 304);
+  for (const [weight, reps, expected] of cases) {
+    assert.strictEqual(showcaseE1rm(weight, reps), expected, weight + ' x ' + reps);
+  }
+});
+
+test('above 100 reps the curve continues, so one more rep never scores less', () => {
+  assert.ok(showcaseE1rm(100, 101) > showcaseE1rm(100, 100));
+  assert.ok(showcaseE1rm(100, 1e6) < 300);
+  assert.ok(Number.isFinite(showcaseE1rm(100, 1e300)));
 });
 
 test('E1RM rejects invalid input', () => {

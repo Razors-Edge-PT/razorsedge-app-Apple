@@ -2,7 +2,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:localtest222/WES2_controller.dart';
 import 'package:localtest222/WES2_hint_service.dart';
 import 'package:localtest222/WES2_models.dart';
+import 'package:localtest222/e1rm.dart';
 import 'package:localtest222/periodization_model_utils.dart';
+
+import 'support/fixed_formula.dart';
 
 /// Regression cover for the WES2 same-set recalculation bug where changing
 /// Set 1's ACTUAL RIR could make Set 2's generated weight hint EXCEED Set 1's
@@ -228,7 +231,11 @@ void main() {
   // Before the fix this produced Set 2 = 40.0 kg — MORE than Set 1's resolved
   // 37.5 kg, with no BB3 anywhere and Set 1's actual RIR well below 2.5.
   // ───────────────────────────────────────────────────────────────────────────
+  // The reported 37.5 kg day, with the curve it was reported on. GoodLift
+  // implies 36.06 kg here, so its own baseline is 35; the cap rule is checked
+  // with GoodLift by every other test in this file.
   group('TEST 1 — RIR-only edit must not let Set 2 exceed Set 1', () {
+    useFormulaForTests(E1rmFormula.brzycki);
     late Map<String, dynamic> settings;
 
     setUp(() {

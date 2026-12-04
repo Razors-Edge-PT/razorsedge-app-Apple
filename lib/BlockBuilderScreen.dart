@@ -1188,6 +1188,7 @@ class _BlockBuilderScreenState extends State<BlockBuilderScreen> {
                                                                     ).toDouble(),
 
                                                                     double.tryParse(_rirControllers[dayIndex][rowIndex].text) ?? 0.5,
+                                                                    formula: PeriodizationModelUtils.formulaFor(null, exerciseSelection[weekIndex][dayIndex][rowIndex]),
                                                                   ).toStringAsFixed(1),
 
                                                                 ),

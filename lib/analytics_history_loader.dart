@@ -311,7 +311,9 @@ DateTime? _parseDate(dynamic raw) {
   return null;
 }
 
-RawWorkoutDoc? _parseRawDoc(String id, Map<String, dynamic> data) {
+/// One stored workout as a [RawWorkoutDoc], or null when it has no usable date
+/// or exercise list. Every history view reads workouts through this.
+RawWorkoutDoc? rawWorkoutDocOf(String id, Map<String, dynamic> data) {
   final date = _parseDate(data['date']);
   if (date == null) return null;
   final rawEx = data['exercises'];
@@ -347,7 +349,7 @@ Future<List<RawWorkoutDoc>> fetchAllPagesForQuery(
     final snap = await q.get();
     if (snap.docs.isEmpty) break;
     for (final doc in snap.docs) {
-      final parsed = _parseRawDoc(doc.id, doc.data());
+      final parsed = rawWorkoutDocOf(doc.id, doc.data());
       if (parsed != null) out.add(parsed);
     }
     lastDoc = snap.docs.last;
