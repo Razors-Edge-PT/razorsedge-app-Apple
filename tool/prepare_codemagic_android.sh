@@ -15,6 +15,12 @@ fingerprint=$(keytool -exportcert -keystore "$CM_KEYSTORE_PATH" -alias "$CM_KEY_
   -storepass:env CM_KEYSTORE_PASSWORD | shasum -a 256 | awk '{print $1}')
 expected=ba208d41bb7616d1d46a2ba3eaf618857260982cb765fe845c5a382c2051a449
 [[ "$fingerprint" == "$expected" ]] || { echo 'Wrong GoodLift upload certificate.' >&2; exit 1; }
+if ! keytool -J-Duser.language=en -J-Duser.country=US -list -v \
+  -keystore "$CM_KEYSTORE_PATH" -alias "$CM_KEY_ALIAS" -storepass:env CM_KEYSTORE_PASSWORD |
+  awk '/^Entry type: PrivateKeyEntry$/ {found=1} END {exit !found}'; then
+  echo 'The approved upload certificate is present but has no usable private-key entry.' >&2
+  exit 1
+fi
 destination=android/app/goodlift-upload-keystore.jks
 if ! [[ "$CM_KEYSTORE_PATH" -ef "$destination" ]]; then
   install -m 600 "$CM_KEYSTORE_PATH" "$destination"

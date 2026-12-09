@@ -16,7 +16,7 @@ def require(condition, message):
         raise SystemExit(message)
 
 
-def verify(ipa, team, version, build):
+def verify(ipa, team, version, build, certificate_sha256):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         subprocess.run(["ditto", "-x", "-k", ipa, root], check=True)
@@ -55,8 +55,12 @@ def verify(ipa, team, version, build):
         require("Default" in ent.get("com.apple.developer.applesignin", []), "Missing Apple sign-in.")
         subprocess.run(["codesign", "-d", "--extract-certificates", app], cwd=root, check=True)
         cert = root / "codesign0"
-        require(cert.read_bytes() in profile["DeveloperCertificates"],
+        cert_der = cert.read_bytes()
+        require(cert_der in profile["DeveloperCertificates"],
                 "Signing certificate is absent from the provisioning profile.")
+        fingerprint = hashlib.sha256(cert_der).hexdigest()
+        require(fingerprint == certificate_sha256.replace(":", "").lower(),
+                "IPA signer differs from the existing approved distribution certificate.")
         subprocess.run(["openssl", "x509", "-inform", "DER", "-in", cert, "-noout", "-checkend", "0"],
                        check=True)
     digest = hashlib.sha256()
@@ -72,5 +76,7 @@ if __name__ == "__main__":
     parser.add_argument("--team", required=True, help="Apple Developer Team ID from the existing integration")
     parser.add_argument("--version", required=True, help="Confirmed iOS marketing version")
     parser.add_argument("--build", required=True, help="Confirmed unused iOS build number")
+    parser.add_argument("--certificate-sha256", required=True,
+                        help="SHA-256 of the existing Apple distribution certificate in DER format")
     args = parser.parse_args()
-    verify(args.ipa.resolve(), args.team, args.version, args.build)
+    verify(args.ipa.resolve(), args.team, args.version, args.build, args.certificate_sha256)
