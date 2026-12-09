@@ -1,0 +1,27 @@
+{
+  "project": "example-rehearsal-only",
+  "location": "REPLACE_WITH_VERIFIED_DATABASE_LOCATION",
+  "operator": "",
+  "cleanupBy": "",
+  "approvalReference": "",
+  "iterationsPerModePerBoard": 10000,
+  "pagingAccounts": 3000,
+  "limits": {
+    "reads": 2400000,
+    "indexBatches": 450000,
+    "writes": 1800000,
+    "deletes": 20000,
+    "rpcs": 900000,
+    "seconds": 28800
+  },
+  "pricing": {
+    "currency": "USD",
+    "quotedOn": "",
+    "source": "",
+    "readsPer100k": 0.06,
+    "writesPer100k": 0.18,
+    "deletesPer100k": 0.02,
+    "otherCostAllowance": 0
+  },
+  "approvedMaximum": 0
+}
