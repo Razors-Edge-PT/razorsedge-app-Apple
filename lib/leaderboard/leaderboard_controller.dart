@@ -33,6 +33,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../profile/core/nz_calendar.dart';
 import 'leaderboard_medals.dart';
 import 'leaderboard_models.dart';
 import 'leaderboard_repository.dart';
@@ -67,36 +68,69 @@ class LeaderboardController extends ChangeNotifier {
 
   final LeaderboardRepository _repo;
   LeaderboardPeriod _period;
-  final Map<LeaderboardPeriod, _PeriodState> _states =
-      <LeaderboardPeriod, _PeriodState>{
-    for (final LeaderboardPeriod p in LeaderboardPeriod.values)
-      p: _PeriodState(),
-  };
+  final Map<(LeaderboardPeriod, String?, LeaderboardSexFilter), _PeriodState>
+      _states = {};
   bool _disposed = false;
 
   bool _ageView = false;
   LeaderboardSexFilter _sexFilter = LeaderboardSexFilter.all;
-  final Map<String, _PeriodState> _sexStates = <String, _PeriodState>{};
+  String? _historyMonth;
+  String? _oldestHistoryMonth;
+  Future<void>? _historyBoundsRead;
+  bool _historyBoundsLoaded = false;
+  bool historyBoundsFailed = false;
 
   LeaderboardSexFilter get sexFilter => _sexFilter;
 
-  _PeriodState _stateFor(LeaderboardPeriod p, LeaderboardSexFilter sex) =>
-      sex == LeaderboardSexFilter.all
-          ? _states[p]!
-          : _sexStates.putIfAbsent('${sex.name}:${p.name}', () => _PeriodState());
+  bool get isHistorical => _period == LeaderboardPeriod.previousMonths;
+  String get _selectedHistoryMonth =>
+      _historyMonth ?? _repo.latestHistoricalMonth;
+  String? get _historyKey => isHistorical ? _selectedHistoryMonth : null;
+  bool get canGoBack =>
+      _oldestHistoryMonth != null &&
+      _selectedHistoryMonth.compareTo(_oldestHistoryMonth!) > 0;
+  bool get canGoForward =>
+      _selectedHistoryMonth.compareTo(_repo.latestHistoricalMonth) < 0;
+
+  Future<void> stepMonth(int step) async {
+    if (!isHistorical ||
+        !(step == -1 && canGoBack || step == 1 && canGoForward)) {
+      return;
+    }
+    _historyMonth = shiftMonthKey(_selectedHistoryMonth, step);
+    _notify();
+    await _startSelection();
+  }
+
+  Future<void> loadHistoryBounds() async {
+    if (_historyBoundsLoaded) return;
+    await (_historyBoundsRead ??= _readHistoryBounds());
+  }
+
+  Future<void> _readHistoryBounds() async {
+    try {
+      _oldestHistoryMonth = await _repo.fetchOldestHistoricalMonth();
+      _historyBoundsLoaded = true;
+      historyBoundsFailed = false;
+    } catch (_) {
+      historyBoundsFailed = true;
+    } finally {
+      _historyBoundsRead = null;
+      _notify();
+    }
+  }
+
+  _PeriodState get _s =>
+      _states.putIfAbsent((_period, _historyKey, _sexFilter), _PeriodState.new);
 
   Future<void> setSexFilter(LeaderboardSexFilter sex) async {
     if (sex == _sexFilter) return;
     _sexFilter = sex;
     _notify();
-    await start();
-    if (_ageView && _s.ageStatus == LeaderboardStatus.idle) {
-      await _loadAge(_period);
-    }
+    await _startSelection();
   }
 
   LeaderboardPeriod get period => _period;
-  _PeriodState get _s => _stateFor(_period, _sexFilter);
 
   /// True while the optional age-adjusted view is shown (never the default).
   bool get ageView => _ageView;
@@ -126,16 +160,14 @@ class LeaderboardController extends ChangeNotifier {
     if (on == _ageView) return;
     _ageView = on;
     _notify();
-    if (on && _s.ageStatus == LeaderboardStatus.idle) await _loadAge(_period);
+    if (on && _s.ageStatus == LeaderboardStatus.idle) await _loadAge();
   }
 
   Future<void> toggleAgeView() => setAgeView(!_ageView);
 
   /// Back to raw / All; any age page still loading is discarded.
   void resetToRaw() {
-    for (final _PeriodState st in <_PeriodState>[
-      ..._states.values, ..._sexStates.values
-    ]) {
+    for (final _PeriodState st in _states.values) {
       st.ageGeneration += 1;
       if (st.ageStatus == LeaderboardStatus.loading) {
         st.ageStatus = LeaderboardStatus.idle;
@@ -160,49 +192,59 @@ class LeaderboardController extends ChangeNotifier {
       _repo.fetchMedalRecordSource(medal);
 
   /// The key of the period being shown ('YYYY-MM' or 'all_time').
-  String get periodKey => _repo.periodKey(_period);
+  String get periodKey => _historyKey ?? _repo.periodKey(_period);
 
   /// Loads the current period if it has not been loaded yet.
   Future<void> start() async {
-    if (_s.status == LeaderboardStatus.idle) await _loadFirst(_period);
+    if (isHistorical) {
+      _historyMonth ??= _repo.latestHistoricalMonth;
+      unawaited(loadHistoryBounds());
+    }
+    if (_s.status == LeaderboardStatus.idle) await _loadFirst();
   }
 
-  /// Reads the shown board's medal snapshot again (one document). The rows
-  /// are not refetched; a failed read keeps the medals already shown.
+  Future<void> _startSelection() async {
+    // Start both reads against the same selection before yielding.
+    await Future.wait(<Future<void>>[
+      start(),
+      if (_ageView && _s.ageStatus == LeaderboardStatus.idle) _loadAge(),
+    ]);
+  }
+
+  /// Reads the shown board's medal snapshot again (one document).
   Future<void> reloadMedals() async {
     if (_s.status == LeaderboardStatus.idle) return;
-    await _loadMedals(_period);
+    await _loadMedals(_s, _period, _historyKey);
   }
 
   Future<void> selectPeriod(LeaderboardPeriod next) async {
     if (next == _period) return;
     _period = next;
     _notify();
-    // A board loaded earlier keeps its rows, but its medals are read again:
-    // they may have been empty or older when it was first shown.
+    // A previously shown board keeps its rows, but its medals are read again.
     unawaited(reloadMedals());
-    await start();
-    if (_ageView && _s.ageStatus == LeaderboardStatus.idle) {
-      await _loadAge(_period);
-    }
+    await _startSelection();
   }
 
-  Future<void> retry() => _ageView ? _loadAge(_period) : _loadFirst(_period);
+  Future<void> retry() => _ageView ? _loadAge() : _loadFirst();
 
-  Future<void> refresh() => _ageView ? _loadAge(_period) : _loadFirst(_period);
+  Future<void> refresh() => retry();
 
-  Future<void> _loadFirst(LeaderboardPeriod p) async {
+  Future<void> _loadFirst() async {
+    final LeaderboardPeriod p = _period;
+    final String? month = _historyKey;
     final LeaderboardSexFilter sex = _sexFilter;
-    final _PeriodState s = _stateFor(p, sex);
+    final _PeriodState s = _s;
     final int gen = ++s.generation;
     s.status = LeaderboardStatus.loading;
     s.error = null;
     _notify();
-    unawaited(_loadMedals(p));
-    unawaited(_loadInfo(p));
+    unawaited(_loadMedals(s, p, month));
+    unawaited(_loadInfo(s, p, month));
     try {
-      final LeaderboardPageResult page =
-          sex == LeaderboardSexFilter.all
+      final LeaderboardPageResult page = month != null
+          ? await _repo.fetchHistoricalPage(month, sex: sex)
+          : sex == LeaderboardSexFilter.all
               ? await _repo.fetchPage(p, limit: LeaderboardRepository.boardSize)
               : await _repo.fetchSexPage(p, sex);
       if (gen != s.generation) return;
@@ -223,18 +265,22 @@ class LeaderboardController extends ChangeNotifier {
     _notify();
   }
 
-  Future<void> _loadAge(LeaderboardPeriod p) async {
+  Future<void> _loadAge() async {
+    final LeaderboardPeriod p = _period;
+    final String? month = _historyKey;
     final LeaderboardSexFilter sex = _sexFilter;
-    final _PeriodState s = _stateFor(p, sex);
+    final _PeriodState s = _s;
     final int gen = ++s.ageGeneration;
     s.ageStatus = LeaderboardStatus.loading;
     s.ageError = null;
     _notify();
-    unawaited(_loadInfo(p));
+    unawaited(_loadInfo(s, p, month));
     try {
-      final LeaderboardPageResult page =
-          sex == LeaderboardSexFilter.all
-              ? await _repo.fetchAgePage(p, limit: LeaderboardRepository.boardSize)
+      final LeaderboardPageResult page = month != null
+          ? await _repo.fetchHistoricalPage(month, sex: sex, ageAdjusted: true)
+          : sex == LeaderboardSexFilter.all
+              ? await _repo.fetchAgePage(p,
+                  limit: LeaderboardRepository.boardSize)
               : await _repo.fetchSexPage(p, sex, ageAdjusted: true);
       // Superseded, or the view was reset to raw meanwhile: never shown.
       if (gen != s.ageGeneration) return;
@@ -254,12 +300,16 @@ class LeaderboardController extends ChangeNotifier {
     _notify();
   }
 
-  Future<void> _loadInfo(LeaderboardPeriod p) async {
-    final LeaderboardSexFilter sex = _sexFilter;
-    final _PeriodState s = _stateFor(p, sex);
+  Future<void> _loadInfo(
+    _PeriodState s,
+    LeaderboardPeriod p,
+    String? month,
+  ) async {
     final int gen = ++s.infoGeneration;
     try {
-      final LeaderboardBoardInfo info = await _repo.fetchBoardInfo(p);
+      final LeaderboardBoardInfo info = month == null
+          ? await _repo.fetchBoardInfo(p)
+          : await _repo.fetchBoardInfoForKey(month);
       if (gen != s.infoGeneration) return;
       s.info = info;
       _notify();
@@ -268,12 +318,16 @@ class LeaderboardController extends ChangeNotifier {
     }
   }
 
-  Future<void> _loadMedals(LeaderboardPeriod p) async {
-    final LeaderboardSexFilter sex = _sexFilter;
-    final _PeriodState s = _stateFor(p, sex);
+  Future<void> _loadMedals(
+    _PeriodState s,
+    LeaderboardPeriod p,
+    String? month,
+  ) async {
     final int gen = ++s.medalGeneration;
     try {
-      final LeaderboardMedals m = await _repo.fetchMedals(p);
+      final LeaderboardMedals m = month == null
+          ? await _repo.fetchMedals(p)
+          : await _repo.fetchMedalsForKey(month);
       if (gen != s.medalGeneration) return;
       s.medals = m;
       _notify();

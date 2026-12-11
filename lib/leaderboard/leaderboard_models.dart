@@ -6,6 +6,7 @@
 /// display value here and nowhere earlier, so no client ever adds floats.
 library;
 
+import '../profile/core/nz_calendar.dart';
 import '../profile/core/re_catalog.dart' show reExerciseById;
 import '../profile/data/identity_repository.dart' show kUnknownAthleteName;
 
@@ -15,9 +16,7 @@ const int kRePointUnits = 10000;
 /// Period key of the all-time leaderboard.
 const String kAllTimePeriodKey = 'all_time';
 
-/// The two periods the app shows. Historical months are kept server-side but
-/// not browsable yet.
-enum LeaderboardPeriod { thisMonth, allTime }
+enum LeaderboardPeriod { thisMonth, previousMonths, allTime }
 
 /// Ephemeral presentation choice; never a profile or stored preference.
 enum LeaderboardSexFilter { all, male, female }
@@ -89,8 +88,11 @@ class LeaderboardBoardInfo {
 }
 
 extension LeaderboardPeriodLabel on LeaderboardPeriod {
-  String get label =>
-      this == LeaderboardPeriod.thisMonth ? 'This Month' : 'All Time';
+  String get label => switch (this) {
+        LeaderboardPeriod.thisMonth => 'This Month',
+        LeaderboardPeriod.previousMonths => 'Previous Months',
+        LeaderboardPeriod.allTime => 'All Time',
+      };
 }
 
 /// The `YYYY-MM` key of [now]'s calendar month — the athlete's LOCAL month,
@@ -99,10 +101,11 @@ String monthPeriodKey(DateTime now) =>
     '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}';
 
 /// The period key to query for [period] at [now].
-String periodKeyFor(LeaderboardPeriod period, DateTime now) =>
-    period == LeaderboardPeriod.allTime
-        ? kAllTimePeriodKey
-        : monthPeriodKey(now);
+String periodKeyFor(LeaderboardPeriod period, DateTime now) => switch (period) {
+      LeaderboardPeriod.thisMonth => monthPeriodKey(now),
+      LeaderboardPeriod.previousMonths => latestCompletedNzMonth(now),
+      LeaderboardPeriod.allTime => kAllTimePeriodKey,
+    };
 
 /// "1234.56" from integer units. Always two decimals.
 String formatRePointUnits(int units) {

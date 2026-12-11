@@ -165,6 +165,24 @@ class ProfileController extends ChangeNotifier {
         listenerFailed: failed,
       );
 
+  /// The same access check as the live monthly showcase. A public board
+  /// entry alone never grants access to historical profile content.
+  bool get mayReadHistory =>
+      !_sessionEnded &&
+      !_monthly.isDenied &&
+      (isOwner ||
+          _viewerIsFriend ||
+          (_monthly.isAnswered &&
+              !_monthly.isFromCache &&
+              !_failed.contains(_kMonthly)));
+
+  MonthlyView historyDetails(String period) => MonthlyView.resolvePeriod(
+        _sessionEnded ? const MonthlySource.denied() : _monthly,
+        period: period,
+        mayUseCache: isOwner || _viewerIsFriend,
+        listenerFailed: _failed.contains(_kMonthly),
+      );
+
   /// Forgets the monthly scores and asks the server for them again.
   void _reloadMonthly() {
     _monthly = const MonthlySource.pending();

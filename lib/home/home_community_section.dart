@@ -54,6 +54,7 @@ class HomeCommunitySection extends StatefulWidget {
     super.key,
     required this.scrollController,
     required this.onOpenProfile,
+    this.onOpenHistoricalProfile,
     required this.onOpenPost,
     this.actingAsOtherAccount = false,
     this.feed,
@@ -66,6 +67,7 @@ class HomeCommunitySection extends StatefulWidget {
   /// The home page's scroll controller. The feed pages from it.
   final ScrollController scrollController;
   final void Function(String uid) onOpenProfile;
+  final void Function(String uid, String month)? onOpenHistoricalProfile;
   final void Function(FeedItem item) onOpenPost;
   final bool actingAsOtherAccount;
 
@@ -157,6 +159,7 @@ class _HomeCommunitySectionState extends State<HomeCommunitySection> {
               child: LeaderboardView(
                 controller: board,
                 onOpenProfile: widget.onOpenProfile,
+                onOpenHistoricalProfile: widget.onOpenHistoricalProfile,
                 buddies: widget.buddies,
               ),
             ),

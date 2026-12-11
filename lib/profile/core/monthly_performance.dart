@@ -173,7 +173,9 @@ class MonthlyPerformance {
 
 /// The published snapshot: the months it covers, by period key.
 class MonthlySnapshot {
-  const MonthlySnapshot._(this._months);
+  const MonthlySnapshot._(this._months, this.formulaVersion);
+
+  final String? formulaVersion;
 
   /// A month that is present but unusable maps to null.
   final Map<String, MonthlyPerformance?> _months;
@@ -192,11 +194,14 @@ class MonthlySnapshot {
     }
     final Object? months = raw['months'];
     if (months is! Map) return null;
-    return MonthlySnapshot._(<String, MonthlyPerformance?>{
-      for (final MapEntry<Object?, Object?> e in months.entries)
-        if (e.key case final String key)
-          key: MonthlyPerformance._fromMap(key, e.value),
-    });
+    return MonthlySnapshot._(
+      <String, MonthlyPerformance?>{
+        for (final MapEntry<Object?, Object?> e in months.entries)
+          if (e.key case final String key)
+            key: MonthlyPerformance._fromMap(key, e.value),
+      },
+      raw['formulaVersion'] is String ? raw['formulaVersion'] as String : null,
+    );
   }
 }
 
@@ -258,8 +263,13 @@ enum MonthlyStatus {
 
 /// The THIS MONTH section, resolved for the current New Zealand month.
 class MonthlyView {
-  const MonthlyView._(this.periodKey, this.status,
-      {this.month, this.isSavedCopy = false});
+  const MonthlyView._(
+    this.periodKey,
+    this.status, {
+    this.month,
+    this.isSavedCopy = false,
+    this.formulaVersion,
+  });
 
   /// The current month — always, whatever month the data is for.
   final String periodKey;
@@ -267,6 +277,7 @@ class MonthlyView {
 
   /// Set only when [status] is [MonthlyStatus.empty] or [MonthlyStatus.ready].
   final MonthlyPerformance? month;
+  final String? formulaVersion;
 
   /// [month] may be out of date: it is this device's saved copy, or its
   /// listener has since failed.
@@ -281,8 +292,20 @@ class MonthlyView {
     required DateTime now,
     required bool mayUseCache,
     bool listenerFailed = false,
+  }) =>
+      resolvePeriod(
+        source,
+        period: nzPeriodKey(now),
+        mayUseCache: mayUseCache,
+        listenerFailed: listenerFailed,
+      );
+
+  static MonthlyView resolvePeriod(
+    MonthlySource source, {
+    required String period,
+    required bool mayUseCache,
+    bool listenerFailed = false,
   }) {
-    final String period = nzPeriodKey(now);
     MonthlyView as(MonthlyStatus status) => MonthlyView._(period, status);
 
     if (source.isDenied) return as(MonthlyStatus.denied);
@@ -303,6 +326,7 @@ class MonthlyView {
       month.isEmpty ? MonthlyStatus.empty : MonthlyStatus.ready,
       month: month,
       isSavedCopy: unconfirmed,
+      formulaVersion: source.snapshot?.formulaVersion,
     );
   }
 }

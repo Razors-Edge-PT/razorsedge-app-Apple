@@ -16,7 +16,9 @@ library;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 
-import '../profile/data/profile_repository.dart' show ShowcaseSource, kShowcaseV2Field;
+import '../profile/core/nz_calendar.dart';
+import '../profile/data/profile_repository.dart'
+    show ShowcaseSource, kShowcaseV2Field;
 import '../profile/core/showcase_v2_models.dart';
 import '../profile/ui/record_presentation.dart';
 import '../profile/ui/units.dart';
@@ -44,6 +46,69 @@ class LeaderboardRepository {
   /// The period key [period] resolves to right now.
   String periodKey(LeaderboardPeriod period) => periodKeyFor(period, _clock());
 
+  String get latestHistoricalMonth => latestCompletedNzMonth(_clock());
+
+  /// The oldest recorded board parent, with one bounded indexed read.
+  Future<String?> fetchOldestHistoricalMonth() async {
+    final snapshot = await _db
+        .collection('leaderboards')
+        .where('kind', isEqualTo: 'month')
+        .where(FieldPath.documentId, isLessThanOrEqualTo: latestHistoricalMonth)
+        .orderBy(FieldPath.documentId)
+        .limit(1)
+        .get();
+    final String? key = snapshot.docs.firstOrNull?.id;
+    return key != null && isMonthKey(key) ? key : null;
+  }
+
+  /// A direct read of the recorded raw points (including outside the top 20).
+  Future<Map<String, dynamic>?> fetchHistoricalEntry(
+    String month,
+    String uid,
+  ) async {
+    await _checkHistoricalMonth(month);
+    final snapshot = await _db
+        .collection('leaderboards')
+        .doc(month)
+        .collection('entries')
+        .doc(uid)
+        .get();
+    return snapshot.data();
+  }
+
+  Future<LeaderboardPageResult> fetchHistoricalPage(
+    String month, {
+    required LeaderboardSexFilter sex,
+    bool ageAdjusted = false,
+  }) async {
+    await _checkHistoricalMonth(month);
+    if (sex != LeaderboardSexFilter.all) {
+      return _fetchSexPage(
+        month,
+        sex,
+        ageAdjusted: ageAdjusted,
+        completedMonth: true,
+      );
+    }
+    return ageAdjusted
+        ? _fetchAgePage(month, limit: boardSize)
+        : _fetchPage(month, limit: boardSize);
+  }
+
+  Future<void> _checkHistoricalMonth(String month) async {
+    if (!isMonthKey(month) || month.compareTo(latestHistoricalMonth) > 0) {
+      throw ArgumentError.value(month, 'month');
+    }
+    // The accepted closer writes the final stamp atomically with the rows.
+    // A formula-marked board still awaiting that stamp must not be presented
+    // as the completed result. Legacy boards have no marker.
+    final snapshot = await _db.collection('leaderboards').doc(month).get();
+    final fields = snapshot.data();
+    if (fields?['entryGeneration'] != null && fields?['final'] is! Map) {
+      throw const HistoricalMonthPending();
+    }
+  }
+
   Query<Map<String, dynamic>> _query(String key) => _db
       .collection('leaderboards')
       .doc(key)
@@ -60,8 +125,21 @@ class LeaderboardRepository {
     Object? after,
     int startRank = 1,
     int limit = pageSize,
+  }) =>
+      _fetchPage(
+        periodKey(period),
+        after: after,
+        startRank: startRank,
+        limit: limit,
+      );
+
+  Future<LeaderboardPageResult> _fetchPage(
+    String key, {
+    Object? after,
+    int startRank = 1,
+    required int limit,
   }) async {
-    Query<Map<String, dynamic>> q = _query(periodKey(period)).limit(limit);
+    Query<Map<String, dynamic>> q = _query(key).limit(limit);
     if (after is DocumentSnapshot) q = q.startAfterDocument(after);
     final QuerySnapshot<Map<String, dynamic>> snap = await q.get();
     final List<LeaderboardEntry> entries = <LeaderboardEntry>[];
@@ -85,11 +163,19 @@ class LeaderboardRepository {
   /// athlete is ranked server-side (adjusted total desc, the raw tie date,
   /// uid) and only complete entries of the current age model are queried — the
   /// raw top 20 is never re-sorted locally.
-  Future<LeaderboardPageResult> fetchAgePage(LeaderboardPeriod period,
-      {int limit = boardSize}) async {
+  Future<LeaderboardPageResult> fetchAgePage(
+    LeaderboardPeriod period, {
+    int limit = boardSize,
+  }) =>
+      _fetchAgePage(periodKey(period), limit: limit);
+
+  Future<LeaderboardPageResult> _fetchAgePage(
+    String key, {
+    required int limit,
+  }) async {
     final QuerySnapshot<Map<String, dynamic>> snap = await _db
         .collection(kLeaderboardsAgeCollection)
-        .doc(periodKey(period))
+        .doc(key)
         .collection('entries')
         .where('ageModelVersion', isEqualTo: kAgeModelVersion)
         .where('ageComplete', isEqualTo: true)
@@ -128,7 +214,21 @@ class LeaderboardRepository {
           ? fetchAgePage(period, limit: limit)
           : fetchPage(period, limit: limit);
     }
-    final String key = periodKey(period);
+    return _fetchSexPage(
+      periodKey(period),
+      sex,
+      ageAdjusted: ageAdjusted,
+      limit: limit,
+    );
+  }
+
+  Future<LeaderboardPageResult> _fetchSexPage(
+    String key,
+    LeaderboardSexFilter sex, {
+    required bool ageAdjusted,
+    int limit = boardSize,
+    bool completedMonth = false,
+  }) async {
     final DocumentSnapshot<Map<String, dynamic>> snap = await _db
         .collection(ageAdjusted ? kLeaderboardsAgeCollection : 'leaderboards')
         .doc('${key}_${sex.name}')
@@ -143,6 +243,7 @@ class LeaderboardRepository {
         rows is! List ||
         rows.length > boardSize ||
         (ageAdjusted && data['ageModelVersion'] != kAgeModelVersion)) {
+      if (completedMonth) throw const HistoricalFilterUnavailable();
       throw StateError('Sex-filtered leaderboard unavailable');
     }
     final DateTime? generatedAt = DateTime.tryParse(
@@ -150,8 +251,9 @@ class LeaderboardRepository {
     );
     // Seen-once boards remain available offline, matching the normal board.
     if (generatedAt == null ||
-        (!snap.metadata.isFromCache &&
+        ((completedMonth || !snap.metadata.isFromCache) &&
             _clock().difference(generatedAt).inMinutes > 150)) {
+      if (completedMonth) throw const HistoricalFilterUnavailable();
       throw StateError('Sex-filtered leaderboard needs an update');
     }
     final List<LeaderboardEntry> entries = <LeaderboardEntry>[];
@@ -175,20 +277,25 @@ class LeaderboardRepository {
 
   /// [period]'s board extras: the raw-board silver set and the age view's
   /// counts. ONE small server-written document.
-  Future<LeaderboardBoardInfo> fetchBoardInfo(LeaderboardPeriod period) async {
-    final DocumentSnapshot<Map<String, dynamic>> snap = await _db
-        .collection(kLeaderboardsAgeCollection)
-        .doc(periodKey(period))
-        .get();
-    return LeaderboardBoardInfo.fromMap(snap.data(),
-        isFromCache: snap.metadata.isFromCache);
+  Future<LeaderboardBoardInfo> fetchBoardInfo(LeaderboardPeriod period) =>
+      fetchBoardInfoForKey(periodKey(period));
+
+  Future<LeaderboardBoardInfo> fetchBoardInfoForKey(String key) async {
+    final DocumentSnapshot<Map<String, dynamic>> snap =
+        await _db.collection(kLeaderboardsAgeCollection).doc(key).get();
+    return LeaderboardBoardInfo.fromMap(
+      snap.data(),
+      isFromCache: snap.metadata.isFromCache,
+    );
   }
 
   /// The category medals of [period]: ONE small server-written document per
   /// board. Like the entries it goes through Firestore's persistence, so a
   /// board's medals seen once are still shown offline.
-  Future<LeaderboardMedals> fetchMedals(LeaderboardPeriod period) async {
-    final String key = periodKey(period);
+  Future<LeaderboardMedals> fetchMedals(LeaderboardPeriod period) =>
+      fetchMedalsForKey(periodKey(period));
+
+  Future<LeaderboardMedals> fetchMedalsForKey(String key) async {
     final DocumentSnapshot<Map<String, dynamic>> snap =
         await _db.collection(kLeaderboardMedalsCollection).doc(key).get();
     return LeaderboardMedals.fromMap(key, snap.data(),
@@ -228,4 +335,13 @@ class LeaderboardRepository {
     }
     return null;
   }
+}
+
+/// This historical month has no usable published snapshot for the filter.
+class HistoricalFilterUnavailable implements Exception {
+  const HistoricalFilterUnavailable();
+}
+
+class HistoricalMonthPending implements Exception {
+  const HistoricalMonthPending();
 }

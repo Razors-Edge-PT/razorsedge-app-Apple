@@ -40,6 +40,7 @@ import 'data/username_rules.dart';
 import 'profile_controller.dart';
 import 'profile_services.dart';
 import 'ui/big_five_showcase.dart';
+import 'ui/historical_showcase.dart';
 import 'ui/media_detail_page.dart';
 import 'ui/media_grid.dart';
 import 'ui/monthly_showcase.dart';
@@ -51,7 +52,14 @@ import 'ui/story_launch.dart';
 import 'ui/units.dart';
 
 class ProfileScreen extends StatefulWidget {
-  const ProfileScreen({super.key, this.viewedUid, this.readOnly = false});
+  const ProfileScreen({
+    super.key,
+    this.viewedUid,
+    this.readOnly = false,
+    this.initialHistoryMonth,
+  });
+
+  final String? initialHistoryMonth;
 
   /// Whose profile to show. Null means the signed-in user's own.
   final String? viewedUid;
@@ -245,6 +253,18 @@ class _ProfileScreenState extends State<ProfileScreen>
                 monthly: NzMonthBuilder(
                   builder: (_) => MonthlyShowcase(
                     view: c.monthly,
+                    unitsFor: c.showcase.unitsFor,
+                  ),
+                ),
+                initialTab: widget.initialHistoryMonth == null
+                    ? PerformanceTab.lifetime
+                    : PerformanceTab.previousMonths,
+                previousMonths: NzMonthBuilder(
+                  builder: (_) => HistoricalShowcase(
+                    uid: c.targetUid,
+                    initialMonth: widget.initialHistoryMonth,
+                    mayRead: c.mayReadHistory,
+                    detailsFor: c.historyDetails,
                     unitsFor: c.showcase.unitsFor,
                   ),
                 ),
