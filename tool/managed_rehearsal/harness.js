@@ -440,12 +440,27 @@ async function concurrentPublishers(ctx, p) {
     if (problems.length) {
       const near = ctx.switches.filter((s) => s.periods.includes(p)).slice(-3)
         .map((s) => ({ tag: s.tag, at: stamp(s.at) }));
-      stats.bad.push({ tag, problems, readTime: stamp(readTime), near,
+      stats.bad.push({ tag, problems, readTime: stamp(readTime), at: readTime, near,
         updated: outputs.map((o) => o.updated), versions: outputs.slice(0, 10).map((o) => o.data && o.data.generatedAt),
         counts: outputs[10].data && [outputs[10].data.rankedCount, outputs[10].data.incompleteCount] });
     }
     return problems.length === 0;
   });
+  // Diagnosis only, never a pass. Once nothing is writing, read the sources
+  // again at each bad publish's own read time. A database whose read-only
+  // transactions see one moment gives a pure state there; a pure state that
+  // the publish did not show means that publish's own read was mixed.
+  for (const b of stats.bad) {
+    if (!b.at) continue;
+    b.sourceAtReadTime = (await ctx.db.runTransaction((tx) => readOnce(ctx, p, tx),
+      { readOnly: true, readTime: b.at })) || 'mixed';
+    delete b.at;
+  }
+  stats.diagnosis = stats.bad.reduce((n, b) => {
+    const k = b.sourceAtReadTime ? `source at read time ${b.sourceAtReadTime}, expected ${b.tag}` : 'no read time';
+    n[k] = (n[k] || 0) + 1;
+    return n;
+  }, {});
   // Once switching stops, one more publish leaves nothing to report.
   const final = await ctx.ageFs.publishBoard(p, version(ctx));
   stats.finalOutcome = final.outcome;

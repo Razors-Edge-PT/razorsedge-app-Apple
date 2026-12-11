@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+'use strict';
+
+// ROLLOUT 3c and 3f, on the route format production actually has.
+//
+// G's functions/scripts/release_drain_manifest.js proves a Firestore trigger's
+// route only from an Eventarc destination of the form { cloudRun: { service } }.
+// Every Firestore trigger in goodlift-us-storage (inventory of 2026-12-11) is
+// managed by Cloud Functions gen2 and names its destination as
+//   { cloudFunction: "projects/<p>/locations/us-central1/functions/<Name>" }
+// so G's manifest reports all fifteen as unrouted and 3c can never pass.
+//
+// This adapter changes no verdict of G's. It resolves each cloudFunction
+// destination to its Cloud Run service through that function's own Cloud
+// Functions v2 record, and only when the two records name each other:
+//   * the trigger names exactly one GEN_2, ACTIVE function, in this project
+//     and region;
+//   * that function's eventTrigger.trigger is this trigger, and its event type
+//     is the trigger's type filter;
+//   * that function's serviceConfig.service is a Cloud Run service in this
+//     project and region.
+// The resolved trigger then goes, unchanged otherwise, to G's own
+// manifestFrom(): filters, location, conditions, revisions and timeouts are
+// all still G's checks. Retirement (--retirement-from) is G's own
+// retirementProblems(). Anything unresolved stays unresolved, so G still
+// reports it, and the reason is added.
+//
+// Read-only: it reads the JSON files the operator saved with gcloud (the 3c
+// list, plus functions-v2.json) and touches no cloud resource.
+//
+//   gcloud functions list --project=goodlift-us-storage --regions=us-central1 --format=json > functions-v2.json
+//   node tool/e1rm_recovery/release_routes.js --g <exact G worktree> --dir "<folder>" [--out "<manifest.json>"]
+//        [--before-observed] [--retirement-from "<before manifest.json>"]
+//
+// Exit codes: 0 complete   1 evidence missing   2 could not run
+
+const fs = require('fs');
+const path = require('path');
+
+const PROJECT = 'goodlift-us-storage';
+const REGION = 'us-central1';
+
+/**
+ * Resolves cloudFunction destinations (pure). Returns { triggers, resolved,
+ * problems }: triggers with a proven cloudRun destination in place of the
+ * cloudFunction one; the others exactly as they were.
+ */
+function resolveRoutes(triggers, functionRecords, project = PROJECT, region = REGION) {
+  const problems = [];
+  const resolved = [];
+  // A name with more than one record maps to null: it proves nothing.
+  const byName = new Map();
+  for (const f of functionRecords || []) {
+    if (!f || typeof f.name !== 'string') continue;
+    if (!byName.has(f.name)) byName.set(f.name, f);
+    else if (byName.get(f.name) !== null) {
+      byName.set(f.name, null);
+      problems.push(`${f.name}: more than one Cloud Functions record`);
+    }
+  }
+  const fnPattern = new RegExp(`^projects/${project}/locations/${region}/functions/([A-Za-z0-9_-]+)$`);
+  const svcPattern = new RegExp(`^projects/${project}/locations/${region}/services/([a-z0-9-]+)$`);
+  const out = (triggers || []).map((tr) => {
+    const dest = tr && tr.destination;
+    if (!dest || dest.cloudRun || typeof dest.cloudFunction !== 'string') return tr;
+    const fail = (why) => { problems.push(`${tr.name}: route via ${dest.cloudFunction} is unproved: ${why}`); return tr; };
+    if (Object.keys(dest).length !== 1) return fail('the destination names more than one target');
+    if (!fnPattern.test(dest.cloudFunction)) return fail('not a function in this project and region');
+    const fn = byName.get(dest.cloudFunction);
+    if (!fn) return fail('no unique Cloud Functions record');
+    if (fn.environment !== 'GEN_2' || fn.state !== 'ACTIVE') return fail(`function is ${fn.environment} ${fn.state}`);
+    const et = fn.eventTrigger || {};
+    if (et.trigger !== tr.name) return fail('the function names a different trigger');
+    const type = (tr.eventFilters || []).find((f) => f.attribute === 'type');
+    if (!type || et.eventType !== type.value) return fail('event types differ');
+    const svc = fn.serviceConfig && fn.serviceConfig.service;
+    const m = typeof svc === 'string' && svc.match(svcPattern);
+    if (!m) return fail('the function names no Cloud Run service in this project and region');
+    resolved.push({ trigger: tr.name, cloudFunction: dest.cloudFunction, service: m[1], retryPolicy: et.retryPolicy || null });
+    return Object.assign({}, tr, { destination: { cloudRun: { service: m[1], region } } });
+  });
+  // A trigger may be proven once; a function may be the destination of one.
+  const seen = new Map();
+  for (const r of resolved) {
+    if (seen.has(r.cloudFunction)) problems.push(`${r.cloudFunction}: more than one trigger resolves to it`);
+    seen.set(r.cloudFunction, r.trigger);
+  }
+  return { triggers: out, resolved, problems };
+}
+
+function parse(argv) {
+  const out = { g: null, dir: null, out: null, before: null, beforeObserved: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--g') out.g = argv[++i];
+    else if (a === '--dir') out.dir = argv[++i];
+    else if (a === '--out') out.out = argv[++i];
+    else if (a === '--retirement-from') out.before = argv[++i];
+    else if (a === '--before-observed') out.beforeObserved = true;
+    else throw new Error(`Unknown option: ${a}`);
+  }
+  if (!out.g) throw new Error('--g (the exact G worktree) is required');
+  if (!out.dir) throw new Error('--dir is required');
+  if (out.before && out.beforeObserved) throw new Error('retirement requires a complete post-deployment export');
+  return out;
+}
+
+function main(argv) {
+  const opts = parse(argv);
+  const w = (s) => process.stdout.write(`${s}\n`);
+  const g = require('../managed_rehearsal/guards').accepted(path.resolve(opts.g));
+  const G = require(path.join(path.resolve(opts.g), 'functions', 'scripts', 'release_drain_manifest.js'));
+  const files = fs.readdirSync(opts.dir);
+  if (!files.some((n) => /^functions-v2.*\.json$/.test(n))) throw new Error('functions-v2.json is missing from --dir');
+  const routes = resolveRoutes(G.readAll(opts.dir, /^eventarc.*\.json$/), G.readAll(opts.dir, /^functions-v2.*\.json$/));
+  const m = G.manifestFrom({
+    functions: G.releaseFunctions(), beforeObserved: opts.beforeObserved,
+    project: G.readAll(opts.dir, /^project\.json$/)[0], database: G.readAll(opts.dir, /^database\.json$/)[0],
+    services: G.readAll(opts.dir, /^run-services.*\.json$/),
+    revisions: G.readAll(opts.dir, /^run-revisions.*\.json$/),
+    triggers: routes.triggers,
+    jobs: G.readAll(opts.dir, /^scheduler-jobs.*\.json$/),
+  });
+  m.adapter = { tool: 'tool/e1rm_recovery/release_routes.js', g: g.commit, resolved: routes.resolved };
+  m.problems.push(...routes.problems);
+  if (opts.before) {
+    const before = JSON.parse(fs.readFileSync(opts.before, 'utf8').replace(/^﻿/, ''));
+    m.problems.push(...G.retirementProblems(before, m, G.readAll(opts.dir, /^retirement-audit.*\.json$/)));
+  }
+  for (const r of m.rows) {
+    w(`${r.name}${r.absentBeforeFirstInstallation ? '  (not installed yet)' : ''}`);
+    for (const v of r.revisions) w(`  revision ${v.revision}  ${v.percent}%${v.tag ? `  tag ${v.tag}` : ''}  timeout ${v.timeoutSeconds} s`);
+    for (const t of r.routes) w(`  route ${JSON.stringify(t)}`);
+  }
+  w(`\n${routes.resolved.length} Eventarc route(s) resolved through their Cloud Functions records.`);
+  if (opts.out) fs.writeFileSync(opts.out, `${JSON.stringify(m, null, 2)}\n`, { flag: 'wx' });
+  if (m.problems.length) {
+    for (const p of m.problems) w(`MISSING: ${p}`);
+    w(`\nSTOP. ${m.problems.length} piece(s) of evidence are missing. Nothing can be called drained.`);
+    return 1;
+  }
+  w(`\nComplete: ${m.rows.length} functions. Wait at least ${m.waitSeconds} s (the longest routed timeout + 5 min).`);
+  return 0;
+}
+
+if (require.main === module) {
+  try {
+    process.exitCode = main(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`release_routes: ${err && err.message}\n`);
+    process.exitCode = 2;
+  }
+}
+
+module.exports = { resolveRoutes, parse, PROJECT, REGION };
