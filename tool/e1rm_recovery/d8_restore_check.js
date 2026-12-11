@@ -113,7 +113,7 @@ async function standingsAt(db, sdk, readTime) {
       last = page.docs[page.docs.length - 1];
     }
     return out;
-  }, { readOnly: true, readTime });
+  }, readTime ? { readOnly: true, readTime } : { readOnly: true });
 }
 
 function summary(map) {
@@ -141,15 +141,16 @@ async function main() {
 
   const started = Date.now();
   const before = await standingsAt(live, sdk.Firestore, T);
-  // The clone is never written; read it at one moment all the same.
-  const cloneAt = sdk.Firestore.Timestamp.fromMillis(Math.floor((Date.now() - 5000) / 1000) * 1000);
-  const restored = await standingsAt(clone, sdk.Firestore, cloneAt);
+  // The clone is never written; read it in one read-only transaction at its
+  // latest state. No read time from this machine's clock, which may run ahead.
+  const cloneAt = new Date().toISOString();
+  const restored = await standingsAt(clone, sdk.Firestore, undefined);
   const missing = [...before.keys()].filter((p) => !restored.has(p));
   const extra = [...restored.keys()].filter((p) => !before.has(p));
   const different = [...before.keys()].filter((p) => restored.has(p) && restored.get(p) !== before.get(p));
 
   fs.writeFileSync(outFile, JSON.stringify({
-    project: a.project, clone: a.clone, snapshot: a.snapshot, cloneReadAt: cloneAt.toDate().toISOString(),
+    project: a.project, clone: a.clone, snapshot: a.snapshot, cloneReadStartedLocal: cloneAt,
     live: Object.fromEntries(before), restored: Object.fromEntries(restored), missing, extra, different,
   }, null, 1), { mode: 0o600, flag: 'wx' });
 
