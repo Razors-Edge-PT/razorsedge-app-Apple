@@ -123,3 +123,45 @@ test('with G: resolved routes pass G\'s own checks, and G still refuses bad filt
   const refused = G.manifestFrom(Object.assign({}, base, { triggers: resolveRoutes([bad], [rec]).triggers }));
   assert.ok(refused.problems.some((p) => p.includes('invalid Eventarc')), 'G\'s filter check still applies');
 });
+
+const fsx = require('node:fs');
+const os = require('node:os');
+const { reader } = require('../release_routes');
+const { planRetirement } = require('../retire_revisions');
+
+test('rehearsal mapping: synthetic evidence is judged by G as production evidence', { skip: !process.env.GOODLIFT_G_WORKTREE }, () => {
+  const G = require(path.join(process.env.GOODLIFT_G_WORKTREE, 'functions', 'scripts', 'release_drain_manifest.js'));
+  const R = 'goodlift-e1rm-rehearsal';
+  const dir = fsx.mkdtempSync(path.join(os.tmpdir(), 'routes-'));
+  const audit = [{ operation: { last: true }, protoPayload: { serviceName: 'run.googleapis.com',
+    methodName: 'google.cloud.run.v2.Revisions.DeleteRevision',
+    resourceName: `projects/${R}/locations/us-central1/services/svc/revisions/svc-00001-old`, status: {} } }];
+  fsx.writeFileSync(path.join(dir, 'retirement-audit.json'), '\uFEFF' + JSON.stringify(audit));
+  fsx.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ projectId: R, projectNumber: '42' }));
+  const mapped = reader(G, R);
+  assert.equal(mapped.all(dir, /^project\.json$/)[0].projectId, 'goodlift-us-storage');
+  const logs = mapped.all(dir, /^retirement-audit.*\.json$/);
+  const before = { problems: [], rows: [{ name: 'f', service: 'svc', inventory: ['svc-00001-old'] }] };
+  const after = { problems: [], rows: [{ name: 'f', service: 'svc', inventory: ['svc-00002-new'],
+    revisions: [{ revision: 'svc-00002-new', percent: 100 }] }] };
+  assert.deepEqual(G.retirementProblems(before, after, logs), [], 'mapped audit proves retirement');
+  assert.ok(G.retirementProblems(before, after, reader(G, undefined).all(dir, /^retirement-audit.*\.json$/)).length > 0,
+    'unmapped synthetic audit never counts for production');
+  fsx.rmSync(dir, { recursive: true, force: true });
+});
+
+test('retirement plan: only listed revisions, never while routed, and only with one 100% successor', () => {
+  const before = { rows: [{ service: 'svc', inventory: ['svc-1', 'svc-2'] }, { service: 'none', inventory: [] }] };
+  const ok = { svc: { traffic: [{ type: 'TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST', percent: 100 }], latestReadyRevision: 'x/revisions/svc-3' } };
+  const r = planRetirement(before, ok, { svc: ['svc-1', 'svc-2', 'svc-3'] });
+  assert.deepEqual(r.problems, []);
+  assert.deepEqual(r.deletions, [{ service: 'svc', revision: 'svc-1' }, { service: 'svc', revision: 'svc-2' }]);
+  assert.deepEqual(planRetirement(before, ok, { svc: ['svc-2', 'svc-3'] }).deletions, [{ service: 'svc', revision: 'svc-2' }], 'already gone is skipped');
+  const tagged = { svc: { traffic: [{ revision: 'x/revisions/svc-3', percent: 100 }, { revision: 'x/revisions/svc-1', percent: 0, tag: 'old' }] } };
+  assert.ok(planRetirement(before, tagged, { svc: ['svc-1', 'svc-3'] }).problems.some((p) => p.includes('svc-1 still has traffic or a tag')));
+  const split = { svc: { traffic: [{ revision: 'x/revisions/svc-3', percent: 50 }, { revision: 'x/revisions/svc-2', percent: 50 }] } };
+  assert.ok(planRetirement(before, split, { svc: ['svc-2', 'svc-3'] }).problems.length >= 2);
+  const stillOld = { svc: { traffic: [{ revision: 'x/revisions/svc-2', percent: 100 }] } };
+  assert.ok(planRetirement(before, stillOld, { svc: ['svc-2'] }).problems.some((p) => p.includes('no single 100% successor')));
+  assert.ok(planRetirement(before, {}, {}).problems.some((p) => p.includes('service not found')));
+});

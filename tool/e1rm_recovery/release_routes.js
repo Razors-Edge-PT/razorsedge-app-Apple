@@ -88,6 +88,29 @@ function resolveRoutes(triggers, functionRecords, project = PROJECT, region = RE
   return { triggers: out, resolved, problems };
 }
 
+/**
+ * Reads evidence like G's readAll(). For --rehearsal-project only, every
+ * occurrence of that project id is first replaced with goodlift-us-storage,
+ * so that G's checks, which name the production project, judge a synthetic
+ * project's real gcloud and audit output unchanged. The mapping is recorded.
+ */
+function reader(G, rehearsal) {
+  const map = (text) => (rehearsal ? text.split(rehearsal).join(PROJECT) : text);
+  const parseText = (text) => JSON.parse(map(text.replace(/^\uFEFF/, '')));
+  return {
+    all(dir, re) {
+      if (!rehearsal) return G.readAll(dir, re);
+      const out = [];
+      for (const f of fs.readdirSync(dir).filter((n) => re.test(n)).sort()) {
+        const v = parseText(fs.readFileSync(path.join(dir, f), 'utf8'));
+        out.push(...(Array.isArray(v) ? v : [v]));
+      }
+      return out;
+    },
+    file: (file) => parseText(fs.readFileSync(file, 'utf8')),
+  };
+}
+
 function parse(argv) {
   const out = { g: null, dir: null, out: null, before: null, beforeObserved: false };
   for (let i = 0; i < argv.length; i += 1) {
@@ -97,11 +120,15 @@ function parse(argv) {
     else if (a === '--out') out.out = argv[++i];
     else if (a === '--retirement-from') out.before = argv[++i];
     else if (a === '--before-observed') out.beforeObserved = true;
+    else if (a === '--rehearsal-project') out.rehearsal = argv[++i];
     else throw new Error(`Unknown option: ${a}`);
   }
   if (!out.g) throw new Error('--g (the exact G worktree) is required');
   if (!out.dir) throw new Error('--dir is required');
   if (out.before && out.beforeObserved) throw new Error('retirement requires a complete post-deployment export');
+  if (out.rehearsal !== undefined && (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(out.rehearsal) || out.rehearsal === PROJECT)) {
+    throw new Error('--rehearsal-project must name a synthetic project, never production');
+  }
   return out;
 }
 
@@ -112,20 +139,22 @@ function main(argv) {
   const G = require(path.join(path.resolve(opts.g), 'functions', 'scripts', 'release_drain_manifest.js'));
   const files = fs.readdirSync(opts.dir);
   if (!files.some((n) => /^functions-v2.*\.json$/.test(n))) throw new Error('functions-v2.json is missing from --dir');
-  const routes = resolveRoutes(G.readAll(opts.dir, /^eventarc.*\.json$/), G.readAll(opts.dir, /^functions-v2.*\.json$/));
+  const read = reader(G, opts.rehearsal);
+  const routes = resolveRoutes(read.all(opts.dir, /^eventarc.*\.json$/), read.all(opts.dir, /^functions-v2.*\.json$/));
   const m = G.manifestFrom({
     functions: G.releaseFunctions(), beforeObserved: opts.beforeObserved,
-    project: G.readAll(opts.dir, /^project\.json$/)[0], database: G.readAll(opts.dir, /^database\.json$/)[0],
-    services: G.readAll(opts.dir, /^run-services.*\.json$/),
-    revisions: G.readAll(opts.dir, /^run-revisions.*\.json$/),
+    project: read.all(opts.dir, /^project\.json$/)[0], database: read.all(opts.dir, /^database\.json$/)[0],
+    services: read.all(opts.dir, /^run-services.*\.json$/),
+    revisions: read.all(opts.dir, /^run-revisions.*\.json$/),
     triggers: routes.triggers,
-    jobs: G.readAll(opts.dir, /^scheduler-jobs.*\.json$/),
+    jobs: read.all(opts.dir, /^scheduler-jobs.*\.json$/),
   });
-  m.adapter = { tool: 'tool/e1rm_recovery/release_routes.js', g: require('../managed_rehearsal/guards').G, resolved: routes.resolved };
+  m.adapter = { tool: 'tool/e1rm_recovery/release_routes.js', g: require('../managed_rehearsal/guards').G, resolved: routes.resolved,
+    rehearsalProjectMappedToProduction: opts.rehearsal || null };
   m.problems.push(...routes.problems);
   if (opts.before) {
-    const before = JSON.parse(fs.readFileSync(opts.before, 'utf8').replace(/^﻿/, ''));
-    m.problems.push(...G.retirementProblems(before, m, G.readAll(opts.dir, /^retirement-audit.*\.json$/)));
+    const before = read.file(opts.before);
+    m.problems.push(...G.retirementProblems(before, m, read.all(opts.dir, /^retirement-audit.*\.json$/)));
   }
   for (const r of m.rows) {
     w(`${r.name}${r.absentBeforeFirstInstallation ? '  (not installed yet)' : ''}`);
@@ -152,4 +181,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { resolveRoutes, parse, PROJECT, REGION };
+module.exports = { resolveRoutes, parse, reader, PROJECT, REGION };
