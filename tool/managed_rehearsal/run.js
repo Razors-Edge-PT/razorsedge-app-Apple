@@ -132,7 +132,21 @@ async function main() {
   process.env.GCLOUD_PROJECT = plan.project;
   if (!a.offline) process.env.GOOGLE_CLOUD_QUOTA_PROJECT = plan.project;
 
-  const report = {
+  // A resumed run continues the same approved plan: its earlier steps, usage
+  // and runtime carry forward, and the caps apply to all invocations together.
+  const previous = a.resume ? JSON.parse(fs.readFileSync(path.join(evidence, 'run.json'), 'utf8')) : null;
+  if (previous) {
+    assert.equal(previous.planSha256, digest, 'Resume needs the same approved plan');
+    assert.equal(previous.project, plan.project, 'Resume needs the same project');
+    assert.equal(previous.label, a.offline ? 'OFFLINE QUALIFICATION ON THE EMULATOR: NOT EVIDENCE' : 'MANAGED REHEARSAL');
+  }
+  const invocationStarted = Date.now();
+  const priorSeconds = previous ? (previous.elapsedSeconds ?? Object.values(previous.steps)
+    .reduce((n, s) => n + (s.seconds || 0), 0)) : 0;
+  const report = previous ? Object.assign(previous, {
+    verdict: null, finishedAt: null,
+    resumes: (previous.resumes || []).concat({ at: new Date().toISOString(), usageBefore: previous.reserved, secondsBefore: priorSeconds }),
+  }) : {
     verdict: null,
     label: a.offline ? 'OFFLINE QUALIFICATION ON THE EMULATOR: NOT EVIDENCE' : 'MANAGED REHEARSAL',
     project: plan.project, location: plan.location, operator: plan.operator || null,
@@ -142,12 +156,16 @@ async function main() {
     estimate: plan.estimate, iterationsPerModePerBoard: plan.iterationsPerModePerBoard,
     pagingAccounts: plan.pagingAccounts, startedAt: new Date().toISOString(), steps: {},
   };
-  const save = () => fs.writeFileSync(path.join(evidence, 'run.json'), JSON.stringify(report, null, 1));
+  const save = () => {
+    report.elapsedSeconds = priorSeconds + (Date.now() - invocationStarted) / 1000;
+    fs.writeFileSync(path.join(evidence, 'run.json'), JSON.stringify(report, null, 1));
+  };
 
   const admin = g.fromG('firebase-admin');
   admin.initializeApp({ projectId: plan.project });
   const db = admin.firestore();
-  const meter = guards.meter(db, plan.project, plan.limits, report);
+  const meter = guards.meter(db, plan.project, plan.limits, report,
+    previous ? { reserved: previous.reserved, seconds: priorSeconds } : null);
   report.database = await marked(db, meter, plan, digest, a.resume);
   save();
 
@@ -164,6 +182,10 @@ async function main() {
 
   let stopped = null;
   for (const name of a.steps) {
+    if (previous && report.steps[name] && report.steps[name].pass === true) {
+      console.log(`${name}: PASS (carried from the earlier invocation)`);
+      continue;
+    }
     if (stopped) { report.steps[name] = { skipped: stopped }; continue; }
     const started = Date.now();
     try {

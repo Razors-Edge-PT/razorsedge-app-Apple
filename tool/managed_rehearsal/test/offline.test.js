@@ -91,6 +91,22 @@ test('the meter reserves before sending, refuses foreign targets and stops at a 
   assert.equal(db.sent.includes('batchWrite'), false, 'nothing refused was sent');
 });
 
+test('a resumed run starts from the usage and runtime already spent', async () => {
+  const project = 'goodlift-e1rm-rehearsal';
+  const docs = `projects/${project}/databases/(default)/documents`;
+  const db = fakeDb(project);
+  const report = {};
+  const limits = { reads: 10, indexBatches: 5, writes: 3, deletes: 1, rpcs: 100, seconds: 60 };
+  guards.meter(db, project, limits, report, { reserved: { reads: 0, indexBatches: 0, writes: 2, deletes: 0, rpcs: 7 }, seconds: 10 });
+  assert.deepEqual(report.reserved, { reads: 0, indexBatches: 0, writes: 2, deletes: 0, rpcs: 7 });
+  await assert.rejects(async () => db.request('commit', { writes: [{ update: { name: `${docs}/a/1` } }, { update: { name: `${docs}/a/2` } }] }), /resource limit/,
+    'two more writes would pass the plan cap of three');
+  const late = fakeDb(project);
+  guards.meter(late, project, limits, {}, { reserved: { reads: 0, indexBatches: 0, writes: 0, deletes: 0, rpcs: 0 }, seconds: 60 });
+  assert.throws(() => late.request('rollback', {}), /resource limit/, 'no runtime left');
+  assert.throws(() => guards.meter(fakeDb(project), project, limits, {}, { reserved: { reads: -1 }, seconds: 0 }), /unreadable/);
+});
+
 test('each state fits one commit, and A and B differ in every input', () => {
   for (const p of ['2026-12', 'all_time']) {
     const a = worlds.inputs('A', p);

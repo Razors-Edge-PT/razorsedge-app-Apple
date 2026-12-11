@@ -93,12 +93,23 @@ function accepted(root) {
   return { fromG, expose, sdk };
 }
 
-function meter(db, project, limits, report) {
+// [prior] is what earlier invocations of the same approved plan already used,
+// { reserved, seconds }: the caps hold for the whole plan, not per invocation.
+function meter(db, project, limits, report, prior = null) {
   const base = 'projects/' + project + '/databases/(default)';
   const docs = base + '/documents';
   const known = new Set();
   const usage = report.reserved = { reads: 0, indexBatches: 0, writes: 0, deletes: 0, rpcs: 0 };
-  const end = performance.now() + limits.seconds * 1000;
+  let spentSeconds = 0;
+  if (prior) {
+    for (const k of Object.keys(usage)) {
+      assert(Number.isSafeInteger(prior.reserved[k]) && prior.reserved[k] >= 0, 'Earlier usage is unreadable: ' + k);
+      usage[k] = prior.reserved[k];
+    }
+    assert(Number.isFinite(prior.seconds) && prior.seconds >= 0, 'Earlier runtime is unreadable');
+    spentSeconds = prior.seconds;
+  }
+  const end = performance.now() + (limits.seconds - spentSeconds) * 1000;
   let stopped = false;
   function reserve(cost) {
     if (stopped || performance.now() >= end || Object.entries(cost).some(([key, n]) =>
