@@ -4,7 +4,7 @@ import FBSDKCoreKit
 import UserNotifications
 
 @main
-@objc class AppDelegate: FlutterAppDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
@@ -13,20 +13,21 @@ import UserNotifications
       application,
       didFinishLaunchingWithOptions: launchOptions
     )
-    GeneratedPluginRegistrant.register(with: self)
-    registerNotificationChannel()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
+  func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+    GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    registerNotificationChannel(messenger: engineBridge.applicationRegistrar.messenger())
+  }
+
   // "goodlift/notifications" — see lib/push/notification_platform.dart.
-  // Push registration, APNs token forwarding and taps are handled by the
-  // firebase_messaging plugin through FlutterAppDelegate; this channel only
-  // opens the app's settings and clears delivered notifications at logout.
-  private func registerNotificationChannel() {
-    guard let registrar = self.registrar(forPlugin: "GoodLiftNotifications") else { return }
+  // The firebase_messaging plugin handles push registration, APNs tokens and taps.
+  // This channel opens the app's settings and manages delivered notifications.
+  private func registerNotificationChannel(messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(
       name: "goodlift/notifications",
-      binaryMessenger: registrar.messenger()
+      binaryMessenger: messenger
     )
     channel.setMethodCallHandler { call, result in
       switch call.method {
