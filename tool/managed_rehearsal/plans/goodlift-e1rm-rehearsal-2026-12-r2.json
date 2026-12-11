@@ -1,0 +1,50 @@
+{
+  "project": "goodlift-e1rm-rehearsal",
+  "location": "nam5",
+  "operator": "Claude Code (Opus 5.5) for the GoodLift owner",
+  "cleanupBy": "2026-12-31T00:00:00Z",
+  "approvalReference": "Razors-Edge-PT/razorsedge-app-Apple#12, managed rehearsal approved 2026-12-11 (NZ$12 in total; \"Continue the rehearsal ... unattended\"). Second invocation: the first (plan 94e2ca62) stopped at its 8-hour time cap during the source step. Same harness, G, P, project, iterations and scenario; only the caps differ, and both invocations together stay within NZ$12.",
+  "supersedes": {
+    "planSha256": "94e2ca62f28b86abfa994db79840a854f3564a6386e8b15371de764f198d29ea",
+    "stoppedAt": "2026-12-11T12:14:47.597Z",
+    "reason": "time cap of 28800 s reached in the source step",
+    "spentNzdUpperBound": 3.83
+  },
+  "iterationsPerModePerBoard": 10000,
+  "pagingAccounts": 3000,
+  "limits": {
+    "reads": 1700000,
+    "indexBatches": 200000,
+    "writes": 1100000,
+    "deletes": 20000,
+    "rpcs": 400000,
+    "seconds": 50400
+  },
+  "pricing": {
+    "currency": "NZD",
+    "quotedOn": "2026-12-11",
+    "source": "https://cloudbilling.googleapis.com/v1/services/EE2C-7FAC-5E08/skus?currencyCode=NZD",
+    "readsPer100k": 0.1095,
+    "writesPer100k": 0.3285,
+    "deletesPer100k": 0.0365,
+    "otherCostAllowance": 2
+  },
+  "approvedMaximum": 8.17,
+  "harness": {
+    "monthBoard": "2026-12",
+    "closedMonth": "2026-11",
+    "archiveMonth": "2026-10",
+    "listingMonths": [
+      "2026-09",
+      "2026-08",
+      "2026-07"
+    ],
+    "listingEntries": 1100,
+    "readers": 8,
+    "switchIntervalMs": 50,
+    "publishers": 4,
+    "publishRounds": 25,
+    "maxTransientErrors": 50,
+    "captureBudgetSeconds": 1200
+  }
+}
