@@ -154,6 +154,19 @@ async function quietSince(p, revisions, since, controlFrom, controlUntil) {
  * A new revision of [service] made from its current one with [flags], through
  * gcloud. Plain flags only. Returns the new revision's name.
  */
+/** Release services whose traffic does not follow LATEST at 100%: a pinned service ignores every deploy. */
+async function pinned(p, names) {
+  const byName = new Map((await listFunctions(p)).map((f) => [shortName(f.name), f]));
+  const out = [];
+  for (const n of names) {
+    const f = byName.get(n);
+    if (!f || !f.serviceConfig || !f.serviceConfig.service) continue;
+    const s = await getService(p, shortName(f.serviceConfig.service));
+    if (!(s.traffic || []).some((t) => /LATEST/.test(t.type || '') && t.percent === 100)) out.push(`${n}: ${JSON.stringify(s.traffic)}`);
+  }
+  return out;
+}
+
 async function updateService(p, service, flags) {
   synthetic(p);
   const before = shortName((await getService(p, service)).latestCreatedRevision);
@@ -189,5 +202,5 @@ function inventory(p, dir) {
 module.exports = {
   REGION, PRODUCTION, sleep, synthetic, cli, api, paged, shortName,
   listFunctions, getService, listRevisions, getRevision, deployed,
-  logEntries, revisionFilter, quietSince, updateService, removeTag, listJobs, runJob, inventory,
+  logEntries, revisionFilter, quietSince, pinned, updateService, removeTag, listJobs, runJob, inventory,
 };

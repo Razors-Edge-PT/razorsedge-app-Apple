@@ -165,6 +165,8 @@ class Run {
   async deploy(k, label, without = [], { baseline = false } = {}) {
     await this.budget(this.plan.deployEstimateNzd, `deploying ${label}`);
     const names = this.releaseNames().filter((n) => !without.includes(n));
+    const pins = await cloud.pinned(this.project, names);
+    assert.deepEqual(pins, [], `deploy ${label} refused before deploying: these services would ignore it`);
     const start = iso(Date.now() - 5000);
     // Only the OLD baseline is --baseline (deploy_functions.js refuses it for P and later).
     const extra = baseline ? ['--baseline'] : [];
@@ -266,7 +268,12 @@ async function throttle(run, service) {
   const s = await cloud.getService(run.project, service);
   const live = (s.trafficStatuses || []).filter((t) => t.percent > 0);
   if (!(live.length === 1 && cloud.shortName(live[0].revision) === rev)) {
-    cloud.cli('gcloud', ['run', 'services', 'update-traffic', service, `--region=${cloud.REGION}`, `--project=${run.project}`, `--to-revisions=${rev}=100`, '--quiet']);
+    // Never --to-revisions: a pinned service ignores every later function deploy.
+    // The throttled revision is the newest, so LATEST is it.
+    cloud.cli('gcloud', ['run', 'services', 'update-traffic', service, `--region=${cloud.REGION}`, `--project=${run.project}`, '--to-latest', '--quiet']);
+    const again = (await cloud.getService(run.project, service)).trafficStatuses || [];
+    const now = again.filter((t) => t.percent > 0);
+    assert(now.length === 1 && cloud.shortName(now[0].revision) === rev, `${service}: the throttled revision is not serving`);
   }
   return rev;
 }
@@ -343,10 +350,21 @@ const STEPS = {
     const f = run.facts.old.revisions;
     const fns = (await cloud.deployed(run.project, ['showcaseRebuildWorker', 'showcaseOnWorkoutWrite'], null)).functions;
     const worker = fns.showcaseRebuildWorker.service;
+    const originalTimeout = (await cloud.getRevision(run.project, worker, fns.showcaseRebuildWorker.revision)).timeout;
+    assert(/^\d+s$/.test(originalTimeout), `unexpected worker timeout ${originalTimeout}`);
     const tagged = await cloud.updateService(run.project, worker,
       [`--timeout=${run.plan.scenario.tagTimeoutSeconds}`, '--tag=oldhold', '--no-traffic']);
+    // --no-traffic pins LATEST's traffic to a named revision, and a later function
+    // deploy never moves a pinned service. Production follows LATEST, so give it
+    // back, then serve a fresh OLD revision with the original timeout: the
+    // long-timeout revision stays routed by its tag alone.
+    cloud.cli('gcloud', ['run', 'services', 'update-traffic', worker, `--region=${cloud.REGION}`, `--project=${run.project}`, '--to-latest', '--quiet']);
+    const serving = await cloud.updateService(run.project, worker, [`--timeout=${originalTimeout}`]);
+    const s = await cloud.getService(run.project, worker);
+    assert((s.traffic || []).some((t) => /LATEST/.test(t.type || '') && t.percent === 100), 'the worker does not follow its latest revision');
+    assert((s.trafficStatuses || []).some((t) => t.tag === 'oldhold' && cloud.shortName(t.revision) === tagged), 'the oldhold tag was lost');
     const throttled = await throttle(run, fns.showcaseOnWorkoutWrite.service);
-    run.facts.oldHold = { worker, tagged, workoutService: fns.showcaseOnWorkoutWrite.service, throttled, originals: f };
+    run.facts.oldHold = { worker, tagged, serving, workoutService: fns.showcaseOnWorkoutWrite.service, throttled, originals: f };
     return run.facts.oldHold;
   },
 
@@ -393,6 +411,33 @@ const STEPS = {
   },
 
   async deployP(run) {
+    // Resumed after an earlier attempt already deployed P' (the last ledger entry)
+    // but a rehearsal-made traffic pin kept the worker on OLD, and the pin was given
+    // back: adopt that deploy, proving it live now, rather than deploying again.
+    // The switch time is the latest function OR service change, so every wait
+    // and quiet-log proof after it counts from the real last switch.
+    const ledgerFile = path.join(run.dir, 'deploys', 'deploys.json');
+    const ledger = fs.existsSync(ledgerFile) ? JSON.parse(fs.readFileSync(ledgerFile, 'utf8')) : [];
+    const last = ledger[ledger.length - 1];
+    if (last && last.commit === run.plan.commits.pPrime && last.finishedAt) {
+      const names = run.releaseNames();
+      const check = await cloud.deployed(run.project, names, last.startedAt);
+      if (check.ok) {
+        const fnTimes = Object.values(check.functions).map((f) => Date.parse(f.updateTime));
+        const svcTimes = [];
+        for (const s of new Set(Object.values(check.functions).map((f) => f.service))) {
+          svcTimes.push(Date.parse((await cloud.getService(run.project, s)).updateTime));
+        }
+        const repair = path.join(run.dir, 'repair-worker-traffic.json');
+        const d = { adopted: true, ledgerEntry: ledger.length, exit: last.exit, functions: names.length,
+          deployedAt: iso(Math.max(...fnTimes)), switchedAt: iso(Math.max(...fnTimes, ...svcTimes)),
+          revisions: Object.fromEntries(Object.entries(check.functions).map(([n, f]) => [n, f.revision])),
+          repairEvidenceSha256: fs.existsSync(repair) ? sha256(repair) : null };
+        run.log(`deployP: adopted deploy ${d.ledgerEntry} of P' (live on every function); last switch ${d.switchedAt}`);
+        run.facts.p1 = d;
+        return d;
+      }
+    }
     const d = await run.deploy('pPrime', "P'");
     run.facts.p1 = d;
     return d;
@@ -418,7 +463,7 @@ const STEPS = {
       return now && JSON.stringify(now) !== JSON.stringify(run.facts.pending.anaBefore) ? now : null;
     }, { maxMs: 25 * 60e3 });
     const workoutRev = run.facts.p1.revisions.showcaseOnWorkoutWrite;
-    const retried = await requestsAfter(run, workoutRev, run.facts.p1.switchedAt);
+    const retried = await requestsAfter(run, workoutRev, run.facts.p1.deployedAt || run.facts.p1.switchedAt);
     assert(ana.formula === BASE, "P' changed the formula");
     run.facts.afterP = proof;
     return { ...proof, refusedWithoutDeletions: refusal.code, refusalProblems: (refusal.manifest && refusal.manifest.problems || []).length,

@@ -13,6 +13,9 @@
 //   * the 3c manifest is the one named by --confirm-before-sha256, and a fresh
 //     inventory taken just now (--recheck) routes exactly the same revisions,
 //     tags, timeouts and triggers (nothing has changed in production since);
+//   * in that fresh inventory, every existing release service sends 100% of its
+//     traffic to its LATEST revision, untagged: a service pinned to a named
+//     revision ignores the deploy and keeps serving OLD (found in V03 part 2);
 //   * it is not the 1st in New Zealand, nor 02:30-04:30 there (the 3:30 job).
 // Dry run unless --apply. Never --force, never anything outside --only.
 //
@@ -70,6 +73,28 @@ function routing(m) {
   })).sort((x, y) => x.name.localeCompare(y.name));
 }
 
+/**
+ * Release functions whose service would ignore a deploy (pure): its traffic must be
+ * exactly one target, the LATEST revision at 100%, with no tag. A function not yet
+ * deployed (new in P) has nothing to move.
+ */
+function trafficProblems(services, functions, names) {
+  const byFn = new Map(functions.map((f) => [String(f.name).split('/').pop(), f]));
+  const out = [];
+  for (const n of names) {
+    const f = byFn.get(n);
+    if (!f) continue;
+    const svc = String((f.serviceConfig && f.serviceConfig.service) || '').split('/').pop();
+    const s = services.find((x) => x.metadata && x.metadata.name === svc);
+    if (!s) { out.push(`${n}: its service ${svc} is not in the inventory`); continue; }
+    const t = (s.spec && s.spec.traffic) || [];
+    if (!(t.length === 1 && t[0].latestRevision === true && t[0].percent === 100 && !t[0].tag)) {
+      out.push(`${n}: traffic ${JSON.stringify(t)} does not follow its latest revision alone`);
+    }
+  }
+  return out;
+}
+
 /** Whether [nowMs] is inside the safe window (pure): never the 1st, nor 02:30-04:30, in New Zealand. */
 function windowProblem(nowMs) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-NZ', {
@@ -103,6 +128,12 @@ function checks(a, nowMs = Date.now()) {
   const recheck = readJson(a.recheck);
   if (before.problems.length || recheck.problems.length) problems.push('a manifest reports problems');
   if (JSON.stringify(routing(before)) !== JSON.stringify(routing(recheck))) problems.push('production has changed since the 3c inventory');
+  const dir = path.dirname(path.resolve(a.recheck));
+  try {
+    problems.push(...trafficProblems(readJson(path.join(dir, 'run-services.json')), readJson(path.join(dir, 'functions-v2.json')), names));
+  } catch (e) {
+    problems.push(`the fresh inventory beside --recheck is unreadable: ${e.message}`);
+  }
   const w = windowProblem(nowMs);
   if (w) problems.push(w);
   return { problems, names, root };
@@ -204,4 +235,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parse, routing, windowProblem };
+module.exports = { parse, routing, windowProblem, trafficProblems };

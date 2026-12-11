@@ -60,3 +60,21 @@ test('the log check reads routed revisions only, and needs a control window befo
   local[5] = '2026-12-11 02:00';
   assert.throws(() => q.parse(local), /UTC ISO/);
 });
+
+test('deploy_release_p: refuses services whose traffic does not follow LATEST alone', () => {
+  const d = require('../deploy_release_p');
+  const fn = (n, svc) => ({ name: `projects/x/locations/us-central1/functions/${n}`, serviceConfig: { service: `projects/x/locations/us-central1/services/${svc}` } });
+  const svc = (name, traffic) => ({ metadata: { name }, spec: { traffic } });
+  const functions = [fn('a', 'a'), fn('b', 'b'), fn('c', 'c'), fn('d', 'd')];
+  const services = [
+    svc('a', [{ latestRevision: true, percent: 100 }]),
+    svc('b', [{ revisionName: 'b-00001', percent: 100 }, { revisionName: 'b-00002', tag: 'hold' }]),
+    svc('c', [{ latestRevision: true, percent: 100, tag: 'x' }]),
+  ];
+  const p = d.trafficProblems(services, functions, ['a', 'b', 'c', 'd', 'newInP']);
+  assert.equal(p.length, 3);
+  assert.match(p[0], /^b: traffic/);
+  assert.match(p[1], /^c: traffic/);
+  assert.match(p[2], /^d: its service d is not in the inventory/);
+  assert.deepEqual(d.trafficProblems(services, functions, ['a', 'newInP']), []);
+});
