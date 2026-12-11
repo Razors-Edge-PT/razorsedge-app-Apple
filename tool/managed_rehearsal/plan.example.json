@@ -1,0 +1,40 @@
+{
+  "project": "example-rehearsal-only",
+  "location": "REPLACE_WITH_VERIFIED_DATABASE_LOCATION",
+  "operator": "",
+  "cleanupBy": "",
+  "approvalReference": "",
+  "iterationsPerModePerBoard": 10000,
+  "pagingAccounts": 3000,
+  "limits": {
+    "reads": 2400000,
+    "indexBatches": 450000,
+    "writes": 1800000,
+    "deletes": 20000,
+    "rpcs": 900000,
+    "seconds": 28800
+  },
+  "pricing": {
+    "currency": "NZD",
+    "quotedOn": "",
+    "source": "",
+    "readsPer100k": 0.1095,
+    "writesPer100k": 0.3285,
+    "deletesPer100k": 0.0365,
+    "otherCostAllowance": 0
+  },
+  "approvedMaximum": 0,
+  "harness": {
+    "monthBoard": "2026-12",
+    "closedMonth": "2026-11",
+    "archiveMonth": "2026-10",
+    "listingMonths": ["2026-09", "2026-08", "2026-07"],
+    "listingEntries": 1100,
+    "readers": 8,
+    "switchIntervalMs": 50,
+    "publishers": 4,
+    "publishRounds": 25,
+    "maxTransientErrors": 50,
+    "captureBudgetSeconds": 1200
+  }
+}

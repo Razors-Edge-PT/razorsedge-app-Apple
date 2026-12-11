@@ -1,0 +1,9 @@
+{
+ "goodlift-e1rm-rehearsal": {
+  "planSha256": "11cffac77a0627aeaab2aec86b3f71b71b0ee7da180cd7acf00f7ca8231e6539",
+  "maxDeploys": 9,
+  "maxCostNzd": 15,
+  "cleanupBy": "2026-12-31T00:00:00Z",
+  "approvalReference": "Razors-Edge-PT/razorsedge-app-Apple#12, owner approval of 2026-12-11: V03 part 2, option A (rehearsal-only P'/G' differing only in observed_legacy.js PROJECT), at most NZ$15 more"
+ }
+}

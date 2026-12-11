@@ -1,0 +1,43 @@
+{
+ "kind": "goodlift-v03-part2",
+ "project": "goodlift-e1rm-rehearsal",
+ "region": "us-central1",
+ "location": "nam5",
+ "operator": "Claude Code (Opus 5.5) for the GoodLift owner",
+ "approvalReference": "Razors-Edge-PT/razorsedge-app-Apple#12, owner approval of 2026-12-11: V03 part 2, option A, at most NZ$15 more",
+ "cleanupBy": "2026-12-31T00:00:00Z",
+ "maxCostNzd": 15,
+ "maxDeploys": 9,
+ "maxSeconds": 64800,
+ "deployEstimateNzd": 1,
+ "commits": {
+  "old": "f37da5d5299dc7b666fc4ec504779c1d4d4ca0a9",
+  "p": "bb3689111bd761ef4480ab5c0a1805ef7129a0cf",
+  "g": "8e8e928217917cb30580f2823dcde2f88a86fa6c",
+  "pPrime": "25aab10819939e4f6294f58b6f41beae5d58831a",
+  "gPrime": "dff792242731d0edad227b1fbf91f53803fbf706",
+  "cPrime": "1a6bbfef67c071323fa3abe18130ad369e0f86a5"
+ },
+ "worktrees": {
+  "old": "C:/Projects/goodlift_app/e1rm-OLD",
+  "g": "C:/Projects/goodlift_app/e1rm-G",
+  "pPrime": "C:/Projects/goodlift_app/e1rm-Pr",
+  "gPrime": "C:/Projects/goodlift_app/e1rm-Gr",
+  "cPrime": "C:/Projects/goodlift_app/e1rm-Cr"
+ },
+ "scenario": {
+  "tagTimeoutSeconds": 1200,
+  "throttle": ["--timeout=1", "--cpu=0.08", "--memory=256Mi", "--concurrency=1"]
+ },
+ "pricing": {
+  "currency": "NZD",
+  "quotedOn": "2026-12-11",
+  "source": "Cloud Billing Catalog API, currencyCode=NZD: Firestore EE2C-7FAC-5E08 (nam5), Cloud Run 152E-C115-5142, Cloud Build 8B5D-EF7D-EB12, Artifact Registry 149C-F9EC-3994, Cloud Scheduler 1F14-4801-0E16",
+  "firestore": { "read": 0.000001095, "write": 0.000003285, "delete": 0.000000365 },
+  "run": { "vcpuSecond": 0.000043802, "gibSecond": 0.000004562 },
+  "build": { "minute": 0.011 },
+  "registry": { "gibMonth": 0.18251 },
+  "scheduler": { "jobDay": 0.0058875 },
+  "otherAllowance": 1
+ }
+}

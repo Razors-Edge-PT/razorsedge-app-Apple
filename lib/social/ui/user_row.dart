@@ -164,6 +164,7 @@ class BuddyUserRow extends StatelessWidget {
     this.onPrimary,
     this.onSecondary,
     this.subtitle,
+    this.scoreLabel,
   });
 
   final String displayName;
@@ -191,6 +192,9 @@ class BuddyUserRow extends StatelessWidget {
 
   /// Replaces the handle line when there is something more useful to say.
   final String? subtitle;
+
+  /// Official points on confirmed buddy rows. The handle stays visible.
+  final String? scoreLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -238,6 +242,8 @@ class BuddyUserRow extends StatelessWidget {
                           style: ProfileText.recordDetail(context),
                         ),
                       ],
+                      if (scoreLabel != null)
+                        Text(scoreLabel!, style: ProfileText.recordDetail(context)),
                     ],
                   ),
                 ),
