@@ -81,13 +81,14 @@ class LeaderboardRepository {
     required LeaderboardSexFilter sex,
     bool ageAdjusted = false,
   }) async {
-    await _checkHistoricalMonth(month);
+    final int? finalisedAt = await _checkHistoricalMonth(month);
     if (sex != LeaderboardSexFilter.all) {
       return _fetchSexPage(
         month,
         sex,
         ageAdjusted: ageAdjusted,
         completedMonth: true,
+        finalisedAt: finalisedAt,
       );
     }
     return ageAdjusted
@@ -95,7 +96,7 @@ class LeaderboardRepository {
         : _fetchPage(month, limit: boardSize);
   }
 
-  Future<void> _checkHistoricalMonth(String month) async {
+  Future<int?> _checkHistoricalMonth(String month) async {
     if (!isMonthKey(month) || month.compareTo(latestHistoricalMonth) > 0) {
       throw ArgumentError.value(month, 'month');
     }
@@ -104,9 +105,12 @@ class LeaderboardRepository {
     // as the completed result. Legacy boards have no marker.
     final snapshot = await _db.collection('leaderboards').doc(month).get();
     final fields = snapshot.data();
-    if (fields?['entryGeneration'] != null && fields?['final'] is! Map) {
+    final Object? finalStamp = fields?['final'];
+    if (fields?['entryGeneration'] != null && finalStamp is! Map) {
       throw const HistoricalMonthPending();
     }
+    final Object? at = finalStamp is Map ? finalStamp['atMs'] : null;
+    return at is int ? at : null;
   }
 
   Query<Map<String, dynamic>> _query(String key) => _db
@@ -228,6 +232,7 @@ class LeaderboardRepository {
     required bool ageAdjusted,
     int limit = boardSize,
     bool completedMonth = false,
+    int? finalisedAt,
   }) async {
     final DocumentSnapshot<Map<String, dynamic>> snap = await _db
         .collection(ageAdjusted ? kLeaderboardsAgeCollection : 'leaderboards')
@@ -249,6 +254,15 @@ class LeaderboardRepository {
     final DateTime? generatedAt = DateTime.tryParse(
       data['generatedAt'] is String ? data['generatedAt'] as String : '',
     );
+    // A live snapshot can still be fresh after midnight. Only use a
+    // publication made after the month ended and, when stamped, after closing.
+    if (completedMonth &&
+        (generatedAt == null ||
+            nzPeriodKey(generatedAt).compareTo(key) <= 0 ||
+            (finalisedAt != null &&
+                generatedAt.millisecondsSinceEpoch < finalisedAt))) {
+      throw const HistoricalFilterUnavailable();
+    }
     // Seen-once boards remain available offline, matching the normal board.
     if (generatedAt == null ||
         ((completedMonth || !snap.metadata.isFromCache) &&

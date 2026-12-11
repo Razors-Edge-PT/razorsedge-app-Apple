@@ -126,6 +126,7 @@ void main() {
       return CustomScrollView(slivers: <Widget>[
         SliverToBoxAdapter(
           child: PerformanceSection(
+            previousMonths: const SizedBox(),
             lifetime: BigFiveShowcase(
               view: lifetime,
               units: WeightUnits.kilograms,
@@ -216,6 +217,7 @@ void main() {
       Widget section(String uid) => PerformanceSection(
             key: ValueKey<String>('performance:$uid'),
             lifetime: const Text('lifetime'),
+            previousMonths: const SizedBox(),
             monthly: Text('month of $uid'),
           );
       await pump(tester, section('a'));
@@ -621,6 +623,7 @@ void main() {
             SingleChildScrollView(
               child: PerformanceSection(
                 lifetime: const SizedBox(),
+                previousMonths: const SizedBox(),
                 monthly: MonthlyShowcase(
                     view: _view(), unitsFor: (_) => WeightUnits.pounds),
               ),

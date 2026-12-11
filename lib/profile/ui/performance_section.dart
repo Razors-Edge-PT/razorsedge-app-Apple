@@ -20,13 +20,13 @@ class PerformanceSection extends StatefulWidget {
     super.key,
     required this.lifetime,
     required this.monthly,
-    this.previousMonths,
+    required this.previousMonths,
     this.initialTab = PerformanceTab.lifetime,
   });
 
   final Widget lifetime;
   final Widget monthly;
-  final Widget? previousMonths;
+  final Widget previousMonths;
   final PerformanceTab initialTab;
 
   @override
@@ -60,23 +60,21 @@ class _PerformanceSectionState extends State<PerformanceSection> {
           child: Row(
             children: <Widget>[
               for (final PerformanceTab tab in PerformanceTab.values)
-                if (tab != PerformanceTab.previousMonths ||
-                    widget.previousMonths != null)
-                  Expanded(
-                    child: _TabHeading(
-                      key: ValueKey<String>('performance-tab-${tab.name}'),
-                      label: tab.label,
-                      selected: tab == _selected,
-                      onTap: () => _select(tab),
-                    ),
+                Expanded(
+                  child: _TabHeading(
+                    key: ValueKey<String>('performance-tab-${tab.name}'),
+                    label: tab.label,
+                    selected: tab == _selected,
+                    onTap: () => _select(tab),
                   ),
+                ),
             ],
           ),
         ),
         _section(PerformanceTab.lifetime, widget.lifetime),
         _section(PerformanceTab.thisMonth, widget.monthly),
-        if (_historyOpened && widget.previousMonths != null)
-          _section(PerformanceTab.previousMonths, widget.previousMonths!),
+        if (_historyOpened)
+          _section(PerformanceTab.previousMonths, widget.previousMonths),
       ],
     );
   }

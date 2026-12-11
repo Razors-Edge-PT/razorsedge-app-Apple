@@ -274,7 +274,9 @@ class LeaderboardController extends ChangeNotifier {
     s.ageStatus = LeaderboardStatus.loading;
     s.ageError = null;
     _notify();
-    unawaited(_loadInfo(s, p, month));
+    if (s.status != LeaderboardStatus.loading) {
+      unawaited(_loadInfo(s, p, month));
+    }
     try {
       final LeaderboardPageResult page = month != null
           ? await _repo.fetchHistoricalPage(month, sex: sex, ageAdjusted: true)

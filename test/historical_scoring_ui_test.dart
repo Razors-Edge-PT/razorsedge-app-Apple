@@ -148,7 +148,7 @@ void main() {
     );
     final row = _row('athlete', december, 5500000);
     await _seed(db, december, row, board: {'entryGeneration': 1});
-    expect(
+    await expectLater(
       repo.fetchHistoricalPage(december, sex: LeaderboardSexFilter.all),
       throwsA(isA<HistoricalMonthPending>()),
     );
