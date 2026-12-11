@@ -79,7 +79,7 @@ async function main(argv) {
     }
     return out;
   };
-  console.log(`G ${g.commit}: ${list.length} composite indexes for ${a.project} (${a.apply ? 'APPLY' : 'dry run'})`);
+  console.log(`G ${guards.G}: ${list.length} composite indexes for ${a.project} (${a.apply ? 'APPLY' : 'dry run'})`);
   let have = await existing();
   for (const ix of list) {
     const k = key(ix.collectionGroup, ix.body);
@@ -99,7 +99,7 @@ async function main(argv) {
   }
   const ready = list.filter((ix) => have.get(key(ix.collectionGroup, ix.body)) === 'READY').length;
   if (a.evidence) {
-    fs.writeFileSync(path.join(a.evidence, 'indexes.json'), JSON.stringify({ project: a.project, g: g.commit,
+    fs.writeFileSync(path.join(a.evidence, 'indexes.json'), JSON.stringify({ project: a.project, g: guards.G,
       wanted: list.map((ix) => key(ix.collectionGroup, ix.body)), states: Object.fromEntries(have) }, null, 1), { flag: 'wx' });
   }
   console.log(`${ready}/${list.length} READY`);

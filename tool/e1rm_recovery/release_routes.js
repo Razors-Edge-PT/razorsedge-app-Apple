@@ -121,7 +121,7 @@ function main(argv) {
     triggers: routes.triggers,
     jobs: G.readAll(opts.dir, /^scheduler-jobs.*\.json$/),
   });
-  m.adapter = { tool: 'tool/e1rm_recovery/release_routes.js', g: g.commit, resolved: routes.resolved };
+  m.adapter = { tool: 'tool/e1rm_recovery/release_routes.js', g: require('../managed_rehearsal/guards').G, resolved: routes.resolved };
   m.problems.push(...routes.problems);
   if (opts.before) {
     const before = JSON.parse(fs.readFileSync(opts.before, 'utf8').replace(/^﻿/, ''));
