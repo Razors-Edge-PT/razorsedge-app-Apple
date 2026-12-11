@@ -46,6 +46,26 @@ function approve(project, bytes, approved, env = process.env, now = new Date()) 
   return plan;
 }
 
+/**
+ * Every tracked file under functions/ must be byte-identical to its committed
+ * blob. `git status` alone is not enough: with core.autocrlf=true (the Windows
+ * Git default) a CRLF checkout reports clean, yet its bytes are not the commit's.
+ * Create the worktree with `git -c core.autocrlf=false worktree add --detach`.
+ */
+function exactBytes(root, git) {
+  const tracked = git('ls-files', '-s', '--', 'functions').split('\n').filter(Boolean).map(line => {
+    const [meta, file] = line.split('\t');
+    return { blob: meta.split(' ')[1], file };
+  });
+  assert(tracked.length > 0, 'No tracked functions files');
+  const hashed = execFileSync('git', ['-C', root, 'hash-object', '--no-filters', '--stdin-paths'],
+    { input: tracked.map(t => t.file).join('\n') + '\n', encoding: 'utf8', maxBuffer: 1 << 24 }).trim().split('\n');
+  const differing = tracked.filter((t, i) => hashed[i] !== t.blob).map(t => t.file);
+  assert.deepEqual(differing.slice(0, 5), [], differing.length + ' functions file(s) differ from the commit ' +
+    'byte for byte (line endings?). Use an LF-exact worktree: git -c core.autocrlf=false worktree add --detach');
+  return tracked.length;
+}
+
 function accepted(root) {
   assert.equal(process.versions.node.split('.')[0], '22', 'Use Node 22');
   root = fs.realpathSync(root);
@@ -54,6 +74,7 @@ function accepted(root) {
   assert.equal(git('rev-parse', G + '^'), P);
   assert.deepEqual(git('diff', '--name-only', P, G).split('\n'), ['functions/showcase/e1rm_spec.js', 'functions/showcase/re_points.js']);
   assert.equal(git('status', '--porcelain', '--', 'functions'), '', 'Use a clean accepted G worktree');
+  exactBytes(root, git);
   const file = path.join(root, 'functions/package.json');
   assert.equal(digest(fs.readFileSync(path.join(root, 'functions/package-lock.json'))), LOCK);
   const fromG = createRequire(file);
@@ -130,6 +151,10 @@ function meter(db, project, limits, report) {
           else { added.push(relative(w.update?.name)); cost.writes++; }
         }
         break;
+      case 'listCollectionIds':
+        if (req.parent !== docs) relative(req.parent);
+        cost.reads = 1;
+        break;
       case 'beginTransaction': case 'rollback': break;
       default: throw new Error('Unmetered Firestore method: ' + method);
     }
@@ -146,7 +171,7 @@ function meter(db, project, limits, report) {
   const options = db.createCallOptions.bind(db);
   db.createCallOptions = method => ({ ...options(method, []), timeout: Math.max(1, Math.min(60000, end - performance.now())) });
   db._retry = (_method, _tag, once) => once();
-  return { reserve, usage };
+  return { reserve, usage, known };
 }
 
-module.exports = { P, G, LOCK, digest, estimate, approve, accepted, meter };
+module.exports = { P, G, LOCK, digest, estimate, approve, accepted, exactBytes, meter };
