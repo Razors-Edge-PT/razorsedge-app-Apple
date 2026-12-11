@@ -162,13 +162,15 @@ class Run {
   }
 
   /** Deploys release [k] with deploy_functions.js, then proves every function moved. */
-  async deploy(k, label, without = []) {
+  async deploy(k, label, without = [], { baseline = false } = {}) {
     await this.budget(this.plan.deployEstimateNzd, `deploying ${label}`);
     const names = this.releaseNames().filter((n) => !without.includes(n));
     const start = iso(Date.now() - 5000);
+    // Only the OLD baseline is --baseline (deploy_functions.js refuses it for P and later).
+    const extra = baseline ? ['--baseline'] : [];
     const r = this.tool('tool/managed_rehearsal/deploy_functions.js', [
       '--worktree', this.wt(k), '--commit', this.plan.commits[k], '--g', this.wt('g'), '--project', this.project,
-      '--ledger', path.join(this.dir, 'deploys'), ...without.flatMap((w) => ['--without', w]), '--apply'],
+      '--ledger', path.join(this.dir, 'deploys'), ...without.flatMap((w) => ['--without', w]), ...extra, '--apply'],
     { name: `deploy-${label}`, allowFail: true });
     let check = await cloud.deployed(this.project, names, start);
     // A failed deploy is retried once from the same commit (ROLLOUT 3e).
@@ -180,7 +182,7 @@ class Run {
       await this.budget(this.plan.deployEstimateNzd, `deploying ${label} again`);
       this.tool('tool/managed_rehearsal/deploy_functions.js', [
         '--worktree', this.wt(k), '--commit', this.plan.commits[k], '--g', this.wt('g'), '--project', this.project,
-        '--ledger', path.join(this.dir, 'deploys'), ...without.flatMap((w) => ['--without', w]), '--apply'],
+        '--ledger', path.join(this.dir, 'deploys'), ...without.flatMap((w) => ['--without', w]), ...extra, '--apply'],
       { name: `deploy-${label}-again`, allowFail: true });
       check = await cloud.deployed(this.project, names, start);
     }
@@ -314,7 +316,8 @@ const STEPS = {
   },
 
   async deployOld(run) {
-    const d = await run.deploy('old', 'OLD', ['leaderboardMonthCloser']);
+    // The empty project has none of production's retried triggers yet: --baseline.
+    const d = await run.deploy('old', 'OLD', ['leaderboardMonthCloser'], { baseline: true });
     run.facts.old = d;
     return d;
   },

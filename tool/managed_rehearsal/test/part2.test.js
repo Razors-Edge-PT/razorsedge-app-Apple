@@ -135,3 +135,19 @@ test('the steps run in the order ROLLOUT gives, with clean-up last', () => {
   assert.equal(fr.ORDER[fr.ORDER.length - 1], 'teardown');
   for (const s of fr.ORDER) assert.equal(typeof fr.STEPS[s], 'function', s);
 });
+
+test('deploy_functions: --force only for a baseline strictly before exact P', () => {
+  const df = require('../deploy_functions');
+  const g = require('../guards');
+  const base = ['--worktree', 'w', '--g', 'g', '--project', 'goodlift-e1rm-rehearsal', '--ledger', 'l'];
+  const old = 'f37da5d5299dc7b666fc4ec504779c1d4d4ca0a9';
+  const plain = df.parse([...base, '--commit', old]);
+  assert.deepEqual(df.deployArgs(plain, 'functions:a', true).slice(-2), ['goodlift-e1rm-rehearsal', '--non-interactive']);
+  const b = df.parse([...base, '--commit', old, '--baseline']);
+  assert.equal(df.deployArgs(b, 'functions:a', true).at(-1), '--force');
+  assert.throws(() => df.deployArgs(b, 'functions:a', false), /strict ancestor of exact P/);
+  for (const sha of [g.P, g.G]) {
+    assert.throws(() => df.deployArgs(df.parse([...base, '--commit', sha, '--baseline']), 'functions:a', true), /never for exact P or G/);
+  }
+  assert.throws(() => df.parse([...base, '--commit', old, '--force']), /Unknown option/);
+});
