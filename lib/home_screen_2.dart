@@ -808,6 +808,14 @@ class _HomeScreen2State extends State<HomeScreen2> with RouteAware {
                         builder: (_) =>
                             ProfileScreen(viewedUid: uid, readOnly: true),
                       )),
+                      onOpenHistoricalProfile: (String uid, String month) =>
+                          Navigator.of(context).push(MaterialPageRoute<void>(
+                        builder: (_) => ProfileScreen(
+                          viewedUid: uid,
+                          readOnly: true,
+                          initialHistoryMonth: month,
+                        ),
+                      )),
                       onOpenPost: (FeedItem item) => unawaited(openFeedPost(
                         context,
                         item,

@@ -19,6 +19,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../leaderboard/leaderboard_models.dart' show formatRePointUnits;
 import '../main.dart' show showAppSnack;
 import '../profile/profile_screen.dart';
 import '../push/notification_platform.dart';
@@ -27,6 +28,7 @@ import '../push/push_intent.dart'
 import '../profile/ui/profile_theme.dart';
 import 'access_grants.dart';
 import 'buddy_repository.dart';
+import 'buddy_scores.dart';
 import 'feed_repository.dart';
 import 'feed_view.dart';
 import 'open_feed_post.dart';
@@ -574,70 +576,99 @@ class _BuddyHubScreenState extends State<BuddyHubScreen>
             acceptedFrom: newRows.map((AcceptedNotice n) => n.uid),
           );
         }
-        return ListView(
-          children: <Widget>[
-            if (state.incoming.isNotEmpty) ...<Widget>[
-              const _SectionHeader('REQUESTS'),
-              for (final IncomingRequest r in state.incoming)
-                _row(
-                  uid: r.fromUid,
-                  fallbackName: r.fromDisplayName,
-                  people: byUid,
-                  action: BuddyRowAction.respond,
-                  onPrimary: () =>
-                      _mutate(r.fromUid, () => _buddies.acceptRequest(r.fromUid)),
-                  onSecondary: () =>
-                      _mutate(r.fromUid, () => _buddies.declineRequest(r.fromUid)),
-                ),
-            ],
-            if (newRows.isNotEmpty) ...<Widget>[
-              const _SectionHeader('NEW BUDDIES'),
-              for (final AcceptedNotice n in newRows)
-                _row(
-                  uid: n.uid,
-                  fallbackName: '',
-                  people: byUid,
-                  action: BuddyRowAction.friends,
-                  subtitle: 'Accepted your request',
-                  onTap: () => _openProfile(n.uid),
-                  onPrimary: () => _confirmRemove(
-                    n.uid,
-                    byUid[n.uid]?.bestName ?? 'this buddy',
-                  ),
-                ),
-            ],
-            if (state.outgoing.isNotEmpty) ...<Widget>[
-              const _SectionHeader('SENT'),
-              for (final OutgoingRequest r in state.outgoing)
-                _row(
-                  uid: r.toUid,
-                  fallbackName: r.displayName,
-                  people: byUid,
-                  action: BuddyRowAction.requested,
-                  subtitle: 'Waiting for a reply',
-                  onPrimary: () =>
-                      _mutate(r.toUid, () => _buddies.cancelRequest(r.toUid)),
-                ),
-            ],
-            if (state.friends.isNotEmpty) ...<Widget>[
-              _SectionHeader('BUDDIES · ${state.friends.length}'),
-              for (final String uid in state.friends)
-                _row(
-                  uid: uid,
-                  fallbackName: '',
-                  people: byUid,
-                  action: BuddyRowAction.friends,
-                  onTap: () => _openProfile(uid),
-                  onPrimary: () => _confirmRemove(
-                    uid,
-                    byUid[uid]?.bestName ?? 'this buddy',
-                  ),
-                ),
-            ],
-            const SizedBox(height: ProfileSpacing.xl),
-          ],
+        Widget rows(BuildContext context, Map<String, int> units) =>
+            _relationshipList(state, newRows, byUid, units);
+
+        // A neighbouring tab can keep People mounted. Drop its score state
+        // while hidden so returning always requires a fresh server answer.
+        if (_tabs.index != BuddyHubTab.people.index || state.friends.isEmpty) {
+          return rows(context, const <String, int>{});
+        }
+        return OfficialScoresBuilder(
+          uids: state.friends.toSet(),
+          fetch: (uids) => fetchOfficialAllTimeUnits(
+            uids,
+            firestore: _buddies.firestore,
+          ),
+          builder: rows,
         );
       },
+    );
+  }
+
+  Widget _relationshipList(
+    BuddyState state,
+    List<AcceptedNotice> newRows,
+    Map<String, UserSearchResult> byUid,
+    Map<String, int> units,
+  ) {
+    ({int units, String username}) rankKey(String uid) =>
+        (units: units[uid] ?? 0, username: byUid[uid]?.username ?? '');
+    final ranked = state.friends.toList()
+      ..sort((a, b) => compareBuddies(rankKey(a), rankKey(b)));
+    return ListView(
+      children: <Widget>[
+        if (state.incoming.isNotEmpty) ...<Widget>[
+          const _SectionHeader('REQUESTS'),
+          for (final IncomingRequest r in state.incoming)
+            _row(
+              uid: r.fromUid,
+              fallbackName: r.fromDisplayName,
+              people: byUid,
+              action: BuddyRowAction.respond,
+              onPrimary: () =>
+                  _mutate(r.fromUid, () => _buddies.acceptRequest(r.fromUid)),
+              onSecondary: () =>
+                  _mutate(r.fromUid, () => _buddies.declineRequest(r.fromUid)),
+            ),
+        ],
+        if (newRows.isNotEmpty) ...<Widget>[
+          const _SectionHeader('NEW BUDDIES'),
+          for (final AcceptedNotice n in newRows)
+            _row(
+              uid: n.uid,
+              fallbackName: '',
+              people: byUid,
+              action: BuddyRowAction.friends,
+              subtitle: 'Accepted your request',
+              onTap: () => _openProfile(n.uid),
+              onPrimary: () => _confirmRemove(
+                n.uid,
+                byUid[n.uid]?.bestName ?? 'this buddy',
+              ),
+            ),
+        ],
+        if (state.outgoing.isNotEmpty) ...<Widget>[
+          const _SectionHeader('SENT'),
+          for (final OutgoingRequest r in state.outgoing)
+            _row(
+              uid: r.toUid,
+              fallbackName: r.displayName,
+              people: byUid,
+              action: BuddyRowAction.requested,
+              subtitle: 'Waiting for a reply',
+              onPrimary: () =>
+                  _mutate(r.toUid, () => _buddies.cancelRequest(r.toUid)),
+            ),
+        ],
+        if (state.friends.isNotEmpty) ...<Widget>[
+          _SectionHeader('BUDDIES · ${state.friends.length}'),
+          for (final String uid in ranked)
+            _row(
+              uid: uid,
+              fallbackName: '',
+              people: byUid,
+              action: BuddyRowAction.friends,
+              scoreLabel: 'All Time RE Points: ${units[uid] == null ? '—' : formatRePointUnits(units[uid]!)}',
+              onTap: () => _openProfile(uid),
+              onPrimary: () => _confirmRemove(
+                uid,
+                byUid[uid]?.bestName ?? 'this buddy',
+              ),
+            ),
+        ],
+        const SizedBox(height: ProfileSpacing.xl),
+      ],
     );
   }
 
@@ -647,6 +678,7 @@ class _BuddyHubScreenState extends State<BuddyHubScreen>
     required Map<String, UserSearchResult> people,
     required BuddyRowAction action,
     String? subtitle,
+    String? scoreLabel,
     VoidCallback? onTap,
     VoidCallback? onPrimary,
     VoidCallback? onSecondary,
@@ -662,6 +694,7 @@ class _BuddyHubScreenState extends State<BuddyHubScreen>
       action: action,
       busy: _busy.contains(uid),
       subtitle: subtitle,
+      scoreLabel: scoreLabel,
       onTap: onTap,
       onPrimary: onPrimary,
       onSecondary: onSecondary,

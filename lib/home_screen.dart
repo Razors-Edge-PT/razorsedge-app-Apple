@@ -2233,6 +2233,14 @@ class _HomeScreenState extends State<HomeScreen> with RouteAware {
                               ProfileScreen(viewedUid: uid, readOnly: true),
                         ),
                       ),
+                      onOpenHistoricalProfile: (String uid, String month) =>
+                          Navigator.of(context).push(MaterialPageRoute<void>(
+                        builder: (_) => ProfileScreen(
+                          viewedUid: uid,
+                          readOnly: true,
+                          initialHistoryMonth: month,
+                        ),
+                      )),
                     ),
 
                     // Give short leaderboards some scrollable breathing room

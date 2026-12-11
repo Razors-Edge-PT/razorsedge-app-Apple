@@ -20,6 +20,18 @@ String nzPeriodKey(DateTime now) {
       '${local.month.toString().padLeft(2, '0')}';
 }
 
+/// Shifts a validated YYYY-MM key by whole calendar months.
+String shiftMonthKey(String key, int months) {
+  final DateTime month = DateTime.parse('$key-01');
+  final DateTime shifted = DateTime.utc(month.year, month.month + months);
+  return shifted.toIso8601String().substring(0, 7);
+}
+
+bool isMonthKey(String key) => RegExp(r'^\d{4}-(0[1-9]|1[0-2])$').hasMatch(key);
+
+String latestCompletedNzMonth(DateTime now) =>
+    shiftMonthKey(nzPeriodKey(now), -1);
+
 /// The `YYYY-MM-DD` day it is in New Zealand at the instant [at], whatever
 /// zone this device is in. The server reads an instant the same way
 /// (`localDateKey(…, 'Pacific/Auckland')`), so a record saved at 13:00 UTC on

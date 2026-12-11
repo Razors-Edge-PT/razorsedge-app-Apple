@@ -1,4 +1,4 @@
-/// The RE Points leaderboard: This Month / All Time, ranked by the server.
+/// The RE Points leaderboard, ranked by the server.
 ///
 /// Sized to its content with NO scrollable of its own — it sits inside a host
 /// scroll view (the home page), so there is no nested scrolling and nothing
@@ -34,6 +34,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../main.dart' show routeObserver, showAppSnack;
+import '../profile/ui/month_navigation.dart';
 import '../profile/ui/profile_theme.dart';
 import '../social/access_grants.dart';
 import '../social/buddy_repository.dart';
@@ -49,12 +50,14 @@ class LeaderboardView extends StatefulWidget {
   const LeaderboardView({
     super.key,
     required this.onOpenProfile,
+    this.onOpenHistoricalProfile,
     this.controller,
     this.repository,
     this.buddies,
   });
 
   final void Function(String uid) onOpenProfile;
+  final void Function(String uid, String month)? onOpenHistoricalProfile;
 
   /// The signed-in account's social state and request callables. For tests;
   /// production uses FirebaseAuth's account.
@@ -137,11 +140,12 @@ class _LeaderboardViewState extends State<LeaderboardView>
 
   /// The view's own options menu is a popup route too: it must not count.
   bool _menuOpen = false;
+  bool _openingHistoricalProfile = false;
 
   /// Another route (a profile, a medal detail, anything) now covers the board.
   @override
   void didPushNext() {
-    if (!_menuOpen) _c.resetToRaw();
+    if (!_menuOpen && !_openingHistoricalProfile) _c.resetToRaw();
   }
 
   @override
@@ -195,6 +199,21 @@ class _LeaderboardViewState extends State<LeaderboardView>
     }
   }
 
+  void _openProfile(String uid) {
+    final openHistory = widget.onOpenHistoricalProfile;
+    if (_c.isHistorical && openHistory != null) {
+      _openingHistoricalProfile = true;
+      try {
+        openHistory(uid, _c.periodKey);
+      } finally {
+        _openingHistoricalProfile = false;
+      }
+      return;
+    }
+    _c.resetToRaw();
+    widget.onOpenProfile(uid);
+  }
+
   Widget _row(LeaderboardEntry e) {
     final BuddyRelationship? rel = _relationshipWith(e.uid);
     final bool opens = rel == BuddyRelationship.self ||
@@ -213,12 +232,7 @@ class _LeaderboardViewState extends State<LeaderboardView>
       key: ValueKey<String>('leaderboard-row-${e.uid}'),
       entry: e,
       silver: _c.silverFor(e.uid) && !e.ageAdjusted,
-      onTap: opens
-          ? () {
-              _c.resetToRaw();
-              widget.onOpenProfile(e.uid);
-            }
-          : null,
+      onTap: opens ? () => _openProfile(e.uid) : null,
       medals: _c.medalsFor(e.uid),
       onMedalTap: (LeaderboardMedal m) {
         _c.resetToRaw();
@@ -248,15 +262,16 @@ class _LeaderboardViewState extends State<LeaderboardView>
   }
 
   String _caption() {
-    final String key = _c.periodKey;
-    final String when = _c.period == LeaderboardPeriod.allTime
-        ? 'All time'
-        : describeMonthKey(key);
+    final String when = switch (_c.period) {
+      LeaderboardPeriod.allTime => ' · All time',
+      LeaderboardPeriod.thisMonth => ' · ${describeMonthKey(_c.periodKey)}',
+      LeaderboardPeriod.previousMonths => '',
+    };
     final String group = _c.sexFilter == LeaderboardSexFilter.all
         ? '' : ' · ${_c.sexFilter.label}';
     return _c.ageView
-        ? 'Age-adjusted RE Points · $when$group'
-        : 'Total RE Points · $when$group';
+        ? 'Age-adjusted RE Points$when$group'
+        : 'Total RE Points$when$group';
   }
 
   /// The active age view, in the website's words: a small heading and one
@@ -320,7 +335,19 @@ class _LeaderboardViewState extends State<LeaderboardView>
               ),
             ],
           ),
-          const SizedBox(height: ProfileSpacing.sm),
+          if (_c.isHistorical)
+            MonthNavigation(
+              month: _c.periodKey,
+              onPrevious: _c.canGoBack ? () => _c.stepMonth(-1) : null,
+              onNext: _c.canGoForward ? () => _c.stepMonth(1) : null,
+            )
+          else
+            const SizedBox(height: ProfileSpacing.sm),
+          if (_c.isHistorical && _c.historyBoundsFailed)
+            TextButton(
+              onPressed: _c.loadHistoryBounds,
+              child: const Text('Retry loading available months'),
+            ),
           Text(
             _caption(),
             key: const ValueKey<String>('leaderboard-caption'),
@@ -358,20 +385,37 @@ class _LeaderboardViewState extends State<LeaderboardView>
         return <Widget>[
           _Message(
             key: const ValueKey<String>('leaderboard-empty'),
-            text: _c.sexFilter != LeaderboardSexFilter.all
-                ? 'No ${_c.sexFilter.label.toLowerCase()} athletes have scores for this view yet.'
-                : _c.ageView
-                ? 'No athletes can be ranked in the age-adjusted view yet.'
-                : _c.period == LeaderboardPeriod.thisMonth
-                    ? 'No RE Points scored this month yet.'
-                    : 'No RE Points scored yet.',
+            text: _c.isHistorical && _c.sexFilter == LeaderboardSexFilter.all
+                ? _c.ageView
+                    ? 'No age-adjusted standings are available for this month.'
+                    : 'No standings are available for this month.'
+                : _c.sexFilter != LeaderboardSexFilter.all
+                    ? 'No ${_c.sexFilter.label.toLowerCase()} athletes have scores for this view yet.'
+                    : _c.ageView
+                        ? 'No athletes can be ranked in the age-adjusted view yet.'
+                        : _c.period == LeaderboardPeriod.thisMonth
+                            ? 'No RE Points scored this month yet.'
+                            : 'No RE Points scored yet.',
           ),
         ];
       case LeaderboardStatus.error:
+        if (_c.error is HistoricalFilterUnavailable) {
+          return <Widget>[
+            _Message(
+              text: 'This filter is unavailable for the selected month.',
+              action: TextButton(
+                onPressed: () => _c.setSexFilter(LeaderboardSexFilter.all),
+                child: const Text('Show all athletes'),
+              ),
+            ),
+          ];
+        }
         return <Widget>[
           _Message(
             key: const ValueKey<String>('leaderboard-error'),
-            text: "Couldn't load the leaderboard.",
+            text: _c.error is HistoricalMonthPending
+                ? 'Recorded standings are awaiting month-end finalisation.'
+                : "Couldn't load the leaderboard.",
             action: TextButton(
               key: const ValueKey<String>('leaderboard-retry'),
               onPressed: _c.retry,
@@ -398,12 +442,19 @@ class _PeriodSelector extends StatelessWidget {
     return SegmentedButton<LeaderboardPeriod>(
       key: const ValueKey<String>('leaderboard-period'),
       showSelectedIcon: false,
+      style: SegmentedButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 6),
+        minimumSize: const Size(0, kMinInteractiveDimension),
+      ),
       segments: <ButtonSegment<LeaderboardPeriod>>[
         for (final LeaderboardPeriod p in LeaderboardPeriod.values)
           ButtonSegment<LeaderboardPeriod>(
             value: p,
-            label: Text(p.label,
-                key: ValueKey<String>('leaderboard-period-${p.name}')),
+            label: Text(
+              p.label,
+              key: ValueKey<String>('leaderboard-period-${p.name}'),
+              textAlign: TextAlign.center,
+            ),
           ),
       ],
       selected: <LeaderboardPeriod>{period},

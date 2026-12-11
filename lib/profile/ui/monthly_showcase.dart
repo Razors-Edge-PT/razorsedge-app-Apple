@@ -60,9 +60,11 @@ class MonthlyShowcase extends StatelessWidget {
     super.key,
     required this.view,
     required this.unitsFor,
+    this.historical = false,
   });
 
   final MonthlyView view;
+  final bool historical;
 
   /// How the profile's owner has chosen to see an exercise's loads.
   final WeightUnits Function(String? exerciseId) unitsFor;
@@ -90,24 +92,13 @@ class MonthlyShowcase extends StatelessWidget {
                 spacing: ProfileSpacing.md,
                 runSpacing: ProfileSpacing.xs,
                 children: <Widget>[
-                  Text(
-                    describeMonthKey(view.periodKey),
-                    style: ProfileText.liftName(context),
-                  ),
-                  if (month != null)
-                    Wrap(
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: ProfileSpacing.sm,
-                      children: <Widget>[
-                        Text('RE POINTS',
-                            style: ProfileText.recordLabel(context)),
-                        Text(
-                          formatRePointUnits(month.totalUnits),
-                          key: const ValueKey<String>('monthly-total'),
-                          style: ProfileText.recordValue(context),
-                        ),
-                      ],
+                  if (!historical)
+                    Text(
+                      describeMonthKey(view.periodKey),
+                      style: ProfileText.liftName(context),
                     ),
+                  if (month != null)
+                    MonthlyPoints(totalUnits: month.totalUnits),
                 ],
               ),
               if (message != null)
@@ -119,7 +110,12 @@ class MonthlyShowcase extends StatelessWidget {
                       'Saved copy. It may be missing recent training until '
                       'you\'re back online.'),
                 if (view.status == MonthlyStatus.empty)
-                  _note(context, 'No scored lifts yet this month.'),
+                  _note(
+                    context,
+                    historical
+                        ? 'No scored lifts were recorded for this month.'
+                        : 'No scored lifts yet this month.',
+                  ),
                 if (month!.isPartial)
                   _note(
                       context,
@@ -144,6 +140,69 @@ class MonthlyShowcase extends StatelessWidget {
   Widget _note(BuildContext context, String text) => Padding(
         padding: const EdgeInsets.only(top: ProfileSpacing.xs),
         child: Text(text, style: ProfileText.recordDetail(context)),
+      );
+}
+
+class MonthlyPoints extends StatelessWidget {
+  const MonthlyPoints({super.key, required this.totalUnits});
+
+  final int totalUnits;
+
+  @override
+  Widget build(BuildContext context) => Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: ProfileSpacing.sm,
+        children: <Widget>[
+          Text('RE POINTS', style: ProfileText.recordLabel(context)),
+          Text(
+            formatRePointUnits(totalUnits),
+            key: const ValueKey<String>('monthly-total'),
+            style: ProfileText.recordValue(context),
+          ),
+        ],
+      );
+}
+
+/// Card frame shared by the detailed and recorded-category views.
+class MonthlyCardFrame extends StatelessWidget {
+  const MonthlyCardFrame({
+    super.key,
+    required this.category,
+    required this.children,
+  });
+
+  final ReCategory category;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        margin: const EdgeInsets.fromLTRB(
+          ProfileSpacing.lg,
+          0,
+          ProfileSpacing.lg,
+          ProfileSpacing.sm,
+        ),
+        padding: const EdgeInsets.fromLTRB(
+          ProfileSpacing.md,
+          ProfileSpacing.md,
+          ProfileSpacing.md,
+          ProfileSpacing.xs,
+        ),
+        decoration: BoxDecoration(
+          color: ProfilePalette.surface,
+          borderRadius: BorderRadius.circular(ProfileSpacing.radius),
+          border: Border.all(color: ProfilePalette.outline),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(
+              category.displayName.toUpperCase(),
+              style: ProfileText.recordLabel(context),
+            ),
+            ...children,
+          ],
+        ),
       );
 }
 
@@ -177,100 +236,78 @@ class _MonthlyCategoryCardState extends State<MonthlyCategoryCard> {
     final MonthlyScores shown = widget.scores.forExercise(_exerciseId);
     final MonthlyScore? best = shown.best;
 
-    return Container(
-      margin: const EdgeInsets.fromLTRB(
-        ProfileSpacing.lg,
-        0,
-        ProfileSpacing.lg,
-        ProfileSpacing.sm,
-      ),
-      padding: const EdgeInsets.fromLTRB(
-        ProfileSpacing.md,
-        ProfileSpacing.md,
-        ProfileSpacing.md,
-        ProfileSpacing.xs,
-      ),
-      decoration: BoxDecoration(
-        color: ProfilePalette.surface,
-        borderRadius: BorderRadius.circular(ProfileSpacing.radius),
-        border: Border.all(color: ProfilePalette.outline),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Text(
-            widget.category.displayName.toUpperCase(),
-            style: ProfileText.recordLabel(context),
-          ),
-          _ExerciseFilter(
-            key: ValueKey<String>('monthly-exercise-picker-$key'),
-            category: widget.category,
-            scores: widget.scores,
-            selected: _exerciseId,
-            onSelected: (String? id) => setState(() => _exerciseId = id),
-          ),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Expanded(
-                child: _Figure(
-                  key: ValueKey<String>('monthly-points-$key'),
-                  label: 'TOTAL POINTS',
-                  value: formatRePointUnits(shown.totalUnits),
-                ),
+    return MonthlyCardFrame(
+      category: widget.category,
+      children: <Widget>[
+        _ExerciseFilter(
+          key: ValueKey<String>('monthly-exercise-picker-$key'),
+          category: widget.category,
+          scores: widget.scores,
+          selected: _exerciseId,
+          onSelected: (String? id) => setState(() => _exerciseId = id),
+        ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Expanded(
+              child: _Figure(
+                key: ValueKey<String>('monthly-points-$key'),
+                label: 'TOTAL POINTS',
+                value: formatRePointUnits(shown.totalUnits),
               ),
-              const SizedBox(width: ProfileSpacing.md),
-              Expanded(
-                child: _Figure(
-                  key: ValueKey<String>('monthly-best-$key'),
-                  label: 'HIGHEST SCORE',
-                  value:
-                      best == null ? '—' : formatRePointUnits(best.pointsUnits),
-                  detail: best == null
-                      ? null
-                      : '${best.displayName} · ${_dayMonth(best.dateKey)}',
-                ),
+            ),
+            const SizedBox(width: ProfileSpacing.md),
+            Expanded(
+              child: _Figure(
+                key: ValueKey<String>('monthly-best-$key'),
+                label: 'HIGHEST SCORE',
+                value:
+                    best == null ? '—' : formatRePointUnits(best.pointsUnits),
+                detail: best == null
+                    ? null
+                    : '${best.displayName} · ${_dayMonth(best.dateKey)}',
               ),
-            ],
-          ),
-          Semantics(
-            button: true,
-            expanded: _expanded,
-            child: InkWell(
-              key: ValueKey<String>('monthly-history-toggle-$key'),
-              onTap: () => setState(() => _expanded = !_expanded),
-              child: ConstrainedBox(
-                constraints:
-                    const BoxConstraints(minHeight: kMinInteractiveDimension),
-                child: Row(
-                  children: <Widget>[
-                    Expanded(
-                      child: Text(
-                        'Scoring history (${shown.history.length})',
-                        style: ProfileText.button(context)
-                            .copyWith(color: ProfilePalette.action),
-                      ),
+            ),
+          ],
+        ),
+        Semantics(
+          button: true,
+          expanded: _expanded,
+          child: InkWell(
+            key: ValueKey<String>('monthly-history-toggle-$key'),
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(
+                minHeight: kMinInteractiveDimension,
+              ),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      'Scoring history (${shown.history.length})',
+                      style: ProfileText.button(context)
+                          .copyWith(color: ProfilePalette.action),
                     ),
-                    Icon(
-                      _expanded
-                          ? Icons.keyboard_arrow_up_rounded
-                          : Icons.keyboard_arrow_down_rounded,
-                      size: 22,
-                      color: ProfilePalette.action,
-                    ),
-                  ],
-                ),
+                  ),
+                  Icon(
+                    _expanded
+                        ? Icons.keyboard_arrow_up_rounded
+                        : Icons.keyboard_arrow_down_rounded,
+                    size: 22,
+                    color: ProfilePalette.action,
+                  ),
+                ],
               ),
             ),
           ),
-          if (_expanded)
-            _History(
-              key: ValueKey<String>('monthly-history-$key'),
-              scores: shown,
-              unitsFor: widget.unitsFor,
-            ),
-        ],
-      ),
+        ),
+        if (_expanded)
+          _History(
+            key: ValueKey<String>('monthly-history-$key'),
+            scores: shown,
+            unitsFor: widget.unitsFor,
+          ),
+      ],
     );
   }
 }
