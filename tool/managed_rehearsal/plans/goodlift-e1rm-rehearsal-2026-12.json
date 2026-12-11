@@ -1,0 +1,44 @@
+{
+  "project": "goodlift-e1rm-rehearsal",
+  "location": "nam5",
+  "operator": "Claude Code (Opus 5.5) for the GoodLift owner",
+  "cleanupBy": "2026-12-31T00:00:00Z",
+  "approvalReference": "Razors-Edge-PT/razorsedge-app-Apple#12, managed rehearsal request of 2026-12-11",
+  "iterationsPerModePerBoard": 10000,
+  "pagingAccounts": 3000,
+  "limits": {
+    "reads": 2400000,
+    "indexBatches": 450000,
+    "writes": 1800000,
+    "deletes": 20000,
+    "rpcs": 900000,
+    "seconds": 28800
+  },
+  "pricing": {
+    "currency": "NZD",
+    "quotedOn": "2026-12-11",
+    "source": "https://cloudbilling.googleapis.com/v1/services/EE2C-7FAC-5E08/skus?currencyCode=NZD",
+    "readsPer100k": 0.1095,
+    "writesPer100k": 0.3285,
+    "deletesPer100k": 0.0365,
+    "otherCostAllowance": 2
+  },
+  "approvedMaximum": 12,
+  "harness": {
+    "monthBoard": "2026-12",
+    "closedMonth": "2026-11",
+    "archiveMonth": "2026-10",
+    "listingMonths": [
+      "2026-09",
+      "2026-08",
+      "2026-07"
+    ],
+    "listingEntries": 1100,
+    "readers": 8,
+    "switchIntervalMs": 50,
+    "publishers": 4,
+    "publishRounds": 25,
+    "maxTransientErrors": 50,
+    "captureBudgetSeconds": 1200
+  }
+}
