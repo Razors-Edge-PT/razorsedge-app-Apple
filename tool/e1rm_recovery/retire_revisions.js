@@ -13,19 +13,23 @@
 // then collects the evidence below. It never deletes a service, never touches
 // a revision outside the before-P inventory, and never retries a failed delete
 // silently.
-// --complete <earlier --apply evidence dir>: deletes nothing. For deletions
-// an earlier --apply already made (same project, same before-P manifest), it
-// collects the evidence again into the new --evidence directory. It refuses
-// while any revision of the inventory still exists.
+// --complete <earlier --apply evidence dir> (repeatable): carries forward the
+// deletions earlier --apply runs made (same project, same before-P manifest)
+// and collects the evidence again for all of them into the new --evidence
+// directory. Alone it deletes nothing, and refuses while any revision of the
+// inventory still exists; with --apply it also deletes what remains.
+// A DELETE that Cloud Run refuses with HTTP 429 (its write quota) is recorded
+// and tried again after 65 s, at most 3 attempts per revision.
 //
 // The four-part rule (owner, 2026-12-12). An OLD revision is retired only when
 // ALL of these hold, each tied to this project, service and revision:
 //   1. its deletion operation, read back from Cloud Run, is done with no
 //      error, and its response is the deleted v2 Revision of exactly that
 //      name, with a deleteTime;
-//   2. the Admin Activity audit log holds exactly one
+//   2. the Admin Activity audit log holds exactly one OK
 //      google.cloud.run.v2.Revisions.DeleteRevision entry for exactly that
-//      revision, with OK status, within 60 s of the operation's deleteTime
+//      revision, within 60 s of the operation's deleteTime (a refused request
+//      writes its own failed entry: each needs a recorded refusal)
 //      (Cloud Run writes these entries with no operation field: a query for
 //      operation.last=true can never match them);
 //   3. a GET of the revision now returns exactly HTTP 404, and the fresh
@@ -45,7 +49,7 @@
 // approval of this retirement.
 //
 //   node tool/e1rm_recovery/retire_revisions.js --project <p> --before <before-P manifest.json> --evidence <new dir>
-//        [--apply | --complete <earlier evidence dir>] [--confirm-before-sha256 <hex>]
+//        [--apply] [--complete <earlier evidence dir>]... [--confirm-before-sha256 <hex>]
 //
 // Exit codes: 0 every listed revision retired under the four-part rule (or a clean dry run)
 //             1 a delete or a piece of its evidence is missing   2 refused or could not run
@@ -66,7 +70,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isTime = (t) => typeof t === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(t) && !Number.isNaN(Date.parse(t));
 
 function parse(argv) {
-  const a = { apply: false };
+  const a = { apply: false, complete: [] };
   for (let i = 0; i < argv.length; i += 1) {
     const k = argv[i];
     if (k === '--project') a.project = argv[++i];
@@ -74,11 +78,10 @@ function parse(argv) {
     else if (k === '--evidence') a.evidence = argv[++i];
     else if (k === '--confirm-before-sha256') a.confirm = argv[++i];
     else if (k === '--apply') a.apply = true;
-    else if (k === '--complete') a.complete = argv[++i];
+    else if (k === '--complete') a.complete.push(argv[++i]);
     else throw new Error(`Unknown option: ${k}`);
   }
   for (const k of ['project', 'before', 'evidence']) assert(a[k], `--${k} is required: there is no default`);
-  assert(!(a.apply && a.complete), '--complete never deletes: it cannot be combined with --apply');
   assert(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(a.project), 'Not a project id');
   return a;
 }
@@ -131,11 +134,14 @@ function revisionProblems(project, service, revision, ops, audit, quiet) {
   const no = (why) => out.push(`${R}: retirement is unproved: ${why}`);
   // 1. The deletion operation, as Cloud Run reports it.
   const mine = ((ops && ops.operations) || []).filter((o) => o && o.service === service && o.revision === revision);
-  const op = mine.length === 1 ? mine[0] : null;
+  // A request Cloud Run refused, with no operation, deleted nothing: it is recorded and does not count.
+  const refused = mine.filter((o) => o.httpStatus !== 200 && !o.operation);
+  const accepted = mine.filter((o) => !refused.includes(o));
+  const op = accepted.length === 1 ? accepted[0] : null;
   const opName = new RegExp(`^projects/${project}/locations/${REGION}/operations/[A-Za-z0-9-]+$`);
   const f = op && op.final;
   let deleteTime = null;
-  if (!op) no(`${mine.length} deletion operation records`);
+  if (!op) no(`${accepted.length} accepted deletion operations`);
   else if (op.httpStatus !== 200 || typeof op.operation !== 'string' || !opName.test(op.operation)) no('the deletion was not accepted as an operation in this project');
   else if (!f || f.httpStatus !== 200 || f.done !== true || f.error) no('the operation was not read back done without error');
   else if (f.responseType !== REVISION_TYPE || f.responseName !== R || !isTime(f.deleteTime)) no('the operation\'s response is not this revision\'s deletion');
@@ -144,14 +150,15 @@ function revisionProblems(project, service, revision, ops, audit, quiet) {
   const entries = (audit || []).filter((e) => e && e.protoPayload && e.protoPayload.serviceName === 'run.googleapis.com' &&
     e.protoPayload.methodName === METHOD && e.protoPayload.resourceName === R);
   const activity = `projects/${project}/logs/cloudaudit.googleapis.com%2Factivity`;
-  const e = entries.length === 1 ? entries[0] : null;
+  const good = entries.filter((x) => !(x.protoPayload.status && x.protoPayload.status.code) && x.severity !== 'ERROR');
+  const e = good.length === 1 ? good[0] : null;
   const labels = (e && e.resource && e.resource.labels) || {};
-  if (!e) no(`${entries.length} DeleteRevision audit entries`);
+  if (entries.length - good.length > refused.length) no('a failed DeleteRevision audit entry with no recorded refused request');
+  if (!e) no(`${good.length} OK DeleteRevision audit entries`);
   else if (e.logName !== activity || e.resource.type !== 'cloud_run_revision' || labels.project_id !== project ||
     labels.service_name !== service || labels.revision_name !== revision || (e.protoPayload.request && e.protoPayload.request.name) !== R) {
     no('the audit entry is not an Admin Activity entry for exactly this revision');
-  } else if ((e.protoPayload.status && e.protoPayload.status.code) || e.severity === 'ERROR') no('the audit entry is not OK');
-  else if (deleteTime === null || !isTime(e.timestamp) || Math.abs(Date.parse(e.timestamp) - deleteTime) > AUDIT_SKEW_MS) {
+  } else if (deleteTime === null || !isTime(e.timestamp) || Math.abs(Date.parse(e.timestamp) - deleteTime) > AUDIT_SKEW_MS) {
     no('the audit entry is not at the operation\'s deleteTime');
   }
   // 3. Gone: exactly 404 now (the manifest adds the fresh inventory).
@@ -228,37 +235,47 @@ async function main(argv) {
     } while (pageToken);
   }
   const plan = planRetirement(before, services, existing);
-  let prior = null;
-  let priorFile = null;
-  if (a.complete) {
-    priorFile = path.join(path.resolve(a.complete), 'retirement-operations.json');
-    prior = JSON.parse(fs.readFileSync(priorFile, 'utf8').replace(/^\uFEFF/, ''));
+  const priors = a.complete.map((dir) => {
+    const file = path.join(path.resolve(dir), 'retirement-operations.json');
+    const prior = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
     assert(prior.mode === 'apply' && prior.project === a.project && prior.beforeSha256 === sha256(a.before) &&
-      Array.isArray(prior.operations), '--complete needs an --apply record for this project and this before-P manifest');
-    if (plan.deletions.length) plan.problems.push(`${plan.deletions.length} revision(s) of the inventory still exist: retire them with --apply first`);
+      Array.isArray(prior.operations) && Array.isArray(prior.deletions), `--complete ${dir} is not an --apply record for this project and this before-P manifest`);
+    return { file, prior };
+  });
+  const prior = priors.length > 0;
+  if (prior && !a.apply && plan.deletions.length) {
+    plan.problems.push(`${plan.deletions.length} revision(s) of the inventory still exist: retire them with --apply`);
   }
   fs.mkdirSync(evidence, { recursive: true, mode: 0o700 });
-  const record = { project: a.project, beforeSha256: sha256(a.before), mode: prior ? 'complete' : a.apply ? 'apply' : 'dry-run',
-    startedAt: new Date().toISOString(), deletions: prior ? prior.deletions : plan.deletions, problems: plan.problems,
-    operations: prior ? prior.operations.map((o) => ({ ...o })) : [] };
-  if (prior) record.completes = { file: priorFile, sha256: sha256(priorFile), deletionsStartedAt: prior.startedAt };
-  const deletionsStartedAt = prior ? prior.startedAt : record.startedAt;
+  const unique = new Map();
+  for (const d of [...priors.flatMap((x) => x.prior.deletions), ...(a.apply ? plan.deletions : [])]) unique.set(`${d.service}/${d.revision}`, d);
+  const record = { project: a.project, beforeSha256: sha256(a.before), mode: a.apply ? 'apply' : prior ? 'complete' : 'dry-run',
+    startedAt: new Date().toISOString(), deletions: prior ? [...unique.values()] : plan.deletions, problems: plan.problems,
+    operations: priors.flatMap((x) => x.prior.operations.map((o) => ({ ...o }))) };
+  if (prior) record.completes = priors.map((x) => ({ file: x.file, sha256: sha256(x.file), deletionsStartedAt: x.prior.startedAt }));
+  const deletionsStartedAt = prior ? priors.map((x) => x.prior.startedAt).sort()[0] : record.startedAt;
   const save = () => fs.writeFileSync(path.join(evidence, 'retirement-operations.json'), JSON.stringify(record, null, 1));
   save();
-  console.log(prior ? `${record.operations.length} earlier deletion(s) to prove in ${a.project}; nothing will be deleted.`
-    : `${plan.deletions.length} OLD revision(s) to retire in ${a.project}.`);
+  if (prior) console.log(`${record.operations.length} earlier deletion record(s) carried forward from ${priors.length} --apply run(s).`);
+  console.log(`${plan.deletions.length} OLD revision(s) to retire in ${a.project}${a.apply || !prior ? '' : '; nothing will be deleted'}.`);
   for (const p of plan.problems) console.log(`REFUSED: ${p}`);
   if (plan.problems.length) return 2;
   if (!a.apply && !prior) { console.log('Dry run: nothing was deleted.'); return 0; }
 
   if (a.apply) {
     for (const d of plan.deletions) {
-      const requestedAt = new Date().toISOString();
-      const r = await call('DELETE', `${run}/services/${d.service}/revisions/${d.revision}`);
-      const op = { ...d, requestedAt, httpStatus: r.status, operation: r.json.name || null, done: false, error: r.status === 200 ? null : r.json.error || {} };
-      record.operations.push(op);
-      save();
-      if (r.status !== 200) { console.log(`FAILED to start: ${d.revision}: HTTP ${r.status}`); continue; }
+      let op;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const requestedAt = new Date().toISOString();
+        const r = await call('DELETE', `${run}/services/${d.service}/revisions/${d.revision}`);
+        op = { ...d, attempt, requestedAt, httpStatus: r.status, operation: r.json.name || null, done: false, error: r.status === 200 ? null : r.json.error || {} };
+        record.operations.push(op);
+        save();
+        if (r.status !== 429 || attempt === 3) break;
+        console.log(`REFUSED by the write quota (attempt ${attempt}): ${d.revision}: trying again in 65 s`);
+        await sleep(65000);
+      }
+      if (op.httpStatus !== 200) { console.log(`FAILED to start: ${d.revision}: HTTP ${op.httpStatus}`); continue; }
       for (let i = 0; i < 120 && !op.done; i += 1) {
         const o = await call('GET', `https://run.googleapis.com/v2/${op.operation}`);
         if (o.json.done === true) { op.done = true; op.error = o.json.error || null; op.finishedAt = new Date().toISOString(); }
@@ -304,7 +321,8 @@ async function main(argv) {
   let entries = [];
   for (let attempt = 0; attempt < 30; attempt += 1) {
     entries = await list(auditFilter);
-    const seen = new Set(entries.map((e) => e.protoPayload && e.protoPayload.resourceName));
+    const seen = new Set(entries.filter((e) => e.protoPayload && !(e.protoPayload.status && e.protoPayload.status.code))
+      .map((e) => e.protoPayload.resourceName));
     if (wanted.every((w) => seen.has(w))) break;
     await sleep(20000);
   }

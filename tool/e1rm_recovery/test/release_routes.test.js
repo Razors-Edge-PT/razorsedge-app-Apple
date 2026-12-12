@@ -189,6 +189,26 @@ test('retirement: the four-part rule proves a real deletion, and nothing less', 
     change(w);
     assert.ok(retirementProblems(w.before, w.after, sha, w).length > 0, `${name} must not prove retirement`);
   }
+  // A request refused by the write quota (production, 2026-12-12) is recorded with its own failed
+  // entry and does not count; the accepted retry then proves the revision.
+  const retried = (w) => {
+    w.operations.operations.unshift({ service: 'svc', revision: 'svc-00001-old', attempt: 1, httpStatus: 429, operation: null, error: { code: 429 } });
+    w.audit.push({ ...w.audit[0], timestamp: '2026-12-11T21:58:40Z', severity: 'ERROR',
+      protoPayload: { ...w.audit[0].protoPayload, status: { code: 8, message: 'Quota exceeded' } } });
+    return w;
+  };
+  const r = retried(retirementWorld(P));
+  assert.deepEqual(retirementProblems(r.before, r.after, sha, r), [], 'a refused request and its failed entry do not block the accepted retry');
+  const unrecorded = retried(retirementWorld(P));
+  unrecorded.operations.operations.shift();
+  assert.ok(retirementProblems(unrecorded.before, unrecorded.after, sha, unrecorded).length > 0, 'a failed entry needs a recorded refusal');
+  const refusedOnly = retried(retirementWorld(P));
+  refusedOnly.operations.operations.pop();
+  refusedOnly.audit.splice(0, 1);
+  assert.ok(retirementProblems(refusedOnly.before, refusedOnly.after, sha, refusedOnly).length > 0, 'a refusal alone proves nothing');
+  const twoAccepted = retirementWorld(P);
+  twoAccepted.operations.operations.push({ ...twoAccepted.operations.operations[0], httpStatus: 500 });
+  assert.ok(retirementProblems(twoAccepted.before, twoAccepted.after, sha, twoAccepted).length > 0, 'a failed request that named an operation is not a refusal');
 });
 
 test('rehearsal mapping: synthetic evidence is judged as production evidence only when mapped', { skip: !process.env.GOODLIFT_G_WORKTREE }, () => {
