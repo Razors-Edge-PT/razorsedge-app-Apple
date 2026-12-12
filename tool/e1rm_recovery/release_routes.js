@@ -21,9 +21,19 @@
 //     project and region.
 // The resolved trigger then goes, unchanged otherwise, to G's own
 // manifestFrom(): filters, location, conditions, revisions and timeouts are
-// all still G's checks. Retirement (--retirement-from) is G's own
-// retirementProblems(). Anything unresolved stays unresolved, so G still
+// all still G's checks. Anything unresolved stays unresolved, so G still
 // reports it, and the reason is added.
+//
+// Retirement (--retirement-from) keeps G's retirementProblems() structure:
+// complete manifests, the same functions, one 100% successor route, and every
+// OLD revision gone from the fresh inventory. G's audit clause asks for
+// entries with operation.last=true, which Cloud Run never writes for
+// DeleteRevision (qualified in V03 part 2), so it can never pass. In its place
+// is the owner's four-part rule of 2026-12-12 (retire_revisions.js
+// retirementProof): the deletion operation read back done for exactly that
+// revision, exactly one OK Admin Activity entry at its deleteTime, HTTP 404,
+// and quiet logs since, from retirement-operations.json, retirement-audit.json
+// and retirement-quiet.json in --dir, made from exactly this before-P manifest.
 //
 // Read-only: it reads the JSON files the operator saved with gcloud (the 3c
 // list, plus functions-v2.json) and touches no cloud resource.
@@ -36,6 +46,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const { retirementProof, revisionResource } = require('./retire_revisions');
 
 const PROJECT = 'goodlift-us-storage';
 const REGION = 'us-central1';
@@ -111,6 +123,36 @@ function reader(G, rehearsal) {
   };
 }
 
+/**
+ * Retirement (pure): G's structural checks, and the four-part rule in place
+ * of G's operation.last audit clause. [evidence] is { operations, audit,
+ * quiet } as read from --dir; [beforeSha256] is the before-P manifest file's.
+ */
+function retirementProblems(before, after, beforeSha256, evidence, project = PROJECT) {
+  if (before.problems?.length !== 0 || after.problems?.length !== 0 || before.rows?.length !== after.rows?.length) {
+    return ['incomplete retirement manifests'];
+  }
+  const issues = [];
+  for (const row of after.rows) {
+    const old = before.rows.find((r) => r.name === row.name);
+    if (!old || (!old.absentBeforeFirstInstallation && !old.inventory?.length) ||
+        row.revisions.length !== 1 || row.revisions[0].percent !== 100) {
+      issues.push(`${row.name}: missing inventory or successor route`);
+      continue;
+    }
+    for (const rev of old.inventory || []) {
+      if ((row.inventory || []).includes(rev) || row.revisions.some((v) => v.revision === rev)) {
+        issues.push(`${revisionResource(project, row.service, rev)}: retirement is unproved: still in the fresh inventory`);
+      }
+    }
+  }
+  const { operations, audit, quiet } = evidence;
+  if (!operations) issues.push('retirement-operations.json is missing');
+  if (!quiet) issues.push('retirement-quiet.json is missing');
+  issues.push(...retirementProof(before, beforeSha256, project, operations, audit, quiet).problems);
+  return issues;
+}
+
 function parse(argv) {
   const out = { g: null, dir: null, out: null, before: null, beforeObserved: false };
   for (let i = 0; i < argv.length; i += 1) {
@@ -154,7 +196,12 @@ function main(argv) {
   m.problems.push(...routes.problems);
   if (opts.before) {
     const before = read.file(opts.before);
-    m.problems.push(...G.retirementProblems(before, m, read.all(opts.dir, /^retirement-audit.*\.json$/)));
+    const beforeSha256 = crypto.createHash('sha256').update(fs.readFileSync(opts.before)).digest('hex');
+    const one = (re) => { const v = read.all(opts.dir, re); return v.length === 1 ? v[0] : null; };
+    const evidence = { operations: one(/^retirement-operations\.json$/), quiet: one(/^retirement-quiet\.json$/),
+      audit: read.all(opts.dir, /^retirement-audit.*\.json$/) };
+    m.problems.push(...retirementProblems(before, m, beforeSha256, evidence));
+    m.adapter.retirement = { rule: 'four-part (owner, 2026-12-12), in place of G\'s operation.last audit clause', beforeSha256 };
   }
   for (const r of m.rows) {
     w(`${r.name}${r.absentBeforeFirstInstallation ? '  (not installed yet)' : ''}`);
@@ -181,4 +228,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { resolveRoutes, parse, reader, PROJECT, REGION };
+module.exports = { resolveRoutes, retirementProblems, parse, reader, PROJECT, REGION };

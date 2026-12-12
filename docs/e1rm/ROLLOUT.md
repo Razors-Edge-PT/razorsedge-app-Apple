@@ -328,15 +328,22 @@ Do all of this, in order, and record the results. **A successful deploy does not
 5. Confirm that nobody is running a script from an older checkout.
 
 6. For the unguarded OLD → P transition, also require **affirmative retirement**. Preserve the before-P manifest. Under separate operational authority, collect successful terminal Cloud Run revision deletion operations for every revision in its inventory, including zero-traffic revisions. Use the V03-qualified method in the intended runtime. A failed operation, an initial audit entry, a timeout, and an empty log search cannot establish retirement. Keep the release commits and recovery artifacts. Any required revision retirement is a separately authorised operator action. This procedure never deletes a service.
-7. In the after-P evidence directory save the provider's completion audit records, then collect the Run, Scheduler and Eventarc inventories again. Reset the pre-installation switch to false. Use the two original, distinct directories. Run from the repository root:
+7. Prove the retirement with the **four-part rule** (owner, 2026-12-12). Cloud Run writes its `DeleteRevision` audit entries with no `operation` field, so a query for `operation.last=true` never matches them (qualified in V03 part 2). Under the separate approval of step 6, `tool/e1rm_recovery/retire_revisions.js` (dry run, then `--apply --confirm-before-sha256 <the before-P manifest's SHA-256>`) deletes the revisions and writes `retirement-operations.json`, `retirement-audit.json` and `retirement-quiet.json` into its new `--evidence` folder, `$retire`. If it stops after its deletions, run it again with `--complete "$retire"` and a new `--evidence` folder: that deletes nothing and collects the evidence again. An OLD revision is retired only when **all four** hold, each for this project, service and revision:
+   1. its deletion operation, read back from Cloud Run, is done with no error, and its response is that revision's deletion, with a `deleteTime`;
+   2. the Admin Activity log holds **exactly one** `google.cloud.run.v2.Revisions.DeleteRevision` entry for exactly that revision, with OK status, within 60 s of that `deleteTime`;
+   3. a GET of the revision returns exactly HTTP 404, and the fresh inventory below no longer lists it;
+   4. nothing but audit entries has logged for it since its `deleteTime`, read at least 300 s later, and the same filter finds entries from before the deletions.
+
+   A failed or missing API response never counts. Then collect the Run, Scheduler and Eventarc inventories again into a new folder, `$afterRetired`, as in 3c. Reset the pre-installation switch to false. Keep the before-P directory and this one distinct. Run from the repository root:
 
    ```powershell
-   gcloud logging read 'protoPayload.methodName=google.cloud.run.v2.Revisions.DeleteRevision AND operation.last=true' --project=goodlift-us-storage --freshness=30d --limit=10000 --format=json | Out-File -Encoding utf8 "$afterP\retirement-audit.json"
-   node functions/scripts/release_drain_manifest.js --dir "$afterP" --retirement-from "$beforeP\manifest.json"
+   Copy-Item "$retire\retirement-operations.json","$retire\retirement-audit.json","$retire\retirement-quiet.json" "$afterRetired"
+   node tool/e1rm_recovery/release_routes.js --g <exact G worktree> --dir "$afterRetired" --out "$afterRetired\manifest.json" --retirement-from "$beforeP\manifest.json"
    if ($LASTEXITCODE -ne 0) { throw "OLD retirement proof incomplete" }
    ```
 
-   Require terminal success for the named project, region, service and revision, its disappearance from the fresh inventory and one 100% successor route. Reconcile any dropped or outstanding invocation, retry and queued job. Compare the original protected reference again. If the managed platform cannot supply or qualify this evidence, hold activation at V03. The guarded P → G transition retains its positive authority and handoff checks.
+   The manifest keeps G's checks: complete manifests, each revision gone from the fresh inventory, and one 100% successor route. It replaces only G's `operation.last` audit clause with the rule above, and the evidence must name this before-P manifest's SHA-256.
+   Reconcile any dropped or outstanding invocation, retry and queued job. Compare the original protected reference again. If the managed platform cannot supply or qualify this evidence, hold activation at V03. The guarded P → G transition retains its positive authority and handoff checks.
 
 ### 3g. Check P
 

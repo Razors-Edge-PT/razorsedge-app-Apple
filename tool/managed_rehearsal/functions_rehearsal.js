@@ -194,10 +194,13 @@ class Run {
   }
 
   /** The 3c inventory and manifest (release_routes, mapped) in a new folder. */
-  manifest(name, { beforeObserved = false, retirementFrom = null, allowFail = false, audit = null } = {}) {
+  manifest(name, { beforeObserved = false, retirementFrom = null, allowFail = false, audit = null, retirement = null } = {}) {
     const dir = path.join(this.dir, name);
     cloud.inventory(this.project, dir);
     if (audit) fs.copyFileSync(audit, path.join(dir, 'retirement-audit.json'));
+    for (const f of retirement ? ['retirement-operations.json', 'retirement-audit.json', 'retirement-quiet.json'] : []) {
+      fs.copyFileSync(path.join(retirement, f), path.join(dir, f));
+    }
     const args = ['--g', this.wt('g'), '--dir', dir, '--out', path.join(dir, 'manifest.json'), '--rehearsal-project', this.project];
     if (beforeObserved) args.push('--before-observed');
     if (retirementFrom) args.push('--retirement-from', retirementFrom);
@@ -450,7 +453,7 @@ const STEPS = {
     // Quiet logs alone must never establish retirement: 3f.7's audit query,
     // run now, before any deletion, must leave the manifest refusing.
     const nothing = await cloud.logEntries(run.project,
-      'protoPayload.methodName="google.cloud.run.v2.Revisions.DeleteRevision" AND operation.last=true', { pageSize: 1000 });
+      'protoPayload.methodName="google.cloud.run.v2.Revisions.DeleteRevision"', { pageSize: 1000 });
     const emptyAudit = path.join(run.dir, 'audit-before-any-deletion.json');
     fs.writeFileSync(emptyAudit, JSON.stringify(nothing, null, 1));
     const refusal = run.manifest('after-P-without-deletions',
@@ -473,16 +476,39 @@ const STEPS = {
   async retireOld(run) {
     const beforeFile = path.join(run.facts.beforeP.dir, 'manifest.json');
     const removedTags = [];
-    for (const r of run.facts.afterP.stillRouted) {
-      if (r === run.facts.oldHold.tagged) { await cloud.removeTag(run.project, run.facts.oldHold.worker, 'oldhold'); removedTags.push(r); }
+    const applied = path.join(run.dir, 'retire');
+    const earlier = path.join(applied, 'retirement-operations.json');
+    let evidence = applied;
+    let retiredAt;
+    let doneAt;
+    if (fs.existsSync(earlier)) {
+      // Resumed after the deletions (V03 part 2 stopped on the audit format):
+      // delete nothing again; collect the four-part evidence for them.
+      const rec = JSON.parse(fs.readFileSync(earlier, 'utf8'));
+      assert(rec.mode === 'apply' && rec.operations.length > 0, 'the earlier retirement record is not an --apply record');
+      const holder = await cloud.getService(run.project, run.facts.oldHold.worker);
+      if ((holder.traffic || []).some((t) => t.tag === 'oldhold')) {
+        await cloud.removeTag(run.project, run.facts.oldHold.worker, 'oldhold');
+        removedTags.push(run.facts.oldHold.tagged);
+      }
+      let n = 1;
+      do { evidence = path.join(run.dir, n === 1 ? 'retire-complete' : `retire-complete-${n}`); n += 1; } while (fs.existsSync(evidence));
+      run.tool('tool/e1rm_recovery/retire_revisions.js', ['--project', run.project, '--before', beforeFile, '--evidence', evidence,
+        '--complete', applied], { name: 'retire-complete' });
+      retiredAt = rec.startedAt;
+      doneAt = rec.finishedAt;
+    } else {
+      for (const r of run.facts.afterP.stillRouted) {
+        if (r === run.facts.oldHold.tagged) { await cloud.removeTag(run.project, run.facts.oldHold.worker, 'oldhold'); removedTags.push(r); }
+      }
+      run.tool('tool/e1rm_recovery/retire_revisions.js', ['--project', run.project, '--before', beforeFile, '--evidence', path.join(run.dir, 'retire-dry-run')], { name: 'retire-dry-run' });
+      retiredAt = iso();
+      run.tool('tool/e1rm_recovery/retire_revisions.js', ['--project', run.project, '--before', beforeFile, '--evidence', evidence, '--apply'], { name: 'retire' });
+      doneAt = iso();
     }
-    const evidence = path.join(run.dir, 'retire');
-    run.tool('tool/e1rm_recovery/retire_revisions.js', ['--project', run.project, '--before', beforeFile, '--evidence', path.join(run.dir, 'retire-dry-run')], { name: 'retire-dry-run' });
-    const retiredAt = iso();
-    run.tool('tool/e1rm_recovery/retire_revisions.js', ['--project', run.project, '--before', beforeFile, '--evidence', evidence, '--apply'], { name: 'retire' });
-    const doneAt = iso();
     const audit = path.join(evidence, 'retirement-audit.json');
-    const proof = run.manifest('after-P-retired', { retirementFrom: beforeFile, audit });
+    const proof = run.manifest(fs.existsSync(path.join(run.dir, 'after-P-retired')) ? 'after-P-retired-2' : 'after-P-retired',
+      { retirementFrom: beforeFile, retirement: evidence });
     const old = JSON.parse(fs.readFileSync(beforeFile, 'utf8'));
     const inventory = Run.inventoryOf(old);
     const byService = new Map(old.rows.map((row) => [row.service, row]));
@@ -493,7 +519,8 @@ const STEPS = {
       }
     }
     assert.equal(present, 0, 'an OLD revision still exists');
-    await sleep(5 * 60e3);
+    const wait = Date.parse(doneAt) + 5 * 60e3 - Date.now();
+    if (wait > 0) await sleep(wait);
     const quiet = await cloud.quietSince(run.project, inventory, doneAt, run.facts.seededAt, retiredAt);
     assert(quiet.quiet && quiet.controlFound, `OLD revisions logged after their deletion: ${JSON.stringify(quiet)}`);
     const compare = run.node('gPrime', 'scripts/leaderboard_archive.js', ['--project', run.project, '--compare', '--file', run.facts.reference.file], { name: 'compare-after-retirement' });
